@@ -136,6 +136,20 @@ branch: string } |
 	 *  background; the Runs are listed now.
 	 */
 	chatMentions: (worktree: PathKey, query: string) => typedError<ChatMentions, Failure>(__TAURI_INVOKE("chat_mentions", { worktree, query })),
+	/**
+	 *  Estimate which Artifacts of `worktree`'s Current the plan `text` touches, best known first;
+	 *  nothing when the Current cannot be read or the plan names nothing of it.
+	 */
+	chatPlanArtifacts: (worktree: PathKey, text: string) => typedError<string[], Failure>(__TAURI_INVOKE("chat_plan_artifacts", { worktree, text })),
+	/**
+	 *  Keep `folder`, a folder's full path, as a project of Chat's, and return the branch a new
+	 *  Chat in it works on: the checkout it is in, or the folder itself outside Git.
+	 */
+	chatOpenProject: (folder: PathKey) => typedError<ChatBranch, Failure>(__TAURI_INVOKE("chat_open_project", { folder })),
+	/**  Whether this machine has started a Run yet: the first-run checklist's last step. */
+	chatFirstRun: () => typedError<ChatFirstRun, Failure>(__TAURI_INVOKE("chat_first_run")),
+	/**  What an empty session in `worktree` offers to start with, read from the checkout now. */
+	chatStarters: (worktree: PathKey) => typedError<ChatStarter[], Failure>(__TAURI_INVOKE("chat_starters", { worktree })),
 	chatMcpList: (project: string | null) => typedError<ChatMcpSettings, Failure>(__TAURI_INVOKE("chat_mcp_list", { project })),
 	chatMcpAdd: (server: ChatMcpEdit) => typedError<ChatMcpServer, Failure>(__TAURI_INVOKE("chat_mcp_add", { server })),
 	chatMcpEdit: (name: string, server: ChatMcpEdit) => typedError<ChatMcpServer, Failure>(__TAURI_INVOKE("chat_mcp_edit", { name, server })),
@@ -813,6 +827,12 @@ export type ChatFileChange = {
 	hunks: ChatDiffHunk[],
 };
 
+/**  How far this machine is on the first-run path, beyond its agents (J-ONBOARD reads those). */
+export type ChatFirstRun = {
+	/**  A Run was started on this machine, whatever its outcome. */
+	verified: boolean,
+};
+
 export type ChatLauncherFingerprint = {
 	resolvedExecutable: PathKey,
 	executableSha256: string,
@@ -1065,6 +1085,25 @@ export type ChatSignal = {
 /**  What happened to the turn: how it ended, or that it waits on a permission or a question. */
 export type ChatSignalKind = "waiting" | "completed" | "failed" | "stopped" | "interrupted";
 
+/**  One starter: its name, a line saying what it is about, and the one prompt it sends. */
+export type ChatStarter = {
+	kind: ChatStarterKind,
+	title: string,
+	detail: string,
+	prompt: string,
+	/**  The Run a fix starter is about. */
+	run: string | null,
+};
+
+/**  What an empty session offers to start with, by what it asks the agent to do. */
+export type ChatStarterKind = 
+/**  Verify the session's branch. */
+"verify" | 
+/**  Draft the project's first Artifact declarations. */
+"declare" | 
+/**  Fix what the branch's newest ended Run found. */
+"fix";
+
 export type ChatTarget = { engine: "direct"; backend: ChatDirectBackend; model: string; effort?: string | null } | { engine: "acp"; agent: string; config?: ChatConfigSelection[] } | { engine: "legacyClaudeAgent"; model: string; effort?: string | null };
 
 /**
@@ -1086,7 +1125,9 @@ export type ChatToolDiff = {
 
 export type ChatToolKind = "read" | "edit" | "command" | 
 /**  A tool of the Artifactize plugin: it starts, reads or cancels a Run. */
-"verify" | "other";
+"verify" | 
+/**  The agent asks to change its session mode, such as leaving plan mode (ACP `switch_mode`). */
+"switchMode" | "other";
 
 export type ChatToolLocation = {
 	path: string,

@@ -1664,6 +1664,80 @@ it("renders rich ACP blocks, discloses persistence for any selected option, and 
   expect(screen.getByRole<HTMLButtonElement>("button", { name: "Send (Enter)" }).disabled).toBe(true);
 });
 
+function planTurn(status: "pending" | "delivered", selectedOptionId: string | null = null): ChatTurn {
+  return {
+    attachments: [], user: "Plan the rounding fix",
+    state: { kind: status === "pending" ? "waitingPermission" : "completed" },
+    blocks: [
+      { kind: "plan", steps: [{ content: "Round in checkout/total.ts", status: "pending", priority: null }] },
+      {
+        kind: "permission", permissionId: "leave-plan", title: "Leave plan mode", toolKind: "switchMode",
+        summary: "Leave plan mode", detail: null, status, selectedOptionId, callId: "leave-plan",
+        content: [{ kind: "text", text: "1. Fix rounding in `checkout/total.ts`", truncated: false }],
+        options: [
+          { optionId: "approve-plan", name: "Approve plan", kind: "allow_once", persistsInAgentSettings: false },
+          { optionId: "reject-plan", name: "Reject plan", kind: "reject_once", persistsInAgentSettings: false },
+        ],
+      },
+    ],
+  };
+}
+
+it("shows leaving plan mode as a plan card: the plan, its steps, an estimate, and the agent's own options", async () => {
+  const { calls, state } = backendWith((cmd) => (cmd === "chat_plan_artifacts" ? ["checkout"] : undefined));
+  state.running = true;
+  state.session = { ...session, activity: "waitingPermission", target: { engine: "acp", agent: "antigravity", config: [] } };
+  state.turns = [planTurn("pending")];
+  show();
+  await fireEvent.click(await screen.findByRole("button", { name: /Fix checkout rounding.*waiting/ }));
+  const card = within(await screen.findByRole("region", { name: "Plan: Leave plan mode" }));
+  expect(screen.queryByRole("region", { name: "Permission request: Leave plan mode" })).toBeNull();
+  // The plan reads as Markdown.
+  expect(card.getByText("checkout/total.ts").tagName).toBe("CODE");
+  expect(within(card.getByRole("group", { name: "Plan steps" })).getByText("Round in checkout/total.ts")).toBeTruthy();
+  await card.findByText("May touch, estimated from the plan:");
+  expect(card.getByText("checkout")).toBeTruthy();
+  expect(calls.find(({ cmd }) => cmd === "chat_plan_artifacts")?.args).toEqual({
+    worktree: session.worktree,
+    text: "1. Fix rounding in `checkout/total.ts`\nRound in checkout/total.ts",
+  });
+  expect(card.getAllByRole("button").map((button) => button.textContent?.trim())).toEqual(["Accept", "Revise…", "Reject"]);
+  // Esc on the card does nothing; Enter accepts only while the card itself has the focus.
+  const region = screen.getByRole("region", { name: "Plan: Leave plan mode" });
+  await fireEvent.keyDown(card.getByRole("button", { name: "Reject" }), { key: "Enter" });
+  await fireEvent.keyDown(region, { key: "Escape" });
+  expect(calls.some(({ cmd }) => cmd === "chat_permission_respond")).toBe(false);
+  region.focus();
+  await fireEvent.keyDown(region, { key: "Enter" });
+  await waitFor(() => expect(calls.find(({ cmd }) => cmd === "chat_permission_respond")?.args).toEqual({
+    id: session.id, permissionId: "leave-plan", optionId: "approve-plan",
+  }));
+  state.running = false;
+  state.turns = [planTurn("delivered", "approve-plan")];
+  await emit("session-changed", { session: session.id });
+  await card.findByText("Accepted");
+  expect(card.queryAllByRole("button")).toEqual([]);
+});
+
+it("Revise… rejects the plan with the agent's option and leaves a follow-up in the composer, unsent", async () => {
+  const { calls, state } = backend();
+  state.running = true;
+  state.session = { ...session, activity: "waitingPermission", target: { engine: "acp", agent: "antigravity", config: [] } };
+  state.turns = [planTurn("pending")];
+  show();
+  await fireEvent.click(await screen.findByRole("button", { name: /Fix checkout rounding.*waiting/ }));
+  const card = within(await screen.findByRole("region", { name: "Plan: Leave plan mode" }));
+  await fireEvent.click(card.getByRole("button", { name: "Revise…" }));
+  await waitFor(() => expect(calls.find(({ cmd }) => cmd === "chat_permission_respond")?.args).toEqual({
+    id: session.id, permissionId: "leave-plan", optionId: "reject-plan",
+  }));
+  const composer = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Message" });
+  await waitFor(() => expect(composer.value).toBe("Revise the plan: "));
+  expect(document.activeElement).toBe(composer);
+  expect(composer.selectionStart).toBe("Revise the plan: ".length);
+  expect(calls.some(({ cmd }) => cmd === "chat_send")).toBe(false);
+});
+
 
 it("sends a question's options and private text as an answer, not as a Chat message", async () => {
   const { calls, state } = backend();
@@ -1812,6 +1886,111 @@ it("shows what a message carried under it and an agent's images, files and links
   // Links an agent or a person attached are text: nothing in them opens a page.
   expect(log.querySelectorAll("a")).toHaveLength(0);
   expect(calls.some(({ cmd }) => cmd === "chat_open_link")).toBe(false);
+});
+
+it("walks a new machine through Get started: an agent set up, a folder opened as a project, then a first verify (J-CHAT-FIRST-RUN, J-PROJECT-OPEN)", async () => {
+  const opened = { key: branchKey("main"), project: "notes", name: "main", workspace: "/work/notes" };
+  let projects: typeof opened[] = [];
+  const { calls } = backendWith((cmd, args) => {
+    switch (cmd) {
+      case "chat_list":
+        return [];
+      case "chat_branches":
+        return projects;
+      case "agents_set_up":
+        return true;
+      case "chat_first_run":
+        return { verified: false };
+      case "chat_open_project":
+        if ((args as { folder: string }).folder !== opened.workspace) return Promise.reject({ kind: "action", message: "/work/missing is not a folder this computer can open." });
+        projects = [opened];
+        return opened;
+      default:
+        return undefined;
+    }
+  });
+  const { app } = show();
+  const checklist = await screen.findByRole("region", { name: "Get started" });
+  const steps = within(checklist).getAllByRole("listitem");
+  expect(steps.map((step) => step.textContent?.replace(/\s+/g, " ").trim())).toEqual([
+    expect.stringMatching(/^1\. Connect an agent/),
+    expect.stringMatching(/^2\. Open a project.*Open folder…$/),
+    expect.stringMatching(/^3\. Verify for the first time.*New chat$/),
+  ]);
+  // The agent is set up: its step is done and offers nothing; the first verify waits for a project.
+  expect(within(steps[0]).queryByRole("button")).toBeNull();
+  expect(within(steps[0]).getByLabelText("Done")).toBeTruthy();
+  expect(within(steps[2]).getByRole<HTMLButtonElement>("button", { name: "New chat" }).disabled).toBe(true);
+
+  await fireEvent.click(within(steps[1]).getByRole("button", { name: "Open folder…" }));
+  const dialog = await screen.findByRole("dialog", { name: "Open folder" });
+  const field = within(dialog).getByRole<HTMLInputElement>("textbox", { name: "Folder" });
+  const open = within(dialog).getByRole<HTMLButtonElement>("button", { name: "Open" });
+  expect(open.disabled).toBe(true);
+  // A folder the library refuses says why, and the dialog stays.
+  await fireEvent.input(field, { target: { value: "/work/missing" } });
+  await fireEvent.click(open);
+  expect((await within(dialog).findByRole("alert")).textContent).toBe("/work/missing is not a folder this computer can open.");
+  await fireEvent.input(field, { target: { value: opened.workspace } });
+  await fireEvent.submit(field.form!);
+  // Opened: the project is in the Pane and New chat opens on its branch.
+  const created = await screen.findByRole("dialog", { name: "New chat" });
+  await waitFor(() => expect(within(created).getByRole<HTMLSelectElement>("combobox", { name: "Branch" }).value).toBe(opened.workspace));
+  expect(screen.queryByRole("dialog", { name: "Open folder" })).toBeNull();
+  expect(await screen.findByRole("button", { name: "notes" })).toBeTruthy();
+  expect(calls.filter(({ cmd }) => cmd === "chat_open_project").map(({ args }) => args.folder)).toEqual(["/work/missing", opened.workspace]);
+  app.chat.creating = false;
+  await waitFor(() => {
+    const now = within(screen.getByRole("region", { name: "Get started" })).getAllByRole("listitem");
+    expect(within(now[1]).queryByRole("button")).toBeNull();
+    expect(within(now[2]).getByRole<HTMLButtonElement>("button", { name: "New chat" }).disabled).toBe(false);
+  });
+});
+
+it("shows no checklist once an agent is set up, a project is known and a Run was started (J-CHAT-FIRST-RUN)", async () => {
+  backendWith((cmd) => (cmd === "agents_set_up" ? true : cmd === "chat_first_run" ? { verified: true } : undefined));
+  show();
+  await screen.findByText("Choose a session in the Pane, or start one with New chat.");
+  await waitFor(() => expect(screen.queryByRole("region", { name: "Get started" })).toBeNull());
+});
+
+it("offers an empty session the starters of its checkout, each sending its one prompt and leaving the draft (J-CHAT-STARTERS)", async () => {
+  const fix = "Run run-9 of this branch ended RED. Read it (artifactize:run/run-9), fix what it found, and verify again.";
+  const { calls, state } = backendWith((cmd) => (cmd === "chat_starters" ? [
+    { kind: "fix", title: "Fix the latest failing Run", detail: "run-9 ended RED.", prompt: fix, run: "run-9" },
+    { kind: "verify", title: "Verify this branch", detail: "Run its evals and say what fails or waits for a person.", prompt: "Verify this branch.", run: null },
+  ] : undefined));
+  show();
+  await fireEvent.click(await screen.findByRole("button", { name: /Fix checkout rounding/ }));
+  const starters = await screen.findByRole("group", { name: "Start with" });
+  const cards = await within(starters).findAllByRole("button");
+  // Each card is named by its name, and described by its line.
+  expect(cards.map((card) => [card.getAttribute("aria-labelledby"), card.getAttribute("aria-describedby")].map((id) => document.getElementById(id!)?.textContent))).toEqual([
+    ["Fix the latest failing Run", "run-9 ended RED."],
+    ["Verify this branch", "Run its evals and say what fails or waits for a person."],
+  ]);
+  expect(within(starters).getByRole("button", { name: "Verify this branch" })).toBe(cards[1]);
+  expect(calls.find(({ cmd }) => cmd === "chat_starters")?.args.worktree).toBe(session.worktree);
+  const composer = screen.getByLabelText<HTMLTextAreaElement>("Message");
+  await fireEvent.input(composer, { target: { value: "and the tax line" } });
+  await fireEvent.click(cards[0]);
+  await waitFor(() => expect(calls.filter(({ cmd }) => cmd === "chat_send").map(({ args }) => args.text)).toEqual([fix]));
+  // The prompt is the session's first message; the starters are gone and the draft stays.
+  expect(state.turns.map((turn) => turn.user)).toEqual([fix]);
+  await waitFor(() => expect(screen.queryByRole("group", { name: "Start with" })).toBeNull());
+  expect(screen.getByLabelText<HTMLTextAreaElement>("Message").value).toBe("and the tax line");
+});
+
+it("makes the starters unavailable while the session has no target", async () => {
+  const { state } = backendWith((cmd) => (cmd === "chat_starters" ? [
+    { kind: "declare", title: "Draft Artifact declarations", detail: "This project has no .artifactize/ folder yet.", prompt: "Draft them.", run: null },
+  ] : undefined));
+  state.session = { ...session, target: null };
+  show();
+  await fireEvent.click(await screen.findByRole("button", { name: /Fix checkout rounding/ }));
+  const card = await within(await screen.findByRole("group", { name: "Start with" })).findByRole<HTMLButtonElement>("button", { name: "Draft Artifact declarations" });
+  expect(card.disabled).toBe(true);
+  expect(card.title).toBe("Choose a model to send");
 });
 
 it("says in the conversation which MCP servers a session started without and that it has no Run references, and opens MCP settings", async () => {

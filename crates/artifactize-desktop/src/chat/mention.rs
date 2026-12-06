@@ -168,6 +168,15 @@ impl Mentions {
         Ok(index)
     }
 
+    /// The checkout's Current as the index last read it (J-CHAT-PLAN); `None` when its
+    /// declarations cannot be read.
+    pub(super) async fn current(
+        self: &Arc<Self>,
+        worktree: &Path,
+    ) -> Result<Option<Arc<Current>>, Failure> {
+        Ok(self.index(worktree).await?.current.clone())
+    }
+
     fn keep(&self, worktree: &Path, index: Option<Arc<Index>>) {
         let mut slots = self.slots.lock().expect("mention index lock");
         let slot = slots.entry(worktree.to_owned()).or_default();
@@ -377,7 +386,7 @@ pub async fn chat_mentions(
 }
 
 /// A checkout as the platform resolves it, so one folder is one index however it is spelled.
-fn checkout(worktree: &Path) -> Result<PathBuf, Failure> {
+pub(super) fn checkout(worktree: &Path) -> Result<PathBuf, Failure> {
     canonical_target(worktree)
         .map_err(|_| Failure::Missing("This checkout cannot be read now.".to_owned()))
 }

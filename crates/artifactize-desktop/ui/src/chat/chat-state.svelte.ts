@@ -2,6 +2,7 @@
 // the target (ACP agent + configOptions, or direct HTTP model + effort) chosen for its next turn,
 // Workspace Trust prompts, interactive permission responses, the Run reference to bring into view,
 // the picker's agents/providers, and what is typed in each composer. One owner, kept in AppState.
+import { tick } from "svelte";
 import { SvelteMap, SvelteSet } from "svelte/reactivity";
 import { GraphWorkspace } from "../monitor/graph-workspace.svelte";
 import {
@@ -18,6 +19,7 @@ import {
   type ChatSession,
   type ChatSessionView,
   type ChatShelf,
+  type ChatStarter,
   type ChatTarget,
   type ChatTrustRequirement,
   type ChatTurn,
@@ -28,6 +30,7 @@ import { keyOf } from "../monitor/monitor-state.svelte";
 import { providerEntries, readAgent, readAgentCatalogues, readProvider, type MenuAgent, type MenuProvider } from "./model-providers";
 import { overBound, preview, type Attached } from "./attachments";
 import { ChangesPanel } from "./changes-state.svelte";
+import { estimateText, isPlan, plansBefore, REVISE_PROMPT } from "./plan-card";
 
 class Composer {
   shown = $state("");
@@ -144,6 +147,10 @@ export class ChatModeState {
   readonly accepts = new SvelteMap<string, ChatAgentAccepts>();
   readonly #learning = new SvelteSet<string>();
   readonly respondingPermission = new SvelteSet<string>();
+  /** The Artifacts each plan card's plan may touch, as the library estimated them, by
+   * permission (J-CHAT-PLAN); asked once per card while the session is shown. */
+  readonly planTouches = new SvelteMap<string, string[]>();
+  readonly #estimating = new SvelteSet<string>();
   /** What `@` last found in a checkout for the text after it (J-CHAT-MENTION). */
   mentions = $state.raw<{ worktree: string; query: string; found: ChatMentions } | null>(null);
   #mentionAsks = 0;
@@ -177,11 +184,23 @@ export class ChatModeState {
   providerError = $state<string | null>(null);
   modelQuery = $state("");
   paneBranches = $state.raw<ChatBranch[]>([]);
+  /** The library has answered the Pane's first listing of the projects' checkouts. */
+  paneListed = $state(false);
+  /** Open folder (J-PROJECT-OPEN): the folder's path as typed, what the library refused and
+   * whether it is being opened; null while closed. */
+  openingFolder = $state.raw<{ typed: string; error: string | null; busy: boolean } | null>(null);
+  /** How far this machine is on the first-run path (J-CHAT-FIRST-RUN), as the library last
+   * said: an agent or API provider set up, and a Run started; null until read. */
+  connected = $state<boolean | null>(null);
+  verified = $state<boolean | null>(null);
+  /** What an empty session offers to start with, for the checkout it was read for
+   * (J-CHAT-STARTERS). */
+  starters = $state.raw<{ worktree: string; list: ChatStarter[] } | null>(null);
   readonly agentSessions = new SvelteMap<string, ChatAgentSessions | "loading" | { error: string }>();
   readonly openingAgentSessions = new SvelteSet<string>();
   /** One consent path for sending, discovery, or opening after an executable changed. */
   trustPrompt = $state.raw<{
-    action: { kind: "send"; id: string } | { kind: "discover" } | { kind: "open"; session: ChatAgentSession };
+    action: { kind: "send"; id: string; prompt?: string } | { kind: "discover" } | { kind: "open"; session: ChatAgentSession };
     worktree: string;
     requirement: ChatTrustRequirement;
     busy: boolean;
@@ -240,6 +259,7 @@ export class ChatModeState {
   #lists = 0;
   #providerReads = 0;
   #defaults = 0;
+  #starterReads = 0;
 
   constructor(
     readonly ipc: Commands,
@@ -286,6 +306,77 @@ export class ChatModeState {
     } catch {
       // Saved Chat rows are still available when their live checkout cannot be enumerated.
     }
+    this.paneListed = true;
+  }
+
+  /** Read again how far this machine is on the first-run path: whether an agent or an API
+   * provider is set up (J-ONBOARD's question) and whether a Run was started. */
+  async readFirstRun(): Promise<void> {
+    await Promise.all([
+      call(this.ipc.agentsSetUp()).then((connected) => (this.connected = connected), () => {}),
+      this.readVerified(),
+    ]);
+  }
+
+  /** Read again whether this machine has started a Run. Unread, the last answer stays. */
+  async readVerified(): Promise<void> {
+    try {
+      this.verified = (await call(this.ipc.chatFirstRun())).verified;
+    } catch {
+      // The checklist keeps what it last read; it is a guide, not a gate.
+    }
+  }
+
+  /** Open the Open folder dialog, its field empty. */
+  openFolder(): void {
+    this.openingFolder = { typed: "", error: null, busy: false };
+  }
+
+  /** Open the typed folder as a project: it joins the Pane's projects and New chat opens on it.
+   * A refusal stays in the dialog. */
+  async openProject(): Promise<boolean> {
+    const opening = this.openingFolder;
+    if (!opening || opening.busy || opening.typed.trim() === "") return false;
+    this.openingFolder = { ...opening, busy: true, error: null };
+    try {
+      const branch = await call(this.ipc.chatOpenProject(opening.typed.trim()));
+      this.openingFolder = null;
+      await this.listPaneFolders();
+      await this.newChat(branch.key, true);
+      return true;
+    } catch (failure) {
+      if (this.openingFolder) this.openingFolder = { ...this.openingFolder, busy: false, error: message(failure) };
+      return false;
+    }
+  }
+
+  /** Read what an empty session in `worktree` offers to start with; a later read wins. */
+  async readStarters(worktree: string): Promise<void> {
+    const mine = ++this.#starterReads;
+    try {
+      const list = await call(this.ipc.chatStarters(worktree));
+      if (mine === this.#starterReads) this.starters = { worktree, list: list ?? [] };
+    } catch {
+      if (mine === this.#starterReads) this.starters = { worktree, list: [] };
+    }
+  }
+
+  /** Send a starter's one prompt as the shown session's message, as Send would; what the
+   * composer holds stays in it. */
+  async start(prompt: string): Promise<void> {
+    const view = this.view;
+    if (
+      !view ||
+      view.activity !== "idle" ||
+      view.turns.length > 0 ||
+      view.session.unavailable !== null ||
+      view.session.shelf === "archived" ||
+      view.session.target === null ||
+      view.session.target.engine === "legacyClaudeAgent"
+    ) {
+      return;
+    }
+    await this.#submit(view.session.id, view.session.worktree, prompt);
   }
 
   async listAgentSessions(worktree: string, refresh = false): Promise<void> {
@@ -547,6 +638,7 @@ export class ChatModeState {
         void this.#learnAccepts(view.session.target.agent);
         this.#warmMentions(view.session.worktree);
       }
+      this.#estimatePlans(view);
       if (acknowledge) this.acknowledge();
     } catch (failure) {
       if (mine === this.#reads && this.selected === id) this.error = message(failure);
@@ -654,16 +746,17 @@ export class ChatModeState {
   /** Send what session `id`'s composer holds; the library decides whether the session takes it.
    * Trust's retry comes here past `send`'s checks of the shown session: the library held the
    * session while it checked the launcher, so a read from then may still say a turn runs. */
-  async #submit(id: string, worktree: string): Promise<void> {
+  async #submit(id: string, worktree: string, prompt?: string): Promise<void> {
     const composer = this.composer(id);
     if (!composer) return;
-    const text = composer.shown;
-    const attached = composer.attached;
+    // A starter's prompt goes on its own; the composer's draft stays where it is.
+    const text = prompt ?? composer.shown;
+    const attached = prompt === undefined ? composer.attached : [];
     if (text.trim() === "" || this.sending.has(id) || this.choosing.has(id) || this.stopping.has(id)) return;
     const view = this.view?.session.id === id ? this.view : null;
     this.sending.set(id, true);
     this.rejected.delete(id);
-    const finish = composer.begin();
+    const finish = prompt === undefined ? composer.begin() : () => {};
     const at = view?.turns.length;
     const priorReply = this.replies.get(id);
     if (at !== undefined) {
@@ -690,7 +783,7 @@ export class ChatModeState {
       if (outcome.kind === "trustRequired") {
         rollback();
         this.trustPrompt = {
-          action: { kind: "send", id },
+          action: { kind: "send", id, prompt },
           worktree,
           requirement: outcome.requirement,
           busy: false,
@@ -735,7 +828,7 @@ export class ChatModeState {
           await this.openAgentSession(prompt.worktree, prompt.action.session);
           break;
         case "send":
-          if (this.selected === prompt.action.id) await this.#submit(prompt.action.id, prompt.worktree);
+          if (this.selected === prompt.action.id) await this.#submit(prompt.action.id, prompt.worktree, prompt.action.prompt);
           break;
       }
     } catch (failure) {
@@ -745,18 +838,54 @@ export class ChatModeState {
     }
   }
 
-  /** Submit a user's choice for a pending ACP permission card (`PENDING -> SELECTED`). */
-  async respondPermission(sessionId: string, permissionId: string, optionId: string): Promise<void> {
-    if (this.respondingPermission.has(permissionId)) return;
+  /** Submit a user's choice for a pending ACP permission card (`PENDING -> SELECTED`); whether
+   * the library took it. */
+  async respondPermission(sessionId: string, permissionId: string, optionId: string): Promise<boolean> {
+    if (this.respondingPermission.has(permissionId)) return false;
     this.respondingPermission.add(permissionId);
     try {
       await call(this.ipc.chatPermissionRespond(sessionId, permissionId, optionId));
       if (this.selected === sessionId) await this.read();
       void this.list();
+      return true;
     } catch (failure) {
       if (this.selected === sessionId) this.error = message(failure);
+      return false;
     } finally {
       this.respondingPermission.delete(permissionId);
+    }
+  }
+
+  /** Revise… on a plan card (J-CHAT-PLAN): answer with the agent's own reject option, then put
+   * a follow-up in the composer, unless it holds a draft already, for the person to say what to
+   * change and send. Nothing is sent for them. */
+  async revisePlan(sessionId: string, permissionId: string, rejectOptionId: string): Promise<void> {
+    if (!(await this.respondPermission(sessionId, permissionId, rejectOptionId))) return;
+    const composer = this.composer(sessionId);
+    if (!composer || this.selected !== sessionId) return;
+    if (composer.empty) composer.type(REVISE_PROMPT);
+    // The field shows the follow-up once it is drawn; the caret then waits at its end.
+    await tick();
+    const field = this.panes.composer;
+    field?.focus();
+    field?.setSelectionRange(composer.shown.length, composer.shown.length);
+  }
+
+  /** Ask the library, once per plan card, which Artifacts its plan may touch. */
+  #estimatePlans(view: ChatView): void {
+    const plans = plansBefore(view.turns);
+    for (const block of view.turns.flatMap((turn) => turn.blocks)) {
+      if (block.kind !== "permission" || !isPlan(block)) continue;
+      const id = block.permissionId;
+      if (this.planTouches.has(id) || this.#estimating.has(id)) continue;
+      const text = estimateText(block, plans.get(id) ?? []);
+      if (text === "") continue;
+      this.#estimating.add(id);
+      void call(this.ipc.chatPlanArtifacts(view.session.worktree, text))
+        .then((touched) => this.planTouches.set(id, touched))
+        // An estimate that cannot be made shows nothing.
+        .catch(() => this.planTouches.set(id, []))
+        .finally(() => this.#estimating.delete(id));
     }
   }
 

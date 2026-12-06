@@ -277,6 +277,9 @@ impl Client {
                 request if request.required_revision() == wire::MCP_REVISION => {
                     "Update or restart the Chat daemon on the host to manage MCP servers."
                 }
+                Request::OpenProject { .. } => {
+                    "Update or restart the Chat daemon on the host to open a folder as a project."
+                }
                 _ => "Update the Chat daemon on the host to answer agent questions.",
             };
             return Err(Error::Version(reason));

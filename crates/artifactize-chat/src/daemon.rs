@@ -299,6 +299,9 @@ impl Daemon {
                     sessions: sessions(listed.sessions)?,
                 })
             }
+            Request::OpenProject { folder } => {
+                Reply::Project(cast(chat.open_project(&folder).await?)?)
+            }
             Request::Sessions {
                 worktree,
                 query,

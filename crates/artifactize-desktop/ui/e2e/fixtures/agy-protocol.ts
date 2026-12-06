@@ -22,6 +22,18 @@ export const AGY_PERMISSION_FILES = ["RELEASE.md", "CHANGELOG.md"];
 /** What the stand-in answers once the reviewer chose `optionId`. */
 export const agyChose = (optionId: string) => `The agent got ${optionId}.`;
 
+/** A prompt the stand-in answers by asking to leave plan mode, as the Claude bridge asks it: its
+ * plan's steps, then a standard `switch_mode` permission showing the plan with its options. A
+ * message that starts as Revise… leaves it asks again with the plan revised. */
+export const AGY_PLAN_PROMPT = "Plan the release notes update.";
+export const AGY_PLAN_REVISE = "Revise the plan: ";
+export const AGY_PLAN_TITLE = "Leave plan mode";
+export const AGY_PLAN = "1. Rewrite `release/notes.md`\n2. Check the wording";
+export const AGY_PLAN_STEP = "Rewrite the release notes";
+/** The Artifact of the release project whose folder holds what the plan names. */
+export const AGY_PLAN_ARTIFACTS = ["release"];
+export const AGY_PLAN_OPTIONS = [{ optionId: "approve-plan", name: "Approve plan", kind: "allow_once" }, { optionId: "reject-plan", name: "Reject plan", kind: "reject_once" }];
+
 /** Another permission turn, held until both the permission and the turn are cancelled. */
 export const AGY_STOP_PROMPT = "Rework the migration notes.";
 export const AGY_STOP_TOOL = "Edit MIGRATION.md";

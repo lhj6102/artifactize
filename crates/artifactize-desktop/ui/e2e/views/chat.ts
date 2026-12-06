@@ -16,6 +16,9 @@ type PermissionCard = { status: string; options: string[]; diffs: string[] };
  * each file with its count, and the sentence on what it leaves out. */
 type ChangesShown = { scope: string; total: string; wouldRun: string[] | null; files: string[]; note: string };
 const CHANGES = `${MAIN} section.panel[aria-label="Changes"]`;
+/** A plan card (J-CHAT-PLAN): its status, the plan's list items and inline code as read, its
+ * steps, the Artifacts it may touch and its actions. */
+type PlanCard = { status: string; plan: string[]; code: string[]; steps: string[]; touches: string[]; actions: string[] };
 
 /** In the page: the branch shown selected in Chat's New chat dialog, if it is open. */
 export function newChatBranch(): string | null {
@@ -276,6 +279,46 @@ export class Chat {
     await option.click();
   }
 
+  /** The newest plan card titled `title` in the conversation, if there is one. */
+  async plan(title: string): Promise<PlanCard | null> {
+    return this.browser.execute((name) => {
+      const card = [...document.querySelectorAll<HTMLElement>('main[aria-label="Chat"] .plan-card')]
+        .filter((each) => each.getAttribute("aria-label") === `Plan: ${name}`).at(-1);
+      if (!card) return null;
+      const texts = (selector: string) => [...card.querySelectorAll(selector)].map((each) => each.textContent?.trim() ?? "");
+      return {
+        status: card.querySelector(".perm-status")?.textContent?.trim() ?? "",
+        plan: texts(".plan-text li"),
+        code: texts(".plan-text code"),
+        steps: texts('[role="group"][aria-label="Plan steps"] li'),
+        touches: texts(".plan-touches .touched"),
+        actions: texts(".perm-actions button > span:first-child"),
+      };
+    }, title);
+  }
+
+  /** Wait until the newest plan card titled `title` satisfies `holds`. */
+  async planUntil(title: string, holds: (card: PlanCard) => boolean, what: string): Promise<PlanCard> {
+    return until(this.browser, () => this.plan(title), (card): card is PlanCard => card !== null && holds(card), what) as Promise<PlanCard>;
+  }
+
+  /** Click `action` (Accept, Revise… or Reject) on the newest plan card titled `title`. */
+  async choosePlan(title: string, action: "Accept" | "Revise…" | "Reject"): Promise<void> {
+    const card = `(//main[@aria-label="Chat"]//*[contains(concat(" ", normalize-space(@class), " "), " plan-card ") and @aria-label=${JSON.stringify(`Plan: ${title}`)}])[last()]`;
+    // A button's first words are the action; an option the agent may keep says so under them.
+    const button = this.browser.$(`${card}//button[span[1][normalize-space(.)=${JSON.stringify(action)}]]`);
+    await button.waitForEnabled({ timeoutMsg: `${action} on the plan card ${title} is enabled` });
+    await button.click();
+  }
+
+  /** Type `text` after what the composer holds, at its end. */
+  async append(text: string): Promise<void> {
+    const composer = this.browser.$(`${MAIN} textarea[aria-label="Message"]`);
+    const before = await composer.getValue();
+    await composer.addValue(text);
+    await holds(this.browser, async () => (await composer.getValue()) === before + text, `the composer shows ${text} typed after ${before}`);
+  }
+
   /** Read the Trust workspace modal's agent, scope, executable and SHA-256 facts, run `meanwhile`
    * while it still stands unanswered, then answer it. */
   async trustWorkspace(meanwhile: () => Promise<void> = async () => {}, answer: "Trust and continue" | "Cancel" = "Trust and continue"):
@@ -341,6 +384,77 @@ export class Chat {
     await fill(this.browser, field, "");
     await press(this.browser, ["Escape"], async () => !(await this.browser.$(field).isExisting())
       && await this.browser.$('[aria-label="Chats"]').$("button=New chat").isDisplayed(), "the top row is New chat and Search again");
+  }
+
+  /** The first-run checklist where the main area says how to start (J-CHAT-FIRST-RUN), each
+   * step's name, whether it is marked done and its action, if it shows one; null without it. */
+  firstRun(): Promise<{ name: string; done: boolean; action: string | null; usable: boolean }[] | null> {
+    return this.browser.execute((main) => {
+      const list = document.querySelector(`${main} section[aria-labelledby="first-run-title"]`);
+      if (!list) return null;
+      return [...list.querySelectorAll("li")].map((step) => {
+        const action = step.querySelector("button");
+        return {
+          name: step.querySelector(".step-name")?.textContent?.trim() ?? "",
+          done: step.querySelector('[role="img"]')?.getAttribute("aria-label") === "Done",
+          action: action?.textContent?.trim() ?? null,
+          usable: !!action && !action.disabled,
+        };
+      });
+    }, MAIN);
+  }
+
+  /** Wait until the checklist marks done exactly the steps `done` names, in its order, each
+   * other step showing its action; returns the steps. */
+  async firstRunUntil(done: string[], what: string): Promise<{ name: string; done: boolean; action: string | null; usable: boolean }[]> {
+    const steps = await until(this.browser, () => this.firstRun(), (shown) => !!shown && shown.length === 3
+      && shown.every((step) => step.done === done.includes(step.name.replace(/^\d+\. /, "")) && (step.done ? step.action === null : step.action !== null)), what);
+    return steps!;
+  }
+
+  /** What the main area says with no session shown, once no checklist stands there. */
+  async startLine(): Promise<string> {
+    const line = await until(this.browser, () => this.browser.execute((main) => document.querySelector(`${main} section[aria-labelledby="first-run-title"]`)
+      ? null : document.querySelector(`${main} .start .empty`)?.textContent?.trim() ?? null, MAIN), (said) => !!said, "the main area says how to start, without the checklist");
+    return line!;
+  }
+
+  /** Open `folder` as a project from Open folder…, in the first-run checklist or after the
+   * Pane's projects, and wait until New chat opens on it (J-PROJECT-OPEN). */
+  async openFolder(folder: string, from: "checklist" | "pane"): Promise<void> {
+    const opener = from === "checklist"
+      ? this.browser.$(`${MAIN} section[aria-labelledby="first-run-title"]`).$("button=Open folder…")
+      : this.browser.$('[aria-label="Chats"]').$("button=Open folder…");
+    await opener.waitForClickable({ timeoutMsg: `timed out: the ${from} offers Open folder…` });
+    await opener.click();
+    const dialog = '[role="dialog"].open-folder';
+    await this.browser.$(dialog).waitForDisplayed({ timeoutMsg: "timed out: Open folder opened" });
+    await fill(this.browser, `${dialog} input[aria-label="Folder"]`, folder);
+    await this.browser.$(dialog).$("button=Open").click();
+    await this.browser.$(dialog).waitForDisplayed({ reverse: true, timeoutMsg: "timed out: Open folder closed once the folder was opened" });
+    await this.browser.$(DIALOG).waitForDisplayed({ timeoutMsg: "timed out: New chat opened on the folder" });
+  }
+
+  /** Close New chat without creating a session. */
+  async cancelNewChat(): Promise<void> {
+    await this.browser.$(DIALOG).$("button=Cancel").click();
+    await this.browser.$(DIALOG).waitForDisplayed({ reverse: true, timeoutMsg: "timed out: New chat closed" });
+  }
+
+  /** The starters the shown empty session offers (J-CHAT-STARTERS), by name, with whether each
+   * can be used now. */
+  starters(): Promise<{ name: string; usable: boolean }[]> {
+    return this.browser.execute((main) => [...document.querySelectorAll<HTMLButtonElement>(`${main} [role="group"][aria-label="Start with"] button`)]
+      .map((card) => ({ name: document.getElementById(card.getAttribute("aria-labelledby") ?? "")?.textContent?.trim() ?? "", usable: !card.disabled })), MAIN);
+  }
+
+  /** Click the starter `name`, once it can be used, and wait until the conversation shows the
+   * message it sent and the starters are gone. */
+  async start(name: string, says: string): Promise<void> {
+    await until(this.browser, () => this.starters(), (shown) => shown.some((card) => card.name === name && card.usable), `the starter ${name} can be used`);
+    await this.browser.$(`${MAIN} [role="group"][aria-label="Start with"]`).$(`button*=${name}`).click();
+    await this.says(says);
+    await holds(this.browser, async () => (await this.starters()).length === 0, "the starters are gone once a message was sent");
   }
 
   /** The projects in the Pane, in order, each with whether it is open. */

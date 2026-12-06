@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { renameSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
-import { AGY_LINK, AGY_MENTION_ANSWER, AGY_MENTION_PROMPT, AGY_SAVED_PROMPT, AGY_SAVED_REPLY, AGY_SAVED_TITLE, AGY_STOP_FINAL, AGY_STOP_PROMPT, AGY_STOP_TOOL } from "../fixtures/agy-protocol.ts";
+import { AGY_LINK, AGY_MENTION_ANSWER, AGY_MENTION_PROMPT, AGY_PLAN_ARTIFACTS, AGY_PLAN_PROMPT, AGY_PLAN_REVISE, AGY_PLAN_STEP, AGY_PLAN_TITLE, AGY_SAVED_PROMPT, AGY_SAVED_REPLY, AGY_SAVED_TITLE, AGY_STOP_FINAL, AGY_STOP_PROMPT, AGY_STOP_TOOL } from "../fixtures/agy-protocol.ts";
 import { AGY_ANSWER, AGY_COMMAND, AGY_COMMAND_ANSWER, AGY_COMMAND_EXIT, AGY_COMMAND_OUTPUT, AGY_COMMAND_TITLE, AGY_MODELS, AGY_PARTIAL, AGY_PERMISSION_FILES, AGY_PERMISSION_OPTIONS, AGY_PERMISSION_PROMPT, AGY_PERMISSION_TITLE, AGY_PROMPT, agyChose, antigravity, SIGN_IN_CODE, SIGN_IN_URL } from "../fixtures/antigravity.ts";
 import { browserHandoffs, standInBrowser } from "../fixtures/browser.ts";
 import { claudeCode } from "../fixtures/claude.ts";
@@ -248,8 +248,8 @@ export const scenarios: Scenario[] = [
 
   scenario({
     id: "settings-antigravity",
-    title: "Antigravity is Chat only and says why; its setup checks its CLI installation and version, cancels and finishes sign-in by hand, lists its account's models for Chat, trusts the workspace in Chat, runs a command the agent offers and shows the context it uses, names a file, an Artifact and a Run with @, stops a turn, revokes trust, and signs out",
-    journeys: ["J-SET-ANTIGRAVITY", "J-SET-SIGN-IN", "J-SET-CAPABILITIES", "J-CHAT-SEND", "J-CHAT-STOP", "J-CHAT-COMMANDS", "J-CHAT-USAGE", "J-CHAT-MENTION"],
+    title: "Antigravity is Chat only and says why; its setup checks its CLI installation and version, cancels and finishes sign-in by hand, lists its account's models for Chat, trusts the workspace in Chat, runs a command the agent offers and shows the context it uses, names a file, an Artifact and a Run with @, revises then accepts a plan, stops a turn, revokes trust, and signs out",
+    journeys: ["J-SET-ANTIGRAVITY", "J-SET-SIGN-IN", "J-SET-CAPABILITIES", "J-CHAT-SEND", "J-CHAT-STOP", "J-CHAT-COMMANDS", "J-CHAT-USAGE", "J-CHAT-MENTION", "J-CHAT-PLAN"],
     prepare: async (own) => {
       const fixture = await createRelease(own);
       return { fixture, args: ["--repo", fixture.repo], ...antigravity(fixture, standInBrowser(fixture, environment(fixture))) };
@@ -369,6 +369,31 @@ export const scenarios: Scenario[] = [
         { type: "resource_link", uri: AGY_LINK, name: AGY_LINK },
       ], "the command reached the agent as typed, with its attachment and no preamble");
       await app.chat.usage("25%", "50k of 200k tokens");
+      // Leaving plan mode is a plan card: the plan, its steps and the Artifacts it may touch.
+      // Revise… answers with the agent's reject option and leaves a follow-up in the composer,
+      // unsent; sent, the agent plans again, and Accept answers with its allow option.
+      await app.chat.send(AGY_PLAN_PROMPT, false);
+      const proposed = await app.chat.planUntil(AGY_PLAN_TITLE, (card) => card.status === "Waiting" && card.touches.length > 0, "the plan card waits with its estimate");
+      assert.deepEqual(proposed.actions, ["Accept", "Revise…", "Reject"]);
+      assert.deepEqual(proposed.plan, ["Rewrite release/notes.md", "Check the wording"], "the plan reads as Markdown");
+      assert.deepEqual(proposed.code, ["release/notes.md"], "the plan's inline code reads as code");
+      assert.deepEqual(proposed.steps, [AGY_PLAN_STEP], "the session's latest plan steps");
+      assert.deepEqual(proposed.touches, AGY_PLAN_ARTIFACTS, "the Artifact whose folder holds what the plan names");
+      const promptsBeforeRevise = readTextIfExists(prompts);
+      await app.chat.choosePlan(AGY_PLAN_TITLE, "Revise…");
+      await app.chat.says(agyChose("reject-plan"));
+      await app.chat.planUntil(AGY_PLAN_TITLE, (card) => card.status === "Rejected" && card.actions.length === 0, "the revised plan's card is settled");
+      await app.chat.finished();
+      assert.equal((await app.chat.composeState()).draft, AGY_PLAN_REVISE, "Revise… leaves the follow-up in the composer");
+      assert.equal(readTextIfExists(prompts), promptsBeforeRevise, "Revise… sends nothing by itself");
+      await app.chat.append("keep the old heading");
+      await app.chat.sendTyped();
+      await app.chat.says(`${AGY_PLAN_REVISE}keep the old heading`);
+      await app.chat.planUntil(AGY_PLAN_TITLE, (card) => card.status === "Waiting" && card.actions.length === 3, "the agent asks again with its revised plan");
+      await app.chat.choosePlan(AGY_PLAN_TITLE, "Accept");
+      await app.chat.says(agyChose("approve-plan"));
+      await app.chat.planUntil(AGY_PLAN_TITLE, (card) => card.status === "Accepted" && card.actions.length === 0, "the accepted plan's card is settled");
+      await app.chat.finished();
       // `@` names a file of the checkout, an Artifact of its Current and its Run: each waits as
       // a chip, goes to the agent as standard ACP content, and shows under the sent message.
       const [{ id: run }] = savedRuns(fixture);
