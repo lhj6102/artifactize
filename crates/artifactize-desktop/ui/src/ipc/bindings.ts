@@ -725,6 +725,8 @@ export type ChatBlock = { kind: "text"; text: string } | { kind: "thought"; text
 content: ChatToolContent[] } | { kind: "plan"; steps: ChatPlanStep[] } | { kind: "question"; questionId: string; fields: ChatQuestionField[]; status: ChatQuestionStatus } | { kind: "permission"; permissionId: string; title: string; toolKind: ChatToolKind; summary: string; detail: string | null; options: ChatPermissionOption[]; status: ChatPermissionStatus; selectedOptionId: string | null; 
 /**  The tool call the request is about, and what it shows of it. */
 callId: string | null; content: ChatToolContent[] } | { kind: "notice"; text: string } | 
+/**  A Task the agent started, how it stands and its links (CC-TYPED). */
+{ kind: "task"; task: ChatTask } | 
 /**  A message's image, audio, resource or link, in its place among the message's text. */
 { kind: "content"; content: ChatToolContent } | { kind: "handoff"; from: string; to: string; summary: string } | 
 /**  A Run a tool of the conversation refers to (DS-RUN-REFERENCE). */
@@ -841,6 +843,12 @@ export type ChatLauncherFingerprint = {
 
 /**  How one line of a change reads. */
 export type ChatLineKind = "kept" | "added" | "removed";
+
+/**  A link as the agent's server gave it, not interpreted. */
+export type ChatLink = {
+	uri: string,
+	label: string | null,
+};
 
 export type ChatMcpBuiltIn = {
 	name: string,
@@ -1105,6 +1113,23 @@ export type ChatStarterKind =
 "fix";
 
 export type ChatTarget = { engine: "direct"; backend: ChatDirectBackend; model: string; effort?: string | null } | { engine: "acp"; agent: string; config?: ChatConfigSelection[] } | { engine: "legacyClaudeAgent"; model: string; effort?: string | null };
+
+/**
+ *  A Task the agent started (CC-TYPED); one that refers to a Run shows as its Run reference
+ *  (DS-RUN-REFERENCE), and any other as a quiet line.
+ */
+export type ChatTask = {
+	id: string,
+	tool: string,
+	status: ChatTaskStatus,
+	message: string | null,
+	result: string | null,
+	links: ChatLink[],
+	/**  The Runs its links name, in order. */
+	runs: string[],
+};
+
+export type ChatTaskStatus = "working" | "inputRequired" | "completed" | "failed" | "cancelled";
 
 /**
  *  One item of what an agent reported about a tool call, in its order, as the conversation shows

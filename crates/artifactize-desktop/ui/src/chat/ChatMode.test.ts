@@ -337,7 +337,9 @@ it("lists sessions by project, sends a message and shows the turn as the library
     blocks: [
       { kind: "text", text: "Looking at the total." },
       tool({ name: "edit", arguments: JSON.stringify({ path: "checkout/total.ts", old_text: "a", new_text: "b\nc" }), output: "ok", failed: false, toolKind: "edit", summary: "edit checkout/total.ts +2 −1" }),
+      { kind: "task", task: { id: "task-1", tool: "artifactize__verify", status: "working", message: "Verifying", result: null, links: [{ uri: "artifactize:run/run-9", label: null }], runs: ["run-9"] } },
       { kind: "run", card: { id: "run-9", state: "red", failed: ["checkout/unit"], waiting: [] } },
+      { kind: "task", task: { id: "task-2", tool: "other__work", status: "inputRequired", message: null, result: null, links: [], runs: [] } },
     ],
     state: { kind: "completed" },
   }];
@@ -349,6 +351,9 @@ it("lists sessions by project, sends a message and shows the turn as the library
   const card = log.querySelector<HTMLElement>('[data-run="run-9"]')!;
   expect(card.textContent).toContain("RED");
   expect(card.textContent).toContain("checkout/unit");
+  // A Task that refers to a Run shows as its Run reference; another Task is a quiet line.
+  expect(within(log).queryByText("Verifying")).toBeNull();
+  expect(within(log).getByText("other__work: waiting for input").tagName).toBe("P");
   // Open in Verify shows that Run in Verify.
   await fireEvent.click(within(card).getByRole("button", { name: /Open in Verify/ }));
   expect(app.mode).toBe("verify");

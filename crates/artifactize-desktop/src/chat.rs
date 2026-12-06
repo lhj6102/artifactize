@@ -948,6 +948,10 @@ pub enum ChatBlock {
     Notice {
         text: String,
     },
+    /// A Task the agent started, how it stands and its links (CC-TYPED).
+    Task {
+        task: ChatTask,
+    },
     /// A message's image, audio, resource or link, in its place among the message's text.
     Content {
         content: ChatToolContent,
@@ -961,6 +965,85 @@ pub enum ChatBlock {
     Run {
         card: ChatRun,
     },
+}
+
+/// A Task the agent started (CC-TYPED); one that refers to a Run shows as its Run reference
+/// (DS-RUN-REFERENCE), and any other as a quiet line.
+#[derive(Debug, Clone, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatTask {
+    pub id: String,
+    pub tool: String,
+    pub status: ChatTaskStatus,
+    pub message: Option<String>,
+    pub result: Option<String>,
+    pub links: Vec<ChatLink>,
+    /// The Runs its links name, in order.
+    pub runs: Vec<RunKey>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum ChatTaskStatus {
+    Working,
+    InputRequired,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+impl From<client::TaskStatus> for ChatTaskStatus {
+    fn from(status: client::TaskStatus) -> Self {
+        match status {
+            client::TaskStatus::Working => Self::Working,
+            client::TaskStatus::InputRequired => Self::InputRequired,
+            client::TaskStatus::Completed => Self::Completed,
+            client::TaskStatus::Failed => Self::Failed,
+            client::TaskStatus::Cancelled => Self::Cancelled,
+        }
+    }
+}
+
+/// A link as the agent's server gave it, not interpreted.
+#[derive(Debug, Clone, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatLink {
+    pub uri: String,
+    pub label: Option<String>,
+}
+
+impl From<client::Task> for ChatTask {
+    fn from(task: client::Task) -> Self {
+        let runs = task
+            .links
+            .iter()
+            .filter_map(|link| run_link::linked(&link.uri))
+            .fold(Vec::new(), |mut runs, run| {
+                if !runs.contains(&run) {
+                    runs.push(run);
+                }
+                runs
+            })
+            .into_iter()
+            .map(RunKey::from)
+            .collect();
+        Self {
+            id: task.id,
+            tool: task.tool,
+            status: task.status.into(),
+            message: task.message,
+            result: task.result,
+            links: task
+                .links
+                .into_iter()
+                .map(|link| ChatLink {
+                    uri: link.uri,
+                    label: link.label,
+                })
+                .collect(),
+            runs,
+        }
+    }
 }
 
 impl From<client::Block> for ChatBlock {
@@ -1060,11 +1143,7 @@ impl From<client::Block> for ChatBlock {
             client::Block::Content { content } => Self::Content {
                 content: content.into(),
             },
-            client::Block::Task { task } => Self::Notice {
-                text: task
-                    .message
-                    .unwrap_or_else(|| format!("{}: {:?}", task.tool, task.status)),
-            },
+            client::Block::Task { task } => Self::Task { task: task.into() },
             client::Block::Links { links } => Self::Notice {
                 text: links
                     .into_iter()
@@ -1682,7 +1761,6 @@ async fn conversation(
                         blocks.push(client::Block::Links { links: others }.into());
                     }
                 }
-                client::Block::Task { .. } if !refers.is_empty() => {}
                 block => blocks.push(block.into()),
             }
             for run in new {
@@ -2083,6 +2161,15 @@ mod tests {
                 .map(|block| match block {
                     ChatBlock::Run { card } => format!("run {}", card.id.clone().into_inner()),
                     ChatBlock::Notice { text } => format!("notice {text}"),
+                    ChatBlock::Task { task } => format!(
+                        "task {} {}",
+                        task.id,
+                        task.runs
+                            .iter()
+                            .map(|run| run.clone().into_inner().to_string())
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    ),
                     _ => "other".into(),
                 })
                 .collect::<Vec<_>>()
@@ -2090,8 +2177,9 @@ mod tests {
         assert_eq!(
             kinds(&shown[0]),
             [
+                "task task run-one",
                 "run run-one",
-                "notice Working elsewhere",
+                "task other ",
                 "notice https://example.test/report"
             ]
         );

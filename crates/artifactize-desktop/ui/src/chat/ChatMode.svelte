@@ -38,7 +38,7 @@
   import { commandText, cost, suggestCommands, tokens } from "./agent-commands";
   import { IMAGE_TYPES, link, pickable, readFile } from "./attachments";
   import { mentionAt, mentionIcon, mentionName, sameMention, withMention } from "./mentions";
-  import { activity } from "./tool-line";
+  import { activity, taskStatus } from "./tool-line";
   import { places } from "../shell/find";
   import ChatActivity from "./ChatActivity.svelte";
   import ToolContent from "./ToolContent.svelte";
@@ -666,6 +666,9 @@
       <PermissionCard permission={part.block} sessionId={session?.id ?? null} steps={plans.get(part.block.permissionId)} />
     {:else if part.block.kind === "notice"}
       <p class="notice-block" role="status">{part.block.text}</p>
+    {:else if part.block.kind === "task"}
+      <!-- A Task with no Run: one quiet line, as a notice (D-CHAT-13). -->
+      <p class="notice-block" role="status">{part.block.task.message ?? `${part.block.task.tool}: ${taskStatus[part.block.task.status]}`}</p>
     {:else if part.block.kind === "handoff"}
       <!-- One quiet line, as a notice (D-CHAT-13). -->
       <p class="notice-block" role="status">Continued from {part.block.from} to {part.block.to}</p>
