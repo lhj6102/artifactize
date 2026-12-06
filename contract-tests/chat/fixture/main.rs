@@ -674,7 +674,8 @@ fn agent() -> Result<()> {
                         json!({"jsonrpc":"2.0","id":"consent","method":"session/request_permission","params":{"sessionId":"fixture",
                             "toolCall":{"toolCallId":"edit","title":"Edit two files","kind":"edit","status":"pending",
                                 "content":[{"type":"diff","path":"a.rs","oldText":"a","newText":"b"}]},
-                            "options":[{"optionId":"yes","name":"Allow","kind":"allow_once"}]}}),
+                            "options":[{"optionId":"yes","name":"Allow","kind":"allow_once"},{"optionId":"always","name":"Always allow","kind":"allow_always"},
+                                {"optionId":"no","name":"Reject","kind":"reject_once"},{"optionId":"never","name":"Always reject","kind":"reject_always"}]}}),
                     )?;
                     while let Some(response) = receive_peer(&mut input, &mut observations, "acp")? {
                         if permission_reply(&response, &mut observations)? {

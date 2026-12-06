@@ -68,3 +68,9 @@ export function settledLabel(
 export function estimateText(permission: Permission, steps: ChatPlanStep[]): string {
   return [planText(permission.content), ...steps.map((step) => step.content)].filter((text) => text !== "").join("\n");
 }
+
+/** Whether a card says an option may be saved in the agent's own settings: only an always
+ * option the library flags, so a once option never says it, whatever a daemon sends (Q-4). */
+export function mayBeSaved(option: ChatPermissionOption): boolean {
+  return option.persistsInAgentSettings && (option.kind === "allow_always" || option.kind === "reject_always");
+}

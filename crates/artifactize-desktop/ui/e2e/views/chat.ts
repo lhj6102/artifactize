@@ -11,7 +11,9 @@ const COMPOSER_CHIPS = `${MAIN} .composer ul[aria-label="Attachments"]`;
 /** A first question or permission can follow ACP initialize (15 s) plus session/open (30 s),
  * including the admitted executable rechecks before those requests reach the agent. */
 export const ACP_START_TIMEOUT = 60_000;
-type PermissionCard = { status: string; options: string[]; diffs: string[] };
+/** A permission card: its status, its option buttons, the diffs it shows, and whether it is
+ * folded to its one line, as a settled card is. */
+type PermissionCard = { status: string; options: string[]; diffs: string[]; folded: boolean };
 /** The Changes panel: whose edits it shows, their count, what would run (null until checked),
  * each file with its count, and the sentence on what it leaves out. */
 type ChangesShown = { scope: string; total: string; wouldRun: string[] | null; files: string[]; note: string };
@@ -240,6 +242,7 @@ export class Chat {
         status: card.querySelector(".perm-status")?.textContent?.trim() ?? "",
         options: [...card.querySelectorAll(".perm-actions button > span:first-child")].map((each) => each.textContent?.trim() ?? ""),
         diffs: [...card.querySelectorAll(".diff")].map((each) => each.getAttribute("aria-label") ?? ""),
+        folded: card.querySelector("details:not([open])") !== null,
       };
     }, title);
   }

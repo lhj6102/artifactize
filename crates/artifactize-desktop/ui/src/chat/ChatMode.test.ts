@@ -1642,7 +1642,9 @@ it("renders rich ACP blocks, discloses persistence for any selected option, and 
   // The card shows the tool call it is about, with its diff.
   const card = log.getByRole("region", { name: "Permission request: Run cargo test" });
   expect(within(card).getByLabelText("Diff for src/app.rs").textContent).toContain("new line");
-  const once = log.getByRole("button", { name: "Allow once May be saved in agent settings" });
+  // Only the always option may be saved in the agent's settings, even when an older daemon
+  // flags the once option too.
+  const once = log.getByRole("button", { name: "Allow once" });
   expect(log.getByRole("button", { name: "Always allow May be saved in agent settings" })).toBeTruthy();
   await fireEvent.click(once);
   expect(calls.find(({ cmd }) => cmd === "chat_permission_respond")?.args).toEqual({
@@ -2084,4 +2086,28 @@ it("an ended turn that changed files says so in one line, which opens its change
   expect(calls.some(({ cmd }) => cmd === "chat_send")).toBe(false);
   await fireEvent.click(within(panel).getByRole("button", { name: "Close (Esc)" }));
   await waitFor(() => expect(screen.queryByRole("region", { name: "Changes" })).toBeNull());
+});
+
+it("a settled permission card folds to one line, its title and how it was settled, which a click unfolds", async () => {
+  const { state } = backend();
+  state.turns = [{
+    attachments: [], user: "Patch it", state: { kind: "completed" },
+    blocks: [{
+      kind: "permission", permissionId: "perm-9", title: "Edit src/app.rs", toolKind: "edit", summary: "edit src/app.rs", detail: null,
+      status: "delivered", selectedOptionId: "once", callId: "edit-9",
+      content: [{ kind: "diff", diff: { path: "src/app.rs", oldText: "old line", newText: "new line", truncated: false } }],
+      options: [{ optionId: "once", name: "Allow once", kind: "allow_once", persistsInAgentSettings: false }],
+    }],
+  }];
+  show();
+  await fireEvent.click(await screen.findByRole("button", { name: /Fix checkout rounding/ }));
+  const card = await screen.findByRole("region", { name: "Permission request: Edit src/app.rs" });
+  const line = card.querySelector("summary")!;
+  expect(line.textContent?.replace(/\s+/g, " ").trim()).toBe("Edit src/app.rs Chosen: Allow once");
+  expect(within(card).queryAllByRole("button", { name: /Allow once/ })).toHaveLength(0);
+  const details = card.querySelector("details")!;
+  expect(details.open).toBe(false);
+  await fireEvent.click(line);
+  expect(details.open).toBe(true);
+  expect(within(card).getByLabelText("Diff for src/app.rs").textContent).toContain("new line");
 });
