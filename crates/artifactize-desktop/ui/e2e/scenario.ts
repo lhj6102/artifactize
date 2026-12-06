@@ -95,6 +95,9 @@ export async function keepEvidence(id: string, evidence: NativePath, failure: st
  * flow left it, for a failure that comes after its app has stopped (its teardown's). */
 export const LAST_WINDOW = "last-window.png";
 
+/** Temporary native ACP trace, kept on failure without recording any wire payload. */
+export const ACP_TRACE = "acp-trace.log";
+
 /** The file a scenario's spec writes into its folder once its run has passed to its end. */
 export const COMPLETED = "completed";
 

@@ -95,7 +95,9 @@ impl<W: AsyncWrite + Unpin> Outbound<W> {
         write_timeout: Duration,
         before_write: impl FnOnce() -> Result<(), Problem>,
     ) -> Result<(), Problem> {
+        let trace = super::platform::e2e_trace::Phase::begin("outbound authorization");
         let rechecked = self.recheck(value["method"].as_str(), redactor).await?;
+        trace.done();
         self.send_rechecked(rechecked, value, agent_name, write_timeout, before_write)
             .await
     }

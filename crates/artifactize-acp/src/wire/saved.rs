@@ -172,6 +172,7 @@ impl Connection {
         cwd: &Path,
         mcp_servers: &[McpServer],
     ) -> Result<ReplayedSession, Problem> {
+        let preparing = crate::platform::e2e_trace::Phase::begin("prepare ACP reopen");
         self.outbound.require_cwd(cwd)?;
         let mcp_servers = self.checked_mcp_servers(cwd, mcp_servers).await?;
         let mut params = serde_json::to_value(LoadSessionParams {
@@ -194,8 +195,11 @@ impl Connection {
             }
             Open::Load | Open::Replay => Request::Load,
         };
+        preparing.done();
         let method = request.method();
+        let trace = crate::platform::e2e_trace::Phase::begin(method);
         let id = self.send_request(request, params).await?;
+        trace.mark("awaiting resume or load reply");
         let result = tokio::time::timeout(SESSION_OPEN_TIMEOUT, async {
             let mut history = Vec::new();
             let mut bytes = 0;
@@ -224,6 +228,7 @@ impl Connection {
                         id: response,
                         reply: Reply::Loaded(raw),
                     } if id == response => {
+                        trace.mark("resume or load replied");
                         truncated |= matches!(open, Open::Replay)
                             && self.outbound.is_bundled()
                             && raw
@@ -284,6 +289,7 @@ impl Connection {
             }
         })
         .await;
+        trace.done();
         result.unwrap_or_else(|_| {
             Err(Problem::Failed(format!(
                 "{} timed out while handling ACP {method}.",

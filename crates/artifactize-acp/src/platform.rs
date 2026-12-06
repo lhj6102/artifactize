@@ -4,6 +4,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub mod e2e_trace;
 pub mod environment;
 pub(crate) mod image;
 pub(crate) mod launch_source;

@@ -59,19 +59,23 @@ struct WorkspaceInputs {
 
 impl VerifiedAcpLaunch {
     fn workspace_inputs(&self, worktree: &Path) -> Result<WorkspaceInputs, Problem> {
+        let trace = platform::e2e_trace::Phase::begin("workspace inputs");
         let directory = platform::open_verified_worktree(worktree).map_err(|error| {
             Problem::Failed(format!(
                 "Cannot open ACP worktree {}: {error}.",
                 platform::path_text(worktree)
             ))
         })?;
+        trace.mark("directory opened");
         let identity = repository::identify(worktree);
+        trace.mark("Git identity read");
         let sources = Sources::new(Some(worktree), &identity)
             .map_err(|error| Problem::Failed(error.to_string()))?;
         let inventory = self
             .state
             .launch_inventory(&sources)
             .map_err(|error| launch_problem(error, &Inventory::default().stream()))?;
+        trace.done();
         Ok(WorkspaceInputs {
             directory,
             identity,
@@ -89,6 +93,7 @@ impl VerifiedAcpLaunch {
         stage: bool,
         redact_with: &Inventory,
     ) -> Result<(Launcher, std::fs::File), Problem> {
+        let trace = platform::e2e_trace::Phase::begin("workspace launch plan");
         let WorkspaceInputs {
             directory: verified_cwd,
             identity,
@@ -116,6 +121,7 @@ impl VerifiedAcpLaunch {
         } else {
             None
         };
+        trace.mark("catalogue resolved");
         let launcher = Launcher::plan(
             &active_spec,
             Arguments::Launch(&active_spec.args),
@@ -125,6 +131,7 @@ impl VerifiedAcpLaunch {
             stage,
         )
         .map_err(|error| launch_problem(error, &redactor))?;
+        trace.mark("launcher built");
         let current = &launcher.fingerprint;
         let scope = TrustScope::for_worktree(worktree, &identity).map_err(Problem::Failed)?;
         if scope != self.scope {
@@ -173,6 +180,7 @@ impl VerifiedAcpLaunch {
                         ),
                     })));
                 }
+                trace.done();
                 Ok((launcher, verified_cwd))
             }
             Ok(()) => Err(Problem::TrustRequired(Box::new(TrustRequirement {
@@ -353,6 +361,7 @@ impl VerifiedAcpLaunch {
         session: Option<(native::Invocation, platform::FileIdentity)>,
         register: impl FnOnce(process::ChildIdentity) -> std::io::Result<R>,
     ) -> Result<(CliIo, DirectProcess, StreamRedactor), Problem> {
+        let trace = platform::e2e_trace::Phase::begin("workspace native launch");
         let spec = &self.spec;
         let mut inventory = inventory.clone();
         let launch = self.clone();
@@ -372,6 +381,7 @@ impl VerifiedAcpLaunch {
         })
         .await
         .map_err(|error| Problem::Failed(error.to_string()))??;
+        trace.mark("plan ready");
         let workspace = platform::file_identity(&directory)
             .map_err(|error| Problem::Failed(error.to_string()))?;
         if session
@@ -402,6 +412,7 @@ impl VerifiedAcpLaunch {
         };
         let (mut child, (live, registration)) = launch
             .spawn_native_registered(Console::Inherit, async |admission| {
+                trace.mark("native child created");
                 let registration = register(admission.identity)?;
                 let live = LiveChild::identify(admission)?;
                 for stage in &stages {
@@ -423,17 +434,22 @@ impl VerifiedAcpLaunch {
                         "ACP Workspace Trust changed before admission",
                     ));
                 }
+                trace.mark("registered and checked");
                 Ok((live, registration))
             })
             .await
             .map_err(|error| {
+                trace.io_error(&error);
                 Problem::Failed(
                     redactor.redact_all(&format!("Cannot start {}: {error}.", spec.name)),
                 )
             })?;
+        trace.mark("spawn returned");
         live.validate(&mut child).await.map_err(|error| {
+            trace.io_error(&error);
             Problem::Failed(redactor.redact_all(&format!("Cannot start {}: {error}.", spec.name)))
         })?;
+        trace.done();
         let stdout = child.stdout().take().expect("ACP stdout is piped");
         let stdin = child.stdin().take().expect("ACP stdin is piped");
         let mut stderr = child.stderr().take().expect("ACP stderr is piped");
@@ -547,8 +563,12 @@ impl DirectProcess {
     }
 
     async fn terminate(mut self) -> String {
+        let trace = platform::e2e_trace::Phase::begin("stop workspace child");
         let _ = process::terminate(&mut self.child).await;
-        self.stderr.await.expect("ACP stderr reader task")
+        trace.mark("child stopped; draining stderr");
+        let stderr = self.stderr.await.expect("ACP stderr reader task");
+        trace.done();
+        stderr
     }
 }
 

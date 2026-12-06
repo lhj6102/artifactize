@@ -162,6 +162,8 @@ impl Chat {
         agent: &AgentId,
         id: &SessionId,
     ) -> Result<Session, Problem> {
+        let trace =
+            artifactize_acp::platform::e2e_trace::Phase::begin("daemon import agent session");
         let (worktree, checkout) = checkout_for(workspace, None)
             .await
             .map_err(Problem::Failed)?;
@@ -210,6 +212,7 @@ impl Chat {
                 Registration::new(&owner, identity)
             })
             .await?;
+        trace.mark("replay child spawned");
         let replay = async {
             let capabilities = connection.initialize().await?.capabilities;
             if !capabilities.load_session {
@@ -231,6 +234,7 @@ impl Chat {
         }
         drop(connection);
         let _ = child.terminate().await;
+        trace.mark("replay child stopped");
         let (replay, mcp) = replay?;
         let remote_id = if replay.pending_fork.is_some() {
             record.id.clone()
@@ -253,6 +257,7 @@ impl Chat {
         .await
         .map_err(Problem::Failed)?
         .map_err(Problem::Failed)?;
+        trace.done();
         let session = Session {
             id: id.clone(),
             title,

@@ -1837,7 +1837,9 @@ impl Connection {
         timeout: Duration,
     ) -> Result<Reply, Problem> {
         let method = request.method();
+        let trace = platform::e2e_trace::Phase::begin(method);
         let request_id = self.send_request(request, params).await?;
+        trace.mark("awaiting reply");
         let outcome = tokio::time::timeout(timeout, async {
             loop {
                 match self.next_raw_frame(method).await? {
@@ -1890,6 +1892,12 @@ impl Connection {
             }
         })
         .await;
+        trace.mark(match &outcome {
+            Ok(Ok(_)) => "reply ok",
+            Ok(Err(_)) => "reply error",
+            Err(_) => "reply deadline",
+        });
+        trace.done();
         outcome.unwrap_or_else(|_| {
             Err(Problem::Failed(format!(
                 "{} timed out while handling ACP {method}.",
@@ -1919,6 +1927,7 @@ impl Connection {
     }
 
     async fn send_request(&mut self, request: Request, params: Value) -> Result<u64, Problem> {
+        let trace = platform::e2e_trace::Phase::begin(request.method());
         self.next_request_id += 1;
         let id = self.next_request_id;
         self.outbound
@@ -1951,6 +1960,8 @@ impl Connection {
                 },
             )
             .await?;
+        trace.mark("frame written");
+        trace.done();
         Ok(id)
     }
 

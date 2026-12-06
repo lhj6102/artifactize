@@ -19,6 +19,14 @@ const ownServer = process.env.DESKTOP_TEST_AGY_MCP;
 /** A Run the saved terminal session verified, when it did. */
 const savedRun = process.env.DESKTOP_TEST_AGY_SAVED_RUN;
 if (!signedIn || !version || !answer || !prompts || !starts || !consent) throw new Error("agy must run in its fixture environment");
+const traceFile = process.env.DESKTOP_TEST_AGY_TRACE;
+const trace = (step: string) => {
+  if (!traceFile) return;
+  try { appendFileSync(traceFile, `${Date.now()} ${process.pid} agy: ${step}\n`); }
+  catch { console.error("Could not append the fixture’s ACP trace"); }
+};
+trace("entered fixture");
+process.once("exit", () => trace("fixture exited"));
 const args = process.argv.slice(2).join(" ");
 const lines = () => createInterface({ input: process.stdin, crlfDelay: Infinity });
 
@@ -48,10 +56,12 @@ async function callOwnServer(cwd: string, name: string, toolArguments: object): 
 }
 
 if (args === "--version") {
+  trace("version reply");
   console.log(`agy ${readFileSync(version, "utf8")}`);
 } else if (args === "update" && saved) {
   writeFileSync(version, "1.5.23");
 } else if (args === "acp --login") {
+  trace("sign-in prompt");
   console.log(`Open this URL to sign in: ${SIGN_IN_URL}`);
   // EOF or process cancellation does not sign the fixture in.
   for await (const code of lines()) {
@@ -60,6 +70,7 @@ if (args === "--version") {
     break;
   }
 } else if (args === "acp" || args === "acp --sandbox --include-default-customizations=false") {
+  trace("ACP fixture ready");
   let model = AGY_MODELS[0].value;
   let sessionId = "agy-fixture";
   let cwd = process.cwd();
@@ -77,6 +88,7 @@ if (args === "--version") {
     const next = await input.next();
     if (next.done) break;
     const { id, method, params } = JSON.parse(next.value) as { id: number; method: string; params: Record<string, unknown> };
+    if (["initialize", "session/list", "session/load", "session/resume", "session/new", "session/set_config_option", "session/prompt", "session/cancel"].includes(method)) trace(`received ${method}`);
     if (method === "session/prompt") appendFileSync(prompts, `${JSON.stringify(params.prompt)}\n`);
     if (typeof params?.cwd === "string") cwd = params.cwd;
     const message = method === "session/prompt" ? agyMessage(params.prompt) : "";
@@ -196,6 +208,7 @@ if (args === "--version") {
           _meta: { terminal_exit: { terminal_id: "test-docs", exit_code: AGY_COMMAND_EXIT, signal: null } } });
         update({ sessionUpdate: "tool_call", toolCallId: "edit-notes", title: AGY_PERMISSION_TITLE, kind: "edit", status: "pending", content: diffs });
       }
+      trace("sending edit permission request");
       const ask = 9001;
       console.log(JSON.stringify({ jsonrpc: "2.0", id: ask, method: "session/request_permission", params: {
         sessionId,
@@ -247,9 +260,11 @@ if (args === "--version") {
       // The CLI's own server answers, so the call never passes Chat's: the reference is what
       // the tool returned.
       update({ sessionUpdate: "tool_call", toolCallId: "verify-docs", title: AGY_VERIFY_TITLE, kind: "other", status: "in_progress" });
+      trace("waiting for own Verify server");
       const called = await callOwnServer(cwd, "verify", { scope: { kind: "artifact", artifactId: "docs" } });
       update({ sessionUpdate: "tool_call_update", toolCallId: "verify-docs", status: called.isError ? "failed" : "completed",
         content: (called.content ?? []).map((content) => ({ type: "content", content })) });
+      trace("own Verify server answered");
       chunk(AGY_VERIFY_ANSWER);
       result = { stopReason: "end_turn" };
     } else if (method === "session/prompt" && existsSync(signedIn) && params.sessionId === sessionId && message.includes(`/${AGY_COMMAND.name}`)) {
@@ -258,6 +273,7 @@ if (args === "--version") {
       result = { stopReason: "end_turn" };
     } else if (method === "session/prompt" && existsSync(signedIn) && params.sessionId === sessionId
       && model === AGY_MODELS[1].value && message.includes(AGY_PROMPT)) {
+      trace("sending Fixture Pro partial reply");
       chunk(AGY_PARTIAL);
       const deadline = Date.now() + 30000;
       while (!existsSync(answer) && Date.now() < deadline) await delay(25);

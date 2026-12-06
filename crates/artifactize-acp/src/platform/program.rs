@@ -23,6 +23,7 @@ pub fn git_output<'a>(
     args: impl IntoIterator<Item = &'a std::ffi::OsStr>,
     scope: &Path,
 ) -> Option<Vec<u8>> {
+    let trace = super::e2e_trace::Phase::begin("host Git query");
     let cwd = std::env::current_dir().ok()?;
     let scope = super::canonicalize(scope).ok()?;
     let mut environment = super::environment::installer_env();
@@ -39,7 +40,14 @@ pub fn git_output<'a>(
         .envs(environment)
         .stdin(std::process::Stdio::null());
     super::hide_console_window(&mut command);
+    trace.mark("spawning");
     let output = command.output().ok()?;
+    trace.mark(if output.status.success() {
+        "exit success"
+    } else {
+        "exit failure"
+    });
+    trace.done();
     output.status.success().then_some(output.stdout)
 }
 
