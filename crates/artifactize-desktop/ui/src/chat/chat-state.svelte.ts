@@ -29,60 +29,11 @@ import {
 } from "../ipc/client";
 import { keyOf } from "../monitor/monitor-state.svelte";
 import { providerEntries, readAgent, readAgentCatalogues, readProvider, type MenuAgent, type MenuProvider } from "./model-providers";
-import { overBound, preview, type Attached } from "./attachments";
+import { preview, type Attached } from "./attachments";
+import { Composer } from "./composer.svelte";
 import { ChangesPanel } from "./changes-state.svelte";
+import { quote, SideChat } from "./side-state.svelte";
 import { estimateText, isPlan, plansBefore, REVISE_PROMPT } from "./plan-card";
-
-class Composer {
-  shown = $state("");
-  /** The composer keeps the unfinished link field with its own session. */
-  linking = $state(false);
-  linkTyped = $state("");
-  /** What goes with the next message, in the order it was attached. */
-  attached = $state.raw<Attached[]>([]);
-  /** Why the last thing attached could not be. */
-  problem = $state<string | null>(null);
-  #revision = 0;
-
-  type(text: string): void {
-    ++this.#revision;
-    this.shown = text;
-  }
-
-  attach(next: Attached): void {
-    this.problem = overBound(this.attached, next);
-    if (this.problem === null) {
-      ++this.#revision;
-      this.attached = [...this.attached, next];
-    }
-  }
-
-  detach(at: number): void {
-    ++this.#revision;
-    this.attached = this.attached.filter((_, index) => index !== at);
-    this.problem = null;
-  }
-
-  get empty(): boolean {
-    return this.shown === "" && this.attached.length === 0;
-  }
-
-  /** The message leaves the composer; a refusal puts it back only if no new draft took its place. */
-  begin(): (accepted: boolean) => void {
-    const at = this.#revision;
-    const text = this.shown;
-    const attachments = this.attached;
-    this.shown = "";
-    this.attached = [];
-    this.problem = null;
-    return (accepted) => {
-      if (!accepted && at === this.#revision) {
-        this.shown = text;
-        this.attached = attachments;
-      }
-    };
-  }
-}
 
 class QuestionDraft {
   answers = $state<Record<number, ChatQuestionAnswer>>({});
@@ -201,7 +152,7 @@ export class ChatModeState {
   readonly openingAgentSessions = new SvelteSet<string>();
   /** One consent path for sending, discovery, or opening after an executable changed. */
   trustPrompt = $state.raw<{
-    action: { kind: "send"; id: string; prompt?: string; attached?: Attached[] } | { kind: "discover" } | { kind: "open"; session: ChatAgentSession };
+    action: { kind: "send"; id: string; prompt?: string; attached?: Attached[] } | { kind: "side" } | { kind: "discover" } | { kind: "open"; session: ChatAgentSession };
     worktree: string;
     requirement: ChatTrustRequirement;
     busy: boolean;
@@ -241,6 +192,8 @@ export class ChatModeState {
   readonly replies = new SvelteMap<string, { at: number; folded: boolean }>();
   /** The shown session's Changes panel (J-CHAT-CHANGES). */
   readonly changes: ChangesPanel;
+  /** The shown session's side chat, in the same dock as Changes (J-CHAT-SIDE). */
+  readonly side: SideChat;
   /** Find in the conversation (J-CHAT-FIND). */
   find = $state<{ text: string; at: number } | null>(null);
   /** How many places in the shown conversation hold the find field's text, as drawn. */
@@ -272,6 +225,7 @@ export class ChatModeState {
     readonly told: (attention: ChatAttention) => void = () => {},
   ) {
     this.changes = new ChangesPanel(ipc);
+    this.side = new SideChat(ipc);
   }
 
   search(query: string): void {
@@ -435,6 +389,7 @@ export class ChatModeState {
       this.picking = false;
       this.find = null;
       this.changes.close();
+      this.side.close();
     }
     this.reveal = reveal;
     this.#composers[id] ??= new Composer();
@@ -470,6 +425,7 @@ export class ChatModeState {
         this.find = null;
         // The Changes panel is the conversation's (J-CHAT-CHANGES).
         if (this.changes.shown?.session === id) this.changes.close();
+        this.side.close();
       }
       if (changing !== this.#views || this.view?.session.id !== id) return;
       this.view = { ...this.view, session };
@@ -657,6 +613,14 @@ export class ChatModeState {
     try {
       const view = await call(this.ipc.chatOpen(id));
       if (mine !== this.#reads || this.selected !== id) return;
+      // A side chat is shown beside its session, never on its own (J-CHAT-SIDE): a reference to
+      // it, such as a Run's origin, shows its session with the side chat open.
+      const main = view.session.sideOf;
+      if (main) {
+        await this.open(main, "conversation");
+        if (this.selected === main) await this.side.open(main, { side: id });
+        return;
+      }
       this.view = view;
       this.changes.follow(view);
       const echo = this.#echo?.pending;
@@ -839,6 +803,39 @@ export class ChatModeState {
     }
   }
 
+  /** Open the shown session's side chat (J-CHAT-SIDE), with Run `run` attached to a new one; the
+   * Changes panel gives it the dock. */
+  async openSide(run: string | null = null): Promise<void> {
+    const view = this.view;
+    if (!view || view.session.view !== "conversation") return;
+    this.changes.close();
+    await this.side.open(view.session.id, { run });
+    await tick();
+    this.side.field?.focus({ preventScroll: true });
+  }
+
+  /** Send the side chat's message; one that needs Workspace Trust first asks for it. */
+  async sendSide(): Promise<void> {
+    const view = this.view;
+    if (!view) return;
+    const requirement = await this.side.send();
+    if (requirement) this.trustPrompt = { action: { kind: "side" }, worktree: view.session.worktree, requirement, busy: false, error: null };
+  }
+
+  /** Put a side chat's answer into the shown session's composer, quoted, after what is typed
+   * there, for the person to send (J-CHAT-SIDE); nothing is sent. */
+  async quoteSide(text: string): Promise<void> {
+    const id = this.selected;
+    const composer = id === null ? undefined : this.composer(id);
+    if (!composer) return;
+    const typed = composer.shown.trimEnd();
+    composer.type(typed === "" ? quote(text) : `${typed}\n\n${quote(text)}`);
+    await tick();
+    const field = this.panes.composer;
+    field?.focus({ preventScroll: true });
+    field?.setSelectionRange(composer.shown.length, composer.shown.length);
+  }
+
   /** Record explicit Workspace Trust and retry the waiting send seamlessly. */
   async confirmTrust(): Promise<void> {
     const prompt = this.trustPrompt;
@@ -863,6 +860,9 @@ export class ChatModeState {
           break;
         case "send":
           if (this.selected === prompt.action.id) await this.#submit(prompt.action.id, prompt.worktree, prompt.action.prompt, prompt.action.attached);
+          break;
+        case "side":
+          await this.sendSide();
           break;
       }
     } catch (failure) {

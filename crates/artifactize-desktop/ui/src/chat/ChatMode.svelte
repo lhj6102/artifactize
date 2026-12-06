@@ -24,6 +24,7 @@
     type ChatSession,
     type ChatStarterKind,
     type ChatToolContent,
+    type ChatTurn,
   } from "../ipc/client";
   import { getAppState } from "../shell/app.svelte";
   import { keyOf } from "../monitor/monitor-state.svelte";
@@ -51,6 +52,7 @@
   import SessionMenu from "./SessionMenu.svelte";
   import CurrentView from "./CurrentView.svelte";
   import ChangesPanel from "./ChangesPanel.svelte";
+  import SideChatPanel from "./SideChatPanel.svelte";
   import GraphStage from "../monitor/GraphStage.svelte";
   import ScanState from "./ScanState.svelte";
   import UsageGauge from "./UsageGauge.svelte";
@@ -117,6 +119,17 @@
   type Shown = (typeof turns)[number];
   /** The session's latest plan steps as each plan card was asked (J-CHAT-PLAN). */
   const plans = $derived(plansBefore(c.turns));
+  /** The side chat's, for its own plan cards (J-CHAT-SIDE). */
+  const sidePlans = $derived(plansBefore(c.side.turns));
+  /** Why the shown session can open no side chat, or null when it can (J-CHAT-SIDE). */
+  const sideOff = $derived.by(() => {
+    if (!session) return null;
+    if (session.unavailable !== null) return session.unavailable;
+    if (session.shelf === "archived") return "Unarchive the chat to open a side chat";
+    if (session.target?.engine !== "acp") return "A side chat needs an agent";
+    if (turns.length === 0) return "Send a first message to open a side chat";
+    return null;
+  });
   const graph = $derived(session?.view === "graph");
   const mainMin = $derived(graph ? mainSplitMinimum(app.windowWidth) : 30);
   const live = $derived(graph && session?.unavailable === null);
@@ -236,6 +249,8 @@
         return item.label ?? item.uri;
       case "mention":
         return mentionName(item.mention);
+      case "summary":
+        return "Summary of this chat";
       default:
         return item.kind;
     }
@@ -577,6 +592,7 @@
    * Chat again never shows what has already changed (J-MODES). Only drawing waits: the hidden
    * workspace is not laid out until it is shown. */
   const rereading = new Coalesced(() => c.read());
+  const sideReading = new Coalesced(() => c.side.read());
   const listing = new Coalesced(() => c.list());
   const following: Attachment = () => {
     if (app.mode !== "chat") return;
@@ -593,11 +609,13 @@
     void c.listPaneFolders();
     const unsession = onSessionChanged((id) => {
       if (id === c.selected) rereading.request();
+      if (id === c.side.id) sideReading.request();
       listing.request();
     });
     // A Run a session started moves on, or a checkout changed: the cards and sessions follow.
     const unstate = onStateChanged(() => {
       rereading.request();
+      if (c.side.id !== null) sideReading.request();
       listing.request();
       // A first Run started anywhere ticks the first-run checklist's last step (J-LIVE).
       if (c.verified === false) void c.readVerified();
@@ -609,16 +627,40 @@
   });
 </script>
 
-{#snippet runCard(card: ChatRun)}
+{#snippet runCard(card: ChatRun, inSide: boolean)}
   {@const status = runStatus(card.state)}
   {@const attention = [...card.failed, ...card.waiting].join(", ")}
-  <div class="run" data-run={card.id}>
+  <div class="run" class:asks={!inSide && !graph && sideOff === null} data-run={card.id}>
     <span class={tone(status.status)}><Icon name={statusIcon(status.status)} /></span>
     <span class="mono">{card.id}</span>
     <b class={tone(status.status)}>{status.word}</b>
     <span class="what">{attention}</span>
+    {#if !inSide && !graph && sideOff === null}
+      <!-- A side chat about this Run, the Run attached to its message (J-CHAT-SIDE, D-CHAT-38). -->
+      <button class="button small quiet" onclick={() => void c.openSide(card.id)}>Ask about this Run</button>
+    {/if}
     <Reference onclick={() => app.showRun(card.id)}>Open in Verify</Reference>
   </div>
+{/snippet}
+
+<!-- What a person sent, with what was attached to it, in the conversation and the side chat. -->
+{#snippet userMessage(turn: ChatTurn)}
+  <div class="message">{turn.user}{#if turn.attachments.length > 0}<ul class="sent" aria-label="Attachments">
+    {#each turn.attachments as item, index (index)}
+      <li>
+        {#if item.kind === "image" && item.data !== null}
+          <img src="data:{item.mimeType};base64,{item.data}" alt={attachmentName(item)} />
+        {:else}
+          <Icon name={item.kind === "mention" ? mentionIcon(item.mention) : item.kind === "summary" ? "chat" : item.kind === "link" ? "link" : "file"} /><span>{attachmentName(item)}</span>
+        {/if}
+      </li>
+    {/each}
+  </ul>{/if}</div>
+{/snippet}
+
+<!-- A side chat's turn, its cards its own (J-CHAT-SIDE). -->
+{#snippet sideTurn(turn: ChatTurn, id: string | null)}
+  {@render turnBody({ ...turn, activity: activity(turn.blocks) }, { id, plans: sidePlans, side: true })}
 {/snippet}
 
 <!-- What the agent reported it changed in an ended turn: one line that opens the Changes panel (J-CHAT-CHANGES, D-CHAT-31). -->
@@ -627,7 +669,7 @@
     {@const { files, added, removed } = turn.changes}
     {@const sid = session.id}
     {@const open = c.changes.shown?.session === sid && c.changes.shown.turn === at}
-    <button class="changed" aria-expanded={open} onclick={() => (open ? c.changes.close() : c.changes.open(sid, at, view))}>
+    <button class="changed" aria-expanded={open} onclick={() => { if (open) c.changes.close(); else { c.side.close(); c.changes.open(sid, at, view); } }}>
       <span class="icon"><Icon name="edit" /></span>
       <span>Changed {files} {files === 1 ? "file" : "files"}</span>
       <span class="counts">+{added} −{removed}</span>
@@ -635,8 +677,9 @@
   {/if}
 {/snippet}
 
-<!-- What the agent did in a turn and how it ended, in the conversation and in the reply card. -->
-{#snippet turnBody(turn: Shown)}
+<!-- What the agent did in a turn and how it ended, in the conversation, the reply card and the
+     side chat (J-CHAT-SIDE), whose cards answer for the side chat's own session. -->
+{#snippet turnBody(turn: Shown, owner: { id: string | null; plans: ReturnType<typeof plansBefore>; side: boolean })}
   {@const turnActive = turn.state.kind === "running" || turn.state.kind === "waitingPermission"}
   {#each turn.activity as part (part.at)}
     {#if part.kind === "group"}
@@ -657,14 +700,14 @@
       </div>
     {:else if part.block.kind === "question"}
       {@const question = part.block}
-      {#if session}
-        {@const sid = session.id}
+      {#if owner.id !== null}
+        {@const sid = owner.id}
         {#key question.questionId}
           <ChatQuestion {question} sessionId={sid} />
         {/key}
       {/if}
     {:else if part.block.kind === "permission"}
-      <PermissionCard permission={part.block} sessionId={session?.id ?? null} steps={plans.get(part.block.permissionId)} />
+      <PermissionCard permission={part.block} sessionId={owner.id} steps={owner.plans.get(part.block.permissionId)} />
     {:else if part.block.kind === "notice"}
       <p class="notice-block" role="status">{part.block.text}</p>
     {:else if part.block.kind === "task"}
@@ -677,7 +720,7 @@
       <!-- An image, resource or link the agent's message carried, in its place (D-CHAT-13). -->
       <div class="content-block"><ToolContent items={[part.block.content]} /></div>
     {:else}
-      {@render runCard(part.block.card)}
+      {@render runCard(part.block.card, owner.side)}
     {/if}
   {/each}
   {#if turn.state.kind === "stopped"}
@@ -900,7 +943,7 @@
           {#if card.turn.state.kind === "running"}<span class="tone-running" aria-label="Running"><Icon name="running" /></span>{/if}
         </button>
         {#if !card.folded}
-          <div class="reply-body" {@attach followReply}>{@render turnBody(card.turn)}</div>
+          <div class="reply-body" {@attach followReply}>{@render turnBody(card.turn, { id: current.id, plans, side: false })}</div>
         {/if}
       </section>
     {/if}
@@ -1044,6 +1087,9 @@
             {:else}
               <button class="tool" aria-label="Find (Ctrl+F)" title="Find" aria-keyshortcuts="Control+F" onclick={() => (c.find = { text: "", at: 0 })}><Icon name="find" /></button>
             {/if}
+            {@const sideShown = c.side.main === session.id}
+            <!-- A side chat beside the conversation, also while a turn runs (J-CHAT-SIDE, D-CHAT-36). -->
+            <button class="tool" aria-label="Side chat" title={sideOff ?? "Side chat"} aria-expanded={sideShown} disabled={sideOff !== null && !sideShown} onclick={() => (sideShown ? c.side.close() : void c.openSide())}><Icon name="chat" /></button>
           {/if}
           {#if session && live}
             <button class="tool" aria-label="Refresh (Ctrl+R)" title="Reload graph declarations" aria-keyshortcuts="Control+R F5" onclick={() => void current.open(session.branchKey, true)}>Refresh</button>
@@ -1100,10 +1146,13 @@
           {#snippet changesPanel()}
             <ChangesPanel session={shownSession} oncomment={commentInComposer} />
           {/snippet}
+          {#snippet sidePanel()}
+            <SideChatPanel message={userMessage} body={sideTurn} />
+          {/snippet}
           <!-- The Changes panel docks over the conversation's right as the Detail docks over a
                graph, from the stage header down; the conversation and composer keep the rest. -->
           <div class="conversation-stage">
-            <GraphStage detail={c.changes.shown?.session === session.id ? changesPanel : undefined}>
+            <GraphStage detail={c.changes.shown?.session === session.id ? changesPanel : c.side.main === session.id ? sidePanel : undefined}>
           <div class="chat">
             {#key session.id}
               <div class="reading">
@@ -1122,18 +1171,8 @@
                       </div>
                     {/if}
                     {#each turns as turn, at (at)}
-                      <div class="message">{turn.user}{#if turn.attachments.length > 0}<ul class="sent" aria-label="Attachments">
-                        {#each turn.attachments as item, index (index)}
-                          <li>
-                            {#if item.kind === "image" && item.data !== null}
-                              <img src="data:{item.mimeType};base64,{item.data}" alt={attachmentName(item)} />
-                            {:else}
-                              <Icon name={item.kind === "mention" ? mentionIcon(item.mention) : item.kind === "link" ? "link" : "file"} /><span>{attachmentName(item)}</span>
-                            {/if}
-                          </li>
-                        {/each}
-                      </ul>{/if}</div>
-                      <div class="turn">{@render turnBody(turn)}{@render changedLine(turn, at)}</div>
+                      {@render userMessage(turn)}
+                      <div class="turn">{@render turnBody(turn, { id: session.id, plans, side: false })}{@render changedLine(turn, at)}</div>
                     {/each}
                   </div>
                 </div>
@@ -1901,6 +1940,7 @@
     background: var(--surface-panel);
     font-size: var(--text-small);
   }
+  .run.asks { grid-template-columns: var(--icon) max-content max-content minmax(0, 1fr) max-content max-content; }
   .run b { font-weight: inherit; }
   .run > span:first-child {
     display: inline-flex;

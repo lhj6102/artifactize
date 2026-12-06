@@ -512,6 +512,13 @@ fn agent() -> Result<()> {
                     continue;
                 }
                 chunk(&mut output, "begin. ")?;
+                if prompt.ends_with("side fixture") {
+                    // A side chat's message, with the summary its first one carries.
+                    record(
+                        &mut observations,
+                        json!({"role":"prompt-blocks", "blocks":request["params"]["prompt"]}),
+                    )?;
+                }
                 if prompt.ends_with("attachments fixture") {
                     // What arrived with the message, then two messages told apart by their IDs,
                     // the first carrying an image.

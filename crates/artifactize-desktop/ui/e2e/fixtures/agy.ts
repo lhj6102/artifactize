@@ -4,7 +4,7 @@ import { appendFileSync, existsSync, readFileSync, rmSync, writeFileSync } from 
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 import { join } from "node:path";
-import { AGY_CHANGELOG_ANSWER, AGY_COMMIT_ASKED, AGY_COMMIT_TITLE, AGY_PULL_REQUEST_ASKED, AGY_PULL_REQUEST_TITLE, AGY_CHANGELOG_FILE, AGY_CHANGELOG_PROMPT, AGY_CHANGELOG_TEXT, AGY_CHANGES_ANSWER, AGY_CHANGES_FILE, AGY_CHANGES_NEW, AGY_CHANGES_OLD, AGY_CHANGES_PROMPT, AGY_COMMAND, AGY_COMMAND_ANSWER, AGY_COMMAND_EXIT, AGY_COMMAND_FILE, AGY_COMMAND_FORMAT, AGY_COMMAND_OUTPUT, AGY_COMMAND_TITLE, AGY_IMAGE, AGY_LINK, AGY_MENTION_ANSWER, AGY_MENTION_PROMPT, AGY_MODELS, AGY_PARTIAL, AGY_PERMISSION_FILES, AGY_PERMISSION_OPTIONS, AGY_PERMISSION_PROMPT, AGY_PERMISSION_TITLE, AGY_PLAN, AGY_PLAN_OPTIONS, AGY_PLAN_PROMPT, AGY_PLAN_REVISE, AGY_PLAN_STEP, AGY_PLAN_TITLE, AGY_PROMPT, AGY_SAVED_PROMPT, AGY_SAVED_REPLY, AGY_SAVED_TITLE, AGY_STOP_FINAL, AGY_STOP_PROMPT, AGY_STOP_TOOL, AGY_USAGE, AGY_VERIFY_ANSWER, AGY_VERIFY_PROMPT, AGY_VERIFY_TITLE, agyChose, SIGN_IN_CODE, SIGN_IN_URL } from "./agy-protocol.ts";
+import { AGY_CHANGELOG_ANSWER, AGY_CHANGELOG_FILE, AGY_CHANGELOG_PROMPT, AGY_CHANGELOG_TEXT, AGY_CHANGES_ANSWER, AGY_CHANGES_FILE, AGY_CHANGES_NEW, AGY_CHANGES_OLD, AGY_CHANGES_PROMPT, AGY_COMMAND, AGY_COMMAND_ANSWER, AGY_COMMAND_EXIT, AGY_COMMAND_FILE, AGY_COMMAND_FORMAT, AGY_COMMAND_OUTPUT, AGY_COMMAND_TITLE, AGY_IMAGE, AGY_LINK, AGY_MENTION_ANSWER, AGY_MENTION_PROMPT, AGY_MODELS, AGY_PARTIAL, AGY_PERMISSION_FILES, AGY_PERMISSION_OPTIONS, AGY_PERMISSION_PROMPT, AGY_PERMISSION_TITLE, AGY_PLAN, AGY_PLAN_OPTIONS, AGY_PLAN_PROMPT, AGY_PLAN_REVISE, AGY_PLAN_STEP, AGY_PLAN_TITLE, AGY_PROMPT, AGY_SAVED_PROMPT, AGY_SAVED_REPLY, AGY_SAVED_TITLE, AGY_SIDE_ANSWER, AGY_SIDE_PROMPT, AGY_SIDE_SUMMARY, AGY_SIDE_UNSEEDED, AGY_STOP_FINAL, AGY_STOP_PROMPT, AGY_STOP_TOOL, AGY_USAGE, AGY_VERIFY_ANSWER, AGY_VERIFY_PROMPT, AGY_VERIFY_TITLE, agyChose, SIGN_IN_CODE, SIGN_IN_URL, AGY_COMMIT_ASKED, AGY_COMMIT_TITLE, AGY_PULL_REQUEST_ASKED, AGY_PULL_REQUEST_TITLE } from "./agy-protocol.ts";
 
 const signedIn = process.env.DESKTOP_TEST_AGY_SIGNED_IN;
 const version = process.env.DESKTOP_TEST_AGY_VERSION;
@@ -118,6 +118,15 @@ if (args === "--version") {
     else if (method === "session/set_config_option" && params.sessionId === sessionId && params.configId === "model" && typeof params.value === "string" && AGY_MODELS.some(({ value }) => value === params.value)) {
       model = params.value;
       result = { configOptions: config(model) };
+    } else if (method === "session/prompt" && existsSync(signedIn) && params.sessionId === sessionId && said(params.prompt, AGY_SIDE_PROMPT)) {
+      // A side chat's first message: the summary of the conversation it was opened from, which
+      // holds that conversation's words, and the Run it asks about, each an embedded resource.
+      const parts = (Array.isArray(params.prompt) ? params.prompt : []) as { type?: unknown; resource?: { uri?: unknown; text?: unknown } }[];
+      const resource = (start: string) => parts.find((part) => part.type === "resource" && typeof part.resource?.uri === "string" && part.resource.uri.startsWith(start))?.resource;
+      const summary = resource(AGY_SIDE_SUMMARY);
+      const seeded = typeof summary?.text === "string" && summary.text.includes(AGY_SAVED_REPLY) && resource("artifactize:run/") !== undefined;
+      chunk(seeded ? AGY_SIDE_ANSWER : AGY_SIDE_UNSEEDED);
+      result = { stopReason: "end_turn" };
     } else if (method === "session/prompt" && existsSync(signedIn) && params.sessionId === sessionId && said(params.prompt, AGY_MENTION_PROMPT) && embeds(params.prompt)) {
       // Only the message that names things with `@` embeds a resource; the handoff of earlier
       // turns each new session's prompt carries repeats their text, never their resources.

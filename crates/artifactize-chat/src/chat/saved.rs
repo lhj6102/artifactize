@@ -291,6 +291,7 @@ impl Chat {
             legacy_migration_notice: false,
             previous_engine: None,
             unavailable: None,
+            side_of: None,
         };
         let session = crate::task::blocking(move || session.with_checkout())
             .await

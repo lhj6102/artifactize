@@ -64,6 +64,8 @@ branch: string } |
 	outcome: ChatOutcome | null,
 	unseen: boolean,
 	mcp?: ChatSessionMcp | null,
+	/**  The session this one is a side chat of (J-CHAT-SIDE). */
+	sideOf?: string | null,
 } | null, Failure>(__TAURI_INVOKE("chat_latest_for_branch", { branch })),
 	/**
 	 *  Read the starting target for a new session. `null` means no agent or provider is ready and
@@ -101,6 +103,30 @@ branch: string } |
 	 *  then follow it while it is shown.
 	 */
 	chatOpen: (id: string) => typedError<ChatView_Serialize, Failure>(__TAURI_INVOKE("chat_open", { id })),
+	/**
+	 *  Start a side chat of session `id`, also while `id`'s turn runs; the library refuses one for
+	 *  a session with no agent, an archived one or a side chat.
+	 */
+	chatSideCreate: (id: string) => typedError<ChatSession_Serialize, Failure>(__TAURI_INVOKE("chat_side_create", { id })),
+	/**  Session `id`'s side chats, newest first. */
+	chatSideChats: (id: string) => typedError<ChatSession_Serialize[], Failure>(__TAURI_INVOKE("chat_side_chats", { id })),
+	/**
+	 *  Read the side chat the panel shows and follow it beside the shown session, every change of
+	 *  it announced as the shown session's are; `None` once the panel closes.
+	 */
+	chatSideOpen: (id: string | null) => typedError<{
+	session: ChatSession_Serialize,
+	activity: ChatActivity,
+	turns: ChatTurn_Serialize[],
+	liveConfigOptions: ChatConfigOption[],
+	/**  The commands and context usage the session's agent reported. */
+	agent: ChatAgentState,
+	/**
+	 *  The engine or agent the conversation last ran on, when the session's target is another:
+	 *  the next message continues there with a Handoff.
+	 */
+	handoffFrom: string | null,
+} | null, Failure>(__TAURI_INVOKE("chat_side_open", { id })),
 	/**
 	 *  The files the agent reported changing in one turn of session `id`, or in all its turns
 	 *  (J-CHAT-CHANGES), read from the conversation as Chat keeps it.
@@ -1117,6 +1143,8 @@ export type ChatSession_Deserialize = {
 	outcome: ChatOutcome | null,
 	unseen: boolean,
 	mcp: ChatSessionMcp | null,
+	/**  The session this one is a side chat of (J-CHAT-SIDE). */
+	sideOf: string | null,
 };
 
 export type ChatSession_Serialize = {
@@ -1140,6 +1168,8 @@ export type ChatSession_Serialize = {
 	outcome: ChatOutcome | null,
 	unseen: boolean,
 	mcp?: ChatSessionMcp | null,
+	/**  The session this one is a side chat of (J-CHAT-SIDE). */
+	sideOf?: string | null,
 };
 
 /**
@@ -1221,7 +1251,12 @@ export type ChatToolContent = { kind: "text"; text: string; truncated: boolean }
 /**  A command's output so far; `truncated` when earlier output was left out. */
 { kind: "terminal"; output: string; truncated: boolean } | 
 /**  A file, folder, Artifact or Run the person named with `@` (J-CHAT-MENTION). */
-{ kind: "mention"; mention: ChatMention };
+{ kind: "mention"; mention: ChatMention } | 
+/**
+ *  The summary of session `session`'s conversation a side chat's first message carried
+ *  (J-CHAT-SIDE).
+ */
+{ kind: "summary"; session: string };
 
 export type ChatToolDiff = {
 	path: string,

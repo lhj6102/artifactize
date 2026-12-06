@@ -1307,6 +1307,74 @@ it("shows a message sent from Graph and its reply in a card above the composer, 
   expect(within(again).queryByRole("region", { name: "Reply" })).toBeNull();
 });
 
+it("opens a side chat beside a running turn, answers there apart from the conversation and quotes an answer into the composer unsent", async () => {
+  const main: ChatSession = { ...session, target: { engine: "acp", agent: "antigravity", config: [] } };
+  const side: ChatSession = { ...main, id: "chat-side", title: "What did it check?", sideOf: main.id };
+  let sideTurns: ChatTurn[] = [];
+  const sent: { id: string; text: string; attachments: unknown[] }[] = [];
+  const { state } = backendWith((cmd, args) => {
+    switch (cmd) {
+      case "chat_side_chats":
+        return sideTurns.length > 0 ? [side] : [];
+      case "chat_side_create":
+        return side;
+      case "chat_side_open":
+        return args.id === null ? null : chatViewOf(side, false, sideTurns);
+      case "chat_send":
+        if (args.id !== side.id) return undefined;
+        sent.push({ id: args.id as string, text: args.text as string, attachments: args.attachments as unknown[] });
+        sideTurns = [{
+          attachments: [{ kind: "summary", session: main.id }],
+          user: args.text as string,
+          blocks: [{ kind: "text", text: "It checked the rounding.\nThen the totals." }],
+          state: { kind: "completed" },
+        }];
+        return { kind: "accepted" };
+      default:
+        return undefined;
+    }
+  });
+  state.session = main;
+  state.running = true;
+  state.turns = [
+    { attachments: [], user: "Verify the branch", blocks: [{ kind: "run", card: { id: "run-9", state: "red", failed: ["checkout/unit"], waiting: [] } }], state: { kind: "running" } },
+  ];
+  show();
+  await fireEvent.click(await screen.findByRole("button", { name: /Fix checkout rounding/ }));
+  const area = screen.getByLabelText("Chat's main area");
+  const log = await within(area).findByRole("log", { name: "Conversation" });
+  // While the turn runs, the stage header's Side chat opens the panel beside the conversation.
+  const tool = within(area).getByRole("button", { name: "Side chat" });
+  expect((tool as HTMLButtonElement).disabled).toBe(false);
+  await fireEvent.click(tool);
+  const panel = await within(area).findByRole("region", { name: "Side chat" });
+  expect(tool.getAttribute("aria-expanded")).toBe("true");
+  expect(within(panel).getByText(/the answers stay out of it until you quote one/)).toBeTruthy();
+  const field = within(panel).getByRole<HTMLTextAreaElement>("textbox", { name: "Side chat message" });
+  await waitFor(() => expect(document.activeElement).toBe(field));
+  await fireEvent.input(field, { target: { value: "What did it check?" } });
+  await fireEvent.keyDown(field, { key: "Enter" });
+  // The answer is the side chat's: its first message names the summary it started from, and the
+  // conversation holds nothing of it.
+  await within(panel).findByText(/It checked the rounding/);
+  expect(sent).toEqual([{ id: side.id, text: "What did it check?", attachments: [] }]);
+  expect(within(panel).getByText("Summary of this chat")).toBeTruthy();
+  expect(within(log).queryByText(/It checked the rounding/)).toBeNull();
+  // Quote in chat puts the answer into the conversation's composer, quoted, and sends nothing.
+  await fireEvent.click(within(panel).getByRole("button", { name: "Quote in chat" }));
+  const composer = within(area).getByRole<HTMLTextAreaElement>("textbox", { name: "Message" });
+  await waitFor(() => expect(composer.value).toBe("From the side chat:\n> It checked the rounding.\n> Then the totals."));
+  expect(sent).toHaveLength(1);
+  // A Run reference asks about its Run in a new side chat, the Run attached and nothing sent.
+  await fireEvent.click(within(log).getByRole("button", { name: "Ask about this Run" }));
+  await waitFor(() => expect(within(panel).getByRole("list", { name: "Attachments" }).textContent).toContain("run-9"));
+  expect(within(panel).queryByText(/It checked the rounding/)).toBeNull();
+  expect(sent).toHaveLength(1);
+  // Close takes the panel away; the conversation stays as it was.
+  await fireEvent.click(within(panel).getByRole("button", { name: "Close (Esc)" }));
+  await waitFor(() => expect(within(area).queryByRole("region", { name: "Side chat" })).toBeNull());
+});
+
 it("finds text in the conversation from the stage header, steps through its places and closes with Esc", async () => {
   const { state } = backend();
   state.turns = [
@@ -1318,9 +1386,9 @@ it("finds text in the conversation from the stage header, steps through its plac
   const main = screen.getByLabelText("Chat's main area");
   await within(main).findByRole("log", { name: "Conversation" });
   const tools = within(main).getByRole("toolbar", { name: "Tools" });
-  // Find is the Conversation's own tool, the find icon alone, then the session's actions and
-  // its Move, last.
-  expect(within(tools).getAllByRole("button").map((tool) => tool.getAttribute("aria-label"))).toEqual(["Find (Ctrl+F)", "Chat actions", "Move to another checkout"]);
+  // Find is the Conversation's own tool, the find icon alone, then its Side chat, the session's
+  // actions and its Move, last.
+  expect(within(tools).getAllByRole("button").map((tool) => tool.getAttribute("aria-label"))).toEqual(["Find (Ctrl+F)", "Side chat", "Chat actions", "Move to another checkout"]);
   await fireEvent.click(within(tools).getByRole("button", { name: "Find (Ctrl+F)" }));
   const field = within(tools).getByRole<HTMLInputElement>("textbox", { name: "Find in the conversation" });
   expect(document.activeElement).toBe(field);

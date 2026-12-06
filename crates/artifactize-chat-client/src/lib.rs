@@ -283,6 +283,9 @@ impl Client {
                 Request::OpenProject { .. } => {
                     "Update or restart the Chat daemon on the host to open a folder as a project."
                 }
+                Request::CreateSide { .. } | Request::SideChats { .. } => {
+                    "Update or restart the Chat daemon on the host to open a side chat."
+                }
                 _ => "Update the Chat daemon on the host to answer agent questions.",
             };
             return Err(Error::Version(reason));

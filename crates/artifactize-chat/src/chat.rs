@@ -325,6 +325,8 @@ struct SessionWire {
     legacy_migration_notice: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     previous_engine: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    side_of: Option<SessionId>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -427,6 +429,9 @@ pub struct Session {
     /// `Kind::Send` events predate `Send.engine` (`C-NO-SILENT-REGRESSION`).
     pub(crate) previous_engine: Option<String>,
     pub unavailable: Option<String>,
+    /// The session this one is a side chat of: left out of the list, its first message
+    /// carrying a summary of that session's conversation.
+    pub side_of: Option<SessionId>,
 }
 
 impl From<SessionWire> for Session {
@@ -471,6 +476,7 @@ impl From<SessionWire> for Session {
             legacy_migration_notice,
             previous_engine,
             unavailable: None,
+            side_of: wire.side_of,
         }
     }
 }
@@ -497,6 +503,7 @@ impl From<Session> for SessionWire {
             agent_state: session.agent_state,
             legacy_migration_notice: session.legacy_migration_notice,
             previous_engine: session.previous_engine,
+            side_of: session.side_of,
         }
     }
 }
@@ -600,7 +607,11 @@ impl Session {
             .is_some_and(|activity| std::mem::take(&mut activity.unseen))
     }
 
+    /// A side chat is listed only in a lookup across every session (`with_archived`).
     fn listed_by(&self, query: &shelf::Query, with_archived: bool) -> bool {
+        if self.side_of.is_some() && !with_archived {
+            return false;
+        }
         let label = self.label();
         query.admits(
             self.shelf,
@@ -1007,7 +1018,8 @@ impl Chat {
         } else {
             None
         };
-        self.save_new_chat(workspace, repository, target).await
+        self.save_new_chat(workspace, repository, target, None)
+            .await
     }
 
     /// Create with the branch's previously chosen target or a cached default, with no probes or
@@ -1020,7 +1032,47 @@ impl Chat {
         let (workspace, repository) = checkout_for(workspace, branch).await?;
         crate::workspace::check_state(&self.state, &workspace)?;
         let target = self.cached_target(&workspace, &repository).await?;
-        self.save_new_chat(workspace, repository, target).await
+        self.save_new_chat(workspace, repository, target, None)
+            .await
+    }
+
+    /// Start a side chat of session `id`: a session of its own on `id`'s checkout with its
+    /// agent, linked to it and left out of the list. Its first message carries a summary of
+    /// `id`'s conversation, and its turns stay its own, so it can start while `id` runs a turn.
+    pub async fn create_side(&self, id: &SessionId) -> Result<Session, String> {
+        let main = self.available(id).await?;
+        if main.side_of.is_some() {
+            return Err("A side chat has no side chat of its own.".into());
+        }
+        if main.shelf == Shelf::Archived {
+            return Err("Unarchive this chat to open a side chat.".into());
+        }
+        let target = match &main.target {
+            Some(target @ ChatTarget::Acp { .. }) => target.clone(),
+            Some(_) => {
+                return Err(
+                    "A side chat runs on an agent; this chat uses an API provider's model.".into(),
+                );
+            }
+            None => return Err("Choose an agent for this chat to open a side chat.".into()),
+        };
+        let repository = main.repository.unwrap_or_default();
+        self.save_new_chat(main.worktree, repository, Some(target), Some(main.id))
+            .await
+    }
+
+    /// Session `id`'s side chats, newest first.
+    pub async fn side_chats(&self, id: &SessionId) -> Result<Vec<Session>, String> {
+        let sessions = store::chat::list(&self.receipts, None).await?;
+        let id = id.clone();
+        crate::task::blocking(move || {
+            sessions
+                .into_iter()
+                .filter(|session| session.side_of.as_ref() == Some(&id))
+                .map(Session::with_checkout)
+                .collect()
+        })
+        .await
     }
 
     async fn save_new_chat(
@@ -1028,6 +1080,7 @@ impl Chat {
         workspace: PathBuf,
         repository: repository::Identity,
         target: Option<ChatTarget>,
+        side_of: Option<SessionId>,
     ) -> Result<Session, String> {
         let now = crate::broker::now();
         let legacy_migration_notice = target
@@ -1056,6 +1109,7 @@ impl Chat {
             legacy_migration_notice,
             previous_engine: None,
             unavailable: None,
+            side_of,
         };
         let session = crate::task::blocking(move || session.with_checkout()).await?;
         if let Some(reason) = &session.unavailable {
@@ -1283,7 +1337,7 @@ impl Chat {
         crate::task::blocking(move || {
             sessions
                 .into_iter()
-                .filter(|session| session.shelf != Shelf::Archived)
+                .filter(|session| session.shelf != Shelf::Archived && session.side_of.is_none())
                 .filter(|session| {
                     let recorded = session
                         .repository
@@ -1307,7 +1361,7 @@ impl Chat {
             let mut fallback = None;
             for session in sessions
                 .into_iter()
-                .filter(|session| session.shelf != Shelf::Archived)
+                .filter(|session| session.shelf != Shelf::Archived && session.side_of.is_none())
             {
                 let session = session.with_checkout();
                 if session.unavailable.is_none() {
@@ -1354,13 +1408,31 @@ impl Chat {
         Ok(())
     }
 
+    /// Remove a session from Chat, and its side chats with it.
     pub(crate) async fn remove(&self, id: &SessionId) -> Result<bool, String> {
         let _closed = self.close_session_agent(id).await?;
+        let sides = self.side_chats(id).await?;
+        if sides.iter().any(|side| self.turn_running(&side.id)) {
+            return Err("Stop the side chat's turn first.".into());
+        }
+        for side in sides {
+            self.remove_one(&side.id).await?;
+        }
         if !self.receipts.remove_chat(id).await? {
             return Ok(false);
         }
         crate::agent::session::remove(self.owner(), id)?;
         self.changed.notify_waiters();
+        Ok(true)
+    }
+
+    /// Remove side chat `id`, closing its agent first.
+    async fn remove_one(&self, id: &SessionId) -> Result<bool, String> {
+        let _closed = self.close_session_agent(id).await?;
+        if !self.receipts.remove_chat(id).await? {
+            return Ok(false);
+        }
+        crate::agent::session::remove(self.owner(), id)?;
         Ok(true)
     }
 
@@ -1579,6 +1651,30 @@ impl Chat {
             .map_err(|_| SendError::Failed("The queued Chat turn did not start.".into()))?
     }
 
+    /// The summary of session `main`'s conversation a side chat's first message carries, as
+    /// a handoff summarizes it; none while it has no turn to summarize.
+    fn side_summary(
+        &self,
+        main: &SessionId,
+        worktree: &Path,
+    ) -> Result<Option<ContentBlock>, SendError> {
+        let summarized: artifactize_chat_client::SessionId =
+            main.as_str().parse().map_err(SendError::Failed)?;
+        let conversation = Conversation::load(self.owner(), main)?;
+        let turns = transcript::turns(conversation.as_ref(), false, &[]);
+        Ok(
+            acp::handoff::build_handoff(&turns, None, worktree).map(|text| {
+                ContentBlock::Resource {
+                    uri: artifactize_chat_client::side_summary_uri(&summarized),
+                    mime_type: Some("text/plain".into()),
+                    text: Some(text),
+                    blob: None,
+                    truncated: false,
+                }
+            }),
+        )
+    }
+
     async fn prepare(
         &self,
         id: &SessionId,
@@ -1768,15 +1864,27 @@ impl Chat {
                 // Global provider keys were checked at admission. A verified ACP launch also
                 // knows the credentials private to that agent. Use the same scrubbed text in
                 // the title, durable user event, history, and eventual agent prompt.
+                // A side chat's first message starts with a summary of its session's
+                // conversation, the summary a handoff carries, as an embedded text resource.
+                let seed = match &session.side_of {
+                    Some(main) if send == 1 => self.side_summary(main, &session.worktree)?,
+                    _ => None,
+                };
                 let (text, attachments) = match &engine {
                     ChatEngine::Acp { launch, .. } => {
                         let mut inventory = crate::inventory(&self.state);
                         inventory.merge(mcp_secrets.clone());
                         let attached = acp::engine::accepted_attachments(
-                            attachments.to_vec(),
+                            seed.into_iter().chain(attachments.iter().cloned()).collect(),
                             &launch.redactor(&inventory),
                         ).map_err(SendError::Failed)?;
                         (launch.scrub_text(&inventory, text), attached)
+                    }
+                    _ if seed.is_some() => {
+                        return Err(SendError::Failed(
+                            "A side chat runs on an agent; an API provider's model takes no summary."
+                                .into(),
+                        ));
                     }
                     _ if attachments.is_empty() => (mcp_secrets.scrub(text), Vec::new()),
                     _ => {

@@ -75,6 +75,13 @@ export const AGY_CHANGELOG_ANSWER = "The changelog is started.";
 export const AGY_CHANGELOG_FILE = "CHANGELOG.md";
 export const AGY_CHANGELOG_TEXT = "# Changelog\n- The release moves to Friday.\n";
 
+/** A side chat's question about a Run (J-CHAT-SIDE): the stand-in answers it only when the
+ * message carries the summary of the conversation it was opened from and the Run attached. */
+export const AGY_SIDE_PROMPT = "What did this Run find?";
+export const AGY_SIDE_ANSWER = "The Run found the migration notes missing.";
+/** How a side chat's summary is named, and what it answers without one. */
+export const AGY_SIDE_SUMMARY = "chat-summary:";
+export const AGY_SIDE_UNSEEDED = "The side chat came without its summary or its Run.";
 /** What Commit with evidence asks (J-CHAT-COMMIT): the stand-in answers either message, when it
  * carries the Run as an embedded resource, by asking to run its Git command and answering with
  * the option chosen, as an agent's own permission asks before a command. */

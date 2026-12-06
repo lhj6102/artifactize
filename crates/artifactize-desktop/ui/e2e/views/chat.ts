@@ -21,6 +21,10 @@ type PermissionCard = { status: string; options: string[]; diffs: string[]; fold
  * each file with its count, and the sentence on what it leaves out. */
 type ChangesShown = { scope: string; total: string; wouldRun: string[] | null; files: string[]; note: string };
 const CHANGES = `${MAIN} section.panel[aria-label="Changes"]`;
+/** The side chat (J-CHAT-SIDE): its log, what waits attached in its composer, and whether its
+ * turn runs. */
+type SideShown = { log: string; attached: string[]; running: boolean };
+const SIDE = `${MAIN} section.panel[aria-label="Side chat"]`;
 /** Commit with evidence (J-CHAT-COMMIT): the Run's facts by term, the warning and the buttons. */
 type CommitShown = { facts: [string, string][]; warning: string | null; buttons: string[] };
 const COMMIT = '[role="dialog"].commit-chat';
@@ -725,6 +729,11 @@ export class Chat {
     await holds(this.browser, () => this.browser.$(`${LOG} img[alt="${name}"]`).isDisplayed(), `Chat shows ${name}`);
   }
 
+  /** The conversation's text as shown. */
+  conversation(): Promise<string> {
+    return this.browser.$(LOG).getText();
+  }
+
   async says(text: string): Promise<void> {
     await holds(this.browser, async () => (await this.browser.$(LOG).getText()).includes(text), `Chat shows ${text}`);
   }
@@ -875,6 +884,57 @@ export class Chat {
   async closeChanges(): Promise<void> {
     await this.browser.$(CHANGES).$('button[aria-label="Close (Esc)"]').click();
     await this.browser.$(CHANGES).waitForExist({ reverse: true, timeoutMsg: "Changes closed" });
+  }
+
+  /** Open the side chat from the stage header's Side chat and wait until it shows. */
+  async openSide(): Promise<void> {
+    await this.browser.$(`${MAIN} [role="toolbar"] button[aria-label="Side chat"]`).click();
+    await this.browser.$(SIDE).waitForDisplayed({ timeoutMsg: "Side chat opened beside the conversation" });
+  }
+
+  /** Ask about Run `run` from its reference in the conversation: a side chat opens with the Run
+   * attached. */
+  async askAboutRun(run: string): Promise<void> {
+    await this.browser.$(`${MAIN} ${LOG} [data-run=${JSON.stringify(run)}]`).$("button=Ask about this Run").click();
+    await this.sideUntil((shown) => shown.attached.includes(run), `the side chat holds ${run} attached`);
+  }
+
+  /** What the side chat shows, or null while it is closed. */
+  side(): Promise<SideShown | null> {
+    return this.browser.execute((query) => {
+      const panel = document.querySelector<HTMLElement>(query);
+      if (!panel) return null;
+      return {
+        log: panel.querySelector<HTMLElement>('[role="log"][aria-label="Side chat"]')?.innerText ?? "",
+        attached: [...panel.querySelectorAll('ul[aria-label="Attachments"] .chip-name')].map((chip) => chip.textContent?.trim() ?? ""),
+        running: panel.querySelector('button[aria-label="Stop (Esc)"]') !== null,
+      };
+    }, SIDE);
+  }
+
+  async sideUntil(ok: (shown: SideShown) => boolean, what: string): Promise<SideShown> {
+    return until(this.browser, () => this.side(), (shown): shown is SideShown => shown !== null && ok(shown), what, ACP_START_TIMEOUT) as Promise<SideShown>;
+  }
+
+  /** Type `text` in the side chat's composer and send it with its Send. */
+  async sideSend(text: string): Promise<void> {
+    const field = `${SIDE} textarea[aria-label="Side chat message"]`;
+    await fill(this.browser, field, text);
+    await this.browser.$(SIDE).$('button[aria-label="Send (Enter)"]').click();
+    await this.sideUntil((shown) => shown.log.includes(text), "the side chat shows the message sent");
+  }
+
+  /** Quote the side chat's newest answer into the conversation's composer, and wait until the
+   * composer holds it. */
+  async quoteSide(): Promise<void> {
+    const quotes = await this.browser.$(SIDE).$$("button=Quote in chat").getElements();
+    await quotes[quotes.length - 1].click();
+    await holds(this.browser, async () => (await this.composeState()).draft.includes("From the side chat:"), "the quoted answer stands in the composer");
+  }
+
+  async closeSide(): Promise<void> {
+    await this.browser.$(SIDE).$('button[aria-label="Close (Esc)"]').click();
+    await this.browser.$(SIDE).waitForExist({ reverse: true, timeoutMsg: "the side chat closed" });
   }
 
   /** The end-of-turn status lines (`Stopped`, `Interrupted · …`, error text) shown in the conversation. */

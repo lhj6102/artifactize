@@ -166,6 +166,27 @@ impl Chat {
         Ok(*view)
     }
 
+    /// Read the side chat the shown session's panel shows and follow it as the shown session is
+    /// followed, beside it (J-CHAT-SIDE); `None` when the panel closes, which stops following
+    /// it once its turn, if any, has ended.
+    pub async fn open_side(&self, id: Option<SessionId>) -> Result<Option<client::View>, String> {
+        let Some(id) = id else {
+            self.watch.follows.lock().expect("Chat follow lock").side = None;
+            return Ok(None);
+        };
+        let Reply::View(view) = self.call(Request::Read { id: id.clone() }).await? else {
+            return Err(unexpected());
+        };
+        self.watch
+            .follows
+            .lock()
+            .expect("Chat follow lock")
+            .side
+            .replace(id.clone());
+        self.follow(&id, false);
+        Ok(Some(*view))
+    }
+
     /// Take in sessions as the daemon listed them (`whole` when unfiltered), tell what changed,
     /// and follow each session whose turn runs or waits, so that its end or its wait is known
     /// as it happens wherever the person is (J-CHAT-ATTENTION).
@@ -393,10 +414,11 @@ struct Watch {
     tell: OnceLock<Tell>,
 }
 
-/// The session shown and a task for each session followed.
+/// The session shown, the side chat shown beside it, and a task for each session followed.
 #[derive(Default)]
 struct Follows {
     shown: Option<SessionId>,
+    side: Option<SessionId>,
     tasks: BTreeMap<SessionId, tauri::async_runtime::JoinHandle<()>>,
 }
 
@@ -427,6 +449,7 @@ impl Watch {
     fn release(&self, id: &SessionId) -> bool {
         let mut follows = self.follows.lock().expect("Chat follow lock");
         let wanted = follows.shown.as_ref() == Some(id)
+            || follows.side.as_ref() == Some(id)
             || self.board.lock().expect("Chat board lock").busy(id);
         if !wanted {
             follows.tasks.remove(id);
@@ -435,12 +458,8 @@ impl Watch {
     }
 
     fn shown(&self, id: &SessionId) -> bool {
-        self.follows
-            .lock()
-            .expect("Chat follow lock")
-            .shown
-            .as_ref()
-            == Some(id)
+        let follows = self.follows.lock().expect("Chat follow lock");
+        follows.shown.as_ref() == Some(id) || follows.side.as_ref() == Some(id)
     }
 }
 

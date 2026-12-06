@@ -35,8 +35,10 @@
     {#if item.text !== null}<pre>{item.text}{item.truncated ? "\n… Output truncated" : ""}</pre>{/if}
   {:else if item.kind === "link"}
     <p class="label">{item.label ? `${item.label} · ${item.uri}` : item.uri}</p>
-  {:else}
+  {:else if item.kind === "mention"}
     <p class="label">@{mentionName(item.mention)}</p>
+  {:else}
+    <p class="label">Summary of this chat</p>
   {/if}
 {/each}
 

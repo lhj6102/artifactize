@@ -358,6 +358,12 @@ impl Daemon {
             Request::Rename { id, name } => Reply::Session(Box::new(session(
                 chat.rename(&parse_id(&id)?, name.as_deref()).await?,
             )?)),
+            Request::CreateSide { id } => {
+                Reply::Session(Box::new(session(chat.create_side(&parse_id(&id)?).await?)?))
+            }
+            Request::SideChats { id } => {
+                Reply::Sessions(sessions(chat.side_chats(&parse_id(&id)?).await?)?)
+            }
             Request::Shelve { id, shelf } => Reply::Session(Box::new(session(
                 chat.shelve(&parse_id(&id)?, cast(shelf)?).await?,
             )?)),
@@ -727,6 +733,10 @@ fn session(saved: chat::Session) -> Result<client::Session, String> {
         waiting_permission: saved.waiting_permission,
         unavailable: saved.unavailable,
         mcp,
+        side_of: saved
+            .side_of
+            .map(|main| main.as_str().parse())
+            .transpose()?,
     })
 }
 fn view(saved: chat::View) -> Result<client::View, String> {
