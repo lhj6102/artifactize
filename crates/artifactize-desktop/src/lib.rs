@@ -1,7 +1,8 @@
 //! The artifactize desktop app: every live branch, its Runs and Current, and the waiting Human
 //! reviews in one Tauri window.
 //!
-//! The Rust side owns no state of its own beyond UI snapshots: it reads through the library's
+//! The Rust side owns no state of its own beyond UI snapshots and the schedules it keeps for
+//! scheduled verifies ([`schedule`]): it reads through the library's
 //! [`artifactize_core::monitor::live::Loader`] and acts through the same
 //! [`artifactize_core::review::Job`]s as the terminal review. Commands and events are typed with
 //! tauri-specta; [`bindings`] is the single list of what the frontend may call.
@@ -22,6 +23,7 @@ mod launch;
 mod release;
 mod request;
 mod runtimes;
+mod schedule;
 mod settings;
 mod status;
 mod tools;
@@ -171,6 +173,11 @@ pub fn bindings<R: tauri::Runtime>() -> Builder<R> {
             settings::signoff_grace,
             settings::signoff_grace_set,
             chat::notice::notify,
+            schedule::schedules,
+            schedule::schedule_save,
+            schedule::schedule_turn,
+            schedule::schedule_remove,
+            schedule::schedule_run,
         ])
         .events(collect_events![
             watch::StateChanged,
@@ -178,6 +185,7 @@ pub fn bindings<R: tauri::Runtime>() -> Builder<R> {
             viewer::ActiveReviewChanged,
             watch::SessionChanged,
             chat::ChatAttention,
+            schedule::SchedulesChanged,
             human::log::HumanToolLog,
             human::draft::HumanDraftChanged,
             graph::current::CurrentChanged
@@ -216,6 +224,7 @@ pub struct App {
     viewers: viewer::Sessions,
     windows: windows::Windows,
     notices: chat::notice::Notices,
+    schedules: schedule::Schedules,
 }
 
 impl App {
@@ -225,6 +234,10 @@ impl App {
             code: code::Saved::default(),
             chat: chat::Chat::new(&launch.state, launch.chat_state.as_deref()),
             chat_worktrees: watch::ChatWorktrees::default(),
+            schedules: schedule::Schedules::new(
+                &launch.state,
+                std::sync::Arc::new(schedule::SystemClock),
+            ),
             mentions: Arc::default(),
             launch,
             human: human::Reviews::default(),
@@ -289,6 +302,7 @@ impl App {
     pub fn close(&self) -> impl std::future::Future<Output = ()> + use<> {
         self.human.cancel_all();
         self.chat.close();
+        self.schedules.close();
         self.viewers.reset();
         let scans = self.currents.stop();
         let sign_ins = self.settings.close();
@@ -326,6 +340,7 @@ pub fn app<R: tauri::Runtime>(builder: tauri::Builder<R>, launch: Launch) -> tau
                 let _ = tauri_specta::Event::emit(&attention, &told);
             });
             app.state::<App>().notices.attach(app.handle().clone());
+            app.state::<App>().schedules.attach(app.handle().clone());
             let command_state = state.clone();
             tauri::async_runtime::spawn_blocking(move || {
                 if let Err(error) =

@@ -33,6 +33,6 @@ artf desktop-backend-chat = desktop-backend-part!(paths = [
   ])
 
 artf desktop-backend-shell = desktop-backend-part!(paths = [
-    "release.rs", "runtimes.rs", "settings", "viewer.rs",
+    "release.rs", "runtimes.rs", "schedule", "schedule.rs", "settings", "viewer.rs",
     "windows.rs",
   ])

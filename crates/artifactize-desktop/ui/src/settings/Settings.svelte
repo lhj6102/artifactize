@@ -2,7 +2,8 @@
   // Settings (J-SETTINGS): Agents holds every agent's CLI sign-in, the API providers' keys, the
   // custom agents and providers and the models each lists; MCP holds the MCP servers Chat gives
   // an ACP agent when a session starts (J-SET-MCP); Limits holds the sign-off idle grace;
-  // Notifications holds whether Chat's turns reach the system's notifications (J-SET-NOTIFY);
+  // Notifications holds whether Chat's turns and failed scheduled verifies reach the system's
+  // notifications (J-SET-NOTIFY); Schedules holds the scheduled verifies (J-SET-SCHEDULE);
   // Remote store holds the shared review store. Secrets are never shown; a typed key or token
   // leaves the state as soon as it is submitted.
   import { untrack } from "svelte";
@@ -14,6 +15,7 @@
   import McpTab from "./McpTab.svelte";
   import NotificationsTab from "./NotificationsTab.svelte";
   import RemoteStore from "./RemoteStore.svelte";
+  import SchedulesTab from "./SchedulesTab.svelte";
   import { SettingsState, setSettingsState } from "./settings-state.svelte";
   import { getAppState } from "../shell/app.svelte";
 
@@ -29,13 +31,17 @@
     { id: "mcp", label: "MCP" },
     { id: "limits", label: "Limits" },
     { id: "notifications", label: "Notifications" },
+    { id: "schedules", label: "Schedules" },
     { id: "remote", label: "Remote store" },
   ] as const;
 
   /** Read every time Settings opens: another process may have signed in or out, or saved a
    * key. A sign-in in progress keeps what it shows. */
   const reload: Attachment = () => {
-    if (active) untrack(() => !s.signingIn && void s.load());
+    if (active) untrack(() => {
+      void app.schedules.read();
+      if (!s.signingIn) void s.load();
+    });
   };
 
   /** ← and → move between the tabs, as a tab list does. */
@@ -87,6 +93,10 @@
   {:else if app.settingsTab === "notifications"}
     <div class="dialog-body" id="settings-panel-notifications" role="tabpanel" aria-labelledby="settings-tab-notifications">
       <NotificationsTab />
+    </div>
+  {:else if app.settingsTab === "schedules"}
+    <div class="dialog-body" id="settings-panel-schedules" role="tabpanel" aria-labelledby="settings-tab-schedules">
+      <SchedulesTab />
     </div>
   {:else if app.settingsTab === "remote"}
     <div class="dialog-body" id="settings-panel-remote" role="tabpanel" aria-labelledby="settings-tab-remote">
