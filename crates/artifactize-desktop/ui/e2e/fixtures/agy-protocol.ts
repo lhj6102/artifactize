@@ -73,3 +73,11 @@ export const AGY_CHANGELOG_PROMPT = "Start a changelog.";
 export const AGY_CHANGELOG_ANSWER = "The changelog is started.";
 export const AGY_CHANGELOG_FILE = "CHANGELOG.md";
 export const AGY_CHANGELOG_TEXT = "# Changelog\n- The release moves to Friday.\n";
+
+/** What Commit with evidence asks (J-CHAT-COMMIT): the stand-in answers either message, when it
+ * carries the Run as an embedded resource, by asking to run its Git command and answering with
+ * the option chosen, as an agent's own permission asks before a command. */
+export const AGY_COMMIT_ASKED = "Commit the changes in this checkout with Git";
+export const AGY_PULL_REQUEST_ASKED = "Open a pull request for this branch";
+export const AGY_COMMIT_TITLE = "git commit";
+export const AGY_PULL_REQUEST_TITLE = "gh pr create";

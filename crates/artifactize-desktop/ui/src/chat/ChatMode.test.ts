@@ -10,6 +10,7 @@ import type {
   ChatAgentAvailability,
   ChatAgentCatalogEntry,
   ChatBlock,
+  ChatCommitOffer,
   ChatMentions,
   ChatSendResult,
   ChatSession,
@@ -2115,4 +2116,81 @@ it("a settled permission card folds to one line, its title and how it was settle
   await fireEvent.click(line);
   expect(details.open).toBe(true);
   expect(within(card).getByLabelText("Diff for src/app.rs").textContent).toContain("new line");
+});
+
+it("asks an agent to commit with the branch's latest Run as evidence, warning while it is not GREEN, and to open a pull request only with a remote (J-CHAT-COMMIT)", async () => {
+  const commit = "Commit the changes in this checkout with Git, citing the attached Artifactize Run run-9 as its evidence.";
+  const pullRequest = "Open a pull request for this branch, citing the attached Artifactize Run run-9 as its evidence.";
+  let offer: ChatCommitOffer = {
+    run: { id: "run-9", state: "red", evals: 4, reused: 1, signedOff: [{ eval: "release/notes", reviewer: "bob", verdict: "green" }], waiting: ["release/signoff"] },
+    warning: "The branch's latest Run ended RED.",
+    commit,
+    pullRequest: null,
+  };
+  const { calls, state } = backendWith((cmd) => (cmd === "chat_commit_offer" ? offer : undefined));
+  state.session = { ...session, target: { engine: "acp", agent: "antigravity", config: [] } };
+  show();
+  await fireEvent.click(await screen.findByRole("button", { name: /Fix checkout rounding/ }));
+  const main = screen.getByLabelText("Chat's main area");
+  const composer = await within(main).findByRole<HTMLTextAreaElement>("textbox", { name: "Message" });
+  await fireEvent.input(composer, { target: { value: "and the tax line" } });
+  async function ask() {
+    await fireEvent.click(within(main).getByRole("button", { name: "Chat actions" }));
+    await fireEvent.click(await screen.findByRole("menuitem", { name: "Commit with evidence…" }));
+    return screen.findByRole("dialog", { name: "Commit with evidence" });
+  }
+
+  // A RED Run: its facts, a warning, and a button that says it goes ahead anyway; no remote, no pull request.
+  let dialog = await ask();
+  expect(calls.filter(({ cmd }) => cmd === "chat_commit_offer").at(-1)?.args).toEqual({ worktree: session.worktree });
+  const facts = dialog.querySelector<HTMLElement>("dl[aria-label='Evidence']")!;
+  expect([...facts.querySelectorAll("dt")].map((term) => term.textContent)).toEqual(["Run", "Reused", "Signed off", "Waiting"]);
+  expect([...facts.querySelectorAll("dd")].map((value) => value.textContent?.replace(/\s+/g, " ").trim())).toEqual([
+    "run-9 RED", "1 of 4 evals", "release/notes by bob GREEN", "release/signoff",
+  ]);
+  expect(within(dialog).getByRole("alert").textContent).toBe("The branch's latest Run ended RED.");
+  expect(within(dialog).queryByRole("button", { name: /Open pull request/ })).toBeNull();
+  await fireEvent.click(within(dialog).getByRole("button", { name: "Commit anyway" }));
+  await waitFor(() => expect(screen.queryByRole("dialog", { name: "Commit with evidence" })).toBeNull());
+  // The library's message goes with the Run attached as @ attaches one; the draft stays.
+  await waitFor(() => expect(calls.filter(({ cmd }) => cmd === "chat_send").map(({ args }) => [args.text, args.attachments])).toEqual([
+    [commit, [{ kind: "mention", mention: { kind: "run", id: "run-9" } }]],
+  ]));
+  expect(composer.value).toBe("and the tax line");
+
+  // A GREEN Run in a checkout with a remote: no warning, and Open pull request beside Commit.
+  state.running = false;
+  state.turns = state.turns.map((turn) => ({ ...turn, state: { kind: "completed" } }));
+  offer = { ...offer, run: { ...offer.run!, state: "green", waiting: [] }, warning: null, pullRequest };
+  await emit("session-changed", { session: session.id });
+  await waitFor(() => expect(within(main).queryByRole("button", { name: "Stop (Esc)" })).toBeNull());
+  dialog = await ask();
+  expect(within(dialog).queryByRole("alert")).toBeNull();
+  expect(within(dialog).getByRole("button", { name: "Commit" })).toBeTruthy();
+  await fireEvent.click(within(dialog).getByRole("button", { name: "Open pull request" }));
+  await waitFor(() => expect(calls.filter(({ cmd }) => cmd === "chat_send").at(-1)?.args.text).toBe(pullRequest));
+});
+
+it("offers Commit with evidence only for an agent's session, and not while its turn runs", async () => {
+  const { state } = backend();
+  show();
+  await fireEvent.click(await screen.findByRole("button", { name: /Fix checkout rounding/ }));
+  const main = screen.getByLabelText("Chat's main area");
+  await within(main).findByRole("log", { name: "Conversation" });
+  await fireEvent.click(within(main).getByRole("button", { name: "Chat actions" }));
+  await screen.findByRole("menuitem", { name: "Rename…" });
+  expect(screen.queryByRole("menuitem", { name: "Commit with evidence…" })).toBeNull();
+  await fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+  await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+  cleanup();
+  state.session = { ...session, target: { engine: "acp", agent: "antigravity", config: [] }, activity: "running" };
+  state.running = true;
+  show();
+  await fireEvent.click(await screen.findByRole("button", { name: /Fix checkout rounding/ }));
+  const running = screen.getByLabelText("Chat's main area");
+  await within(running).findByRole("button", { name: "Stop (Esc)" });
+  await fireEvent.click(within(running).getByRole("button", { name: "Chat actions" }));
+  const item = await screen.findByRole("menuitem", { name: "Commit with evidence…" });
+  expect(item.getAttribute("aria-disabled")).toBe("true");
+  expect(item.getAttribute("title")).toBe("Stop the running turn first");
 });

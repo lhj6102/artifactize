@@ -12,6 +12,7 @@ import {
   type ChatAgentAccepts,
   type ChatAttention,
   type ChatBranch,
+  type ChatCommitOffer,
   type ChatMentions,
   type ChatAgentSession,
   type ChatAgentSessions,
@@ -200,7 +201,7 @@ export class ChatModeState {
   readonly openingAgentSessions = new SvelteSet<string>();
   /** One consent path for sending, discovery, or opening after an executable changed. */
   trustPrompt = $state.raw<{
-    action: { kind: "send"; id: string; prompt?: string } | { kind: "discover" } | { kind: "open"; session: ChatAgentSession };
+    action: { kind: "send"; id: string; prompt?: string; attached?: Attached[] } | { kind: "discover" } | { kind: "open"; session: ChatAgentSession };
     worktree: string;
     requirement: ChatTrustRequirement;
     busy: boolean;
@@ -225,6 +226,9 @@ export class ChatModeState {
   renaming = $state.raw<{ id: string; typed: string; error: string | null; busy: boolean } | null>(null);
   /** Remove chat: the session it removes, by the name it is shown by; null while closed. */
   removing = $state.raw<{ id: string; title: string; error: string | null; busy: boolean } | null>(null);
+  /** Commit with evidence (J-CHAT-COMMIT): the session whose agent it asks, in its checkout,
+   * and what the library offers for that checkout; null while closed. */
+  committing = $state.raw<{ id: string; worktree: string; offer: ChatCommitOffer } | null>(null);
   /** The sessions a pin, an archive or an unarchive is under way for. */
   readonly shelving = new SvelteSet<string>();
   /** The target/model menu is open. */
@@ -583,6 +587,35 @@ export class ChatModeState {
     }
   }
 
+  /** Open Commit with evidence on `session`, shown first, once the library has read what its
+   * checkout's latest Run gives as evidence and whether it has a remote. */
+  async openCommit(session: ChatSession): Promise<void> {
+    if (this.selected !== session.id) await this.open(session.id);
+    try {
+      const offer = await call(this.ipc.chatCommitOffer(session.worktree));
+      if (this.selected === session.id) this.committing = { id: session.id, worktree: session.worktree, offer };
+    } catch (failure) {
+      this.error = message(failure);
+    }
+  }
+
+  /** Ask the agent to commit, or to open a pull request, with the message the library wrote and
+   * the Run attached as `@` attaches one; it goes as Send sends it, Workspace Trust included,
+   * and what is typed in the composer stays there. */
+  async commit(kind: "commit" | "pullRequest"): Promise<void> {
+    const committing = this.committing;
+    if (!committing) return;
+    const { id, worktree, offer } = committing;
+    const prompt = kind === "commit" ? offer.commit : offer.pullRequest;
+    const view = this.view;
+    if (prompt === null || view?.session.id !== id || view.activity !== "idle") return;
+    this.committing = null;
+    const attached: Attached[] = offer.run
+      ? [{ attachment: { kind: "mention", mention: { kind: "run", id: offer.run.id } }, name: offer.run.id }]
+      : [];
+    await this.#submit(id, worktree, prompt, attached);
+  }
+
   /** Ask whether to remove `session`, naming it. */
   openRemove(session: ChatSession): void {
     this.removing = { id: session.id, title: session.title, error: null, busy: false };
@@ -746,12 +779,13 @@ export class ChatModeState {
   /** Send what session `id`'s composer holds; the library decides whether the session takes it.
    * Trust's retry comes here past `send`'s checks of the shown session: the library held the
    * session while it checked the launcher, so a read from then may still say a turn runs. */
-  async #submit(id: string, worktree: string, prompt?: string): Promise<void> {
+  async #submit(id: string, worktree: string, prompt?: string, attachments: Attached[] = []): Promise<void> {
     const composer = this.composer(id);
     if (!composer) return;
-    // A starter's prompt goes on its own; the composer's draft stays where it is.
+    // A starter's or a commit's prompt goes on its own, with what it attaches; the composer's
+    // draft stays where it is.
     const text = prompt ?? composer.shown;
-    const attached = prompt === undefined ? composer.attached : [];
+    const attached = prompt === undefined ? composer.attached : attachments;
     if (text.trim() === "" || this.sending.has(id) || this.choosing.has(id) || this.stopping.has(id)) return;
     const view = this.view?.session.id === id ? this.view : null;
     this.sending.set(id, true);
@@ -783,7 +817,7 @@ export class ChatModeState {
       if (outcome.kind === "trustRequired") {
         rollback();
         this.trustPrompt = {
-          action: { kind: "send", id, prompt },
+          action: { kind: "send", id, prompt, attached: prompt === undefined ? undefined : attached },
           worktree,
           requirement: outcome.requirement,
           busy: false,
@@ -828,7 +862,7 @@ export class ChatModeState {
           await this.openAgentSession(prompt.worktree, prompt.action.session);
           break;
         case "send":
-          if (this.selected === prompt.action.id) await this.#submit(prompt.action.id, prompt.worktree, prompt.action.prompt);
+          if (this.selected === prompt.action.id) await this.#submit(prompt.action.id, prompt.worktree, prompt.action.prompt, prompt.action.attached);
           break;
       }
     } catch (failure) {

@@ -81,6 +81,7 @@ pub fn bindings<R: tauri::Runtime>() -> Builder<R> {
             chat::first_run::chat_open_project,
             chat::first_run::chat_first_run,
             chat::first_run::chat_starters,
+            chat::commit::chat_commit_offer,
             chat::mcp::chat_mcp_list,
             chat::mcp::chat_mcp_add,
             chat::mcp::chat_mcp_edit,
