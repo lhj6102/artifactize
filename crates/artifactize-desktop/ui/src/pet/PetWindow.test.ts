@@ -16,6 +16,9 @@ afterEach(() => {
 
 type Call = { cmd: string; args: Record<string, unknown> };
 
+/** The draft as the library answers `human_draft`: a copy, read through its own command. */
+const libraryDraft = (library: ReturnType<typeof draftLibrary>) => library.answer("human_draft", {})!;
+
 function backend(submitError?: string) {
   const calls: Call[] = [];
   const library = draftLibrary();
@@ -54,7 +57,7 @@ it("writes issues and the verdict to the shared draft, split as Review's is, and
   expect(submit.disabled).toBe(true);
   expect(screen.getByText("Add the typed issue first")).toBeTruthy();
   await user.keyboard("{Enter}");
-  await waitFor(() => expect(library.draft.issues).toEqual(["Looks right"]));
+  await waitFor(() => expect(libraryDraft(library).issues).toEqual(["Looks right"]));
   expect(field.value).toBe("");
   const issues = screen.getByRole("list", { name: "Issues" });
   expect(within(issues).getByText("Looks right")).toBeTruthy();
@@ -62,7 +65,7 @@ it("writes issues and the verdict to the shared draft, split as Review's is, and
   expect(within(issues).queryByRole("button", { name: /Edit/ })).toBeNull();
   await user.click(screen.getByRole("radio", { name: "RED (r)" }));
   await screen.findByRole("button", { name: /^Submit RED/ });
-  expect(library.draft.verdict).toBe("RED");
+  expect(libraryDraft(library).verdict).toBe("RED");
   await user.click(screen.getByRole("button", { name: /^Submit RED/ }));
   await waitFor(() => expect(calls.some((call) => call.cmd === "human_draft_submit")).toBe(true));
 });
@@ -151,6 +154,6 @@ it("reads compact Points from the shared draft; Insert puts one into the overlay
   await user.type(field, "Here: ");
   await user.click(within(points).getByRole("button", { name: "Insert" }));
   expect(field.value).toBe(`Here: ${text}`);
-  expect(library.draft.issues).toEqual([]);
-  expect(library.draft.points).toHaveLength(1);
+  expect(libraryDraft(library).issues).toEqual([]);
+  expect(libraryDraft(library).points).toHaveLength(1);
 });

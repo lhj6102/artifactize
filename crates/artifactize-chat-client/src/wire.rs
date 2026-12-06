@@ -1,12 +1,17 @@
 //! Framed request and reply exchange shared only with the daemon.
-use crate::{model::*, settings::*};
+use crate::{mcp, model::*, settings::*};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{io, path::PathBuf};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// The newest client/daemon protocol revision this side speaks. Bump it for a change a peer of
 /// the revision before would misread or silently drop, and keep speaking the older ones it can.
-pub const REVISION: u16 = 8;
+pub const REVISION: u16 = SWITCH_MODE_REVISION;
+/// The first revision supporting managed MCP servers.
+pub(crate) const MCP_REVISION: u16 = 6;
+/// The first revision that opens a folder as a project: an older daemon has no such request.
+/// Revisions 7 and 8 are taken by changes made beside this one.
+pub(crate) const PROJECTS_REVISION: u16 = 9;
 /// The oldest revision this side still speaks.
 pub const MINIMUM_REVISION: u16 = 1;
 /// The first revision supporting inline questions.
@@ -18,7 +23,7 @@ pub const ATTACHMENTS_REVISION: u16 = 3;
 pub const SHELF_REVISION: u16 = 5;
 /// The first revision that reads a tool call's or a permission's `switchMode` kind; an older
 /// client could not decode it, so it reads such a kind as `other`.
-pub const SWITCH_MODE_REVISION: u16 = 8;
+pub const SWITCH_MODE_REVISION: u16 = 10;
 
 /// The newest revision a peer speaking `minimum..=maximum` and this side both speak.
 pub fn agreed(minimum: u16, maximum: u16) -> Option<u16> {
@@ -53,6 +58,12 @@ pub enum Request {
     Projects {
         #[serde(with = "crate::platform::path_serde::option")]
         launch: Option<PathBuf>,
+    },
+    /// Keep a folder as a project, listed from then on with its checkout's branches even before
+    /// it has a session. A folder inside a Git checkout opens that checkout.
+    OpenProject {
+        #[serde(with = "crate::platform::path_serde")]
+        folder: PathBuf,
     },
     Sessions {
         #[serde(with = "crate::platform::path_serde::option")]
@@ -89,6 +100,29 @@ pub enum Request {
         id: SessionId,
     },
     CachedAgentCatalogues,
+    McpSettings {
+        plugin: mcp::Name,
+        project: Option<mcp::AbsolutePath>,
+    },
+    McpAdd {
+        server: mcp::Edit,
+    },
+    McpEdit {
+        name: mcp::Name,
+        server: mcp::Edit,
+    },
+    McpRemove {
+        name: mcp::Name,
+    },
+    McpSetEnabled {
+        name: mcp::Name,
+        enabled: bool,
+    },
+    McpSetPluginEnabled {
+        name: mcp::Name,
+        project: Option<mcp::AbsolutePath>,
+        enabled: Option<bool>,
+    },
     Move {
         id: SessionId,
         #[serde(with = "crate::platform::path_serde")]
@@ -256,6 +290,13 @@ impl Request {
             Self::CreateDefault { .. } | Self::Prespawn { .. } | Self::CachedAgentCatalogues => {
                 CHAT_PREPARATION_REVISION
             }
+            Self::McpSettings { .. }
+            | Self::McpAdd { .. }
+            | Self::McpEdit { .. }
+            | Self::McpRemove { .. }
+            | Self::McpSetEnabled { .. }
+            | Self::McpSetPluginEnabled { .. } => MCP_REVISION,
+            Self::OpenProject { .. } => PROJECTS_REVISION,
             _ => 1,
         }
     }
@@ -269,6 +310,7 @@ impl Request {
             Self::Create { workspace, .. }
             | Self::CreateDefault { workspace, .. }
             | Self::AgentSessions { workspace }
+            | Self::OpenProject { folder: workspace }
             | Self::OpenAgentSession { workspace, .. }
             | Self::Move { workspace, .. }
             | Self::DefaultTarget { workspace, .. }
@@ -288,6 +330,7 @@ pub enum Reply {
     Flag(bool),
     String(String),
     Projects(BranchListing),
+    Project(Branch),
     Sessions(Vec<Session>),
     AgentSessions(AgentSessions),
     Session(Box<Session>),
@@ -318,6 +361,8 @@ pub enum Reply {
     SignIn(SignInStatus),
     Login(LoginState),
     Plugins(Vec<Plugin>),
+    McpSettings(mcp::Settings),
+    McpServer(mcp::Server),
 }
 
 pub async fn read<T: DeserializeOwned>(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<T> {

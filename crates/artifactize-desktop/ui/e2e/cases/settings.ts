@@ -1,6 +1,7 @@
 // Settings: the modal and its tabs, the Agents tab's one list (the agents' own CLI sign-ins and
 // what each can do, the API providers' keys, custom providers and their models, the Registry),
-// opening on Agents for a new person, the shared review store and the sign-off grace.
+// opening on Agents for a new person, the MCP servers Chat gives its agents, the shared review
+// store and the sign-off grace.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { renameSync } from "node:fs";
@@ -13,9 +14,16 @@ import { artifactizeAsync, cliJson, createEmpty, createEvals, createRelease, dec
 import { nodeProgram, portablePath, registryPlatform, samePath } from "../platform.ts";
 import { appendText, asNativePath, nativePath, readText, readTextIfExists, realNativePath, serveLoopbackHttp, writeText } from "../portable.ts";
 import { scenario, type Scenario } from "../scenario.ts";
+import { ACP_START_TIMEOUT } from "../views/chat.ts";
+
+/** Settings can run the CLI version command and sign-in status probe in sequence (30 s each). */
+const AGENT_SETUP_TIMEOUT = 65_000;
 
 const KEY = "sk-environment-0123456789";
 const SAVED = "gm-saved-0123456789";
+/** An MCP server's header value: write-only, so Settings never shows it again. */
+const MCP_HEADER = "Bearer mcp-e2e-0123456789";
+const MCP_URL = "https://mcp.example.invalid/mcp";
 const TOKEN = "azt_e2esettingstoken0123456789abcdef";
 
 /** The keys and custom providers this machine has set up, as `provider list --json` prints them. */
@@ -54,6 +62,7 @@ export const scenarios: Scenario[] = [
       let shown = await app.settings.until((each) => each.entries.some((entry) => entry.name === "OpenAI"), "the agents and API providers listed");
       assert.deepEqual(shown.tabs, [
         { name: "Agents", selected: true },
+        { name: "MCP", selected: false },
         { name: "Limits", selected: false },
         { name: "Notifications", selected: false },
         { name: "Remote store", selected: false },
@@ -223,7 +232,7 @@ export const scenarios: Scenario[] = [
       await app.chat.working();
       await app.settings.open();
       await app.settings.entry("Antigravity");
-      await app.until(async () => ((await app.settings.setupFact("CLI")) ?? "").endsWith("1.5.22"), "the installed version is visible");
+      await app.until(async () => ((await app.settings.setupFact("CLI")) ?? "").endsWith("1.5.22"), "the installed version is visible", AGENT_SETUP_TIMEOUT);
       await app.settings.button("Update");
       await app.settings.until((shown) => shown.text.includes("Updates after this agent’s running Chat turns finish."), "the update is pending behind the turn");
       assert.equal(readText(version), "1.5.22", "the CLI has not run its updater while Chat is active");
@@ -233,7 +242,7 @@ export const scenarios: Scenario[] = [
       await app.chat.finished();
       await app.settings.open();
       await app.settings.entry("Antigravity");
-      await app.until(async () => ((await app.settings.setupFact("CLI")) ?? "").endsWith("1.5.23"), "Settings shows the version that the updater installed");
+      await app.until(async () => ((await app.settings.setupFact("CLI")) ?? "").endsWith("1.5.23"), "Settings shows the version that the updater installed", AGENT_SETUP_TIMEOUT);
     },
   }),
 
@@ -333,7 +342,7 @@ export const scenarios: Scenario[] = [
       // with every diff and offers its options, and the one chosen reaches it.
       await app.chat.send(AGY_PERMISSION_PROMPT, false);
       const diffs = AGY_PERMISSION_FILES.map((path) => `Diff for ${path}`);
-      const asked = await app.chat.permissionUntil(AGY_PERMISSION_TITLE, (card) => card.status === "Waiting", "the permission card waits for an answer");
+      const asked = await app.chat.permissionUntil(AGY_PERMISSION_TITLE, (card) => card.status === "Waiting", "the permission card waits for an answer", ACP_START_TIMEOUT);
       assert.deepEqual(asked.options, AGY_PERMISSION_OPTIONS.map(({ name }) => name));
       assert.deepEqual(asked.diffs, diffs, "the card shows the tool call it is about, every diff");
       const command = await app.chat.tool(AGY_COMMAND_TITLE);
@@ -412,7 +421,7 @@ export const scenarios: Scenario[] = [
       assert.ok((named?.text ?? "").startsWith(`Artifactize Run ${run}: WAITING_HUMAN.`), `a Run says its verdict: ${named?.text}`);
       assert.match(named?.text ?? "", /Waiting for a person:\n- release\/signoff \(defined at \S+\.artf:\d+\)/, "a Run names the evals that wait for a person, with where they are defined");
       await app.chat.send(AGY_STOP_PROMPT, false);
-      await app.chat.permissionUntil(AGY_STOP_TOOL, (card) => card.status === "Waiting", "the agent waits for a permission before Stop");
+      await app.chat.permissionUntil(AGY_STOP_TOOL, (card) => card.status === "Waiting", "the agent waits for a permission before Stop", ACP_START_TIMEOUT);
       await app.chat.stop(AGY_STOP_FINAL);
       await app.chat.permissionUntil(AGY_STOP_TOOL, (card) => card.status === "Cancelled" && card.options.length === 0, "Stop keeps the closed card and the final agent update");
       await app.settings.open();
@@ -422,6 +431,91 @@ export const scenarios: Scenario[] = [
       await app.settings.until((each) => /No trusted workspaces\./.test(each.text), "trusted workspace revoked");
       await app.settings.button("Sign out");
       await status((text) => text === "Not signed in", "Antigravity CLI signed out again");
+    },
+  }),
+
+  scenario({
+    id: "settings-mcp",
+    title: "The MCP tab pins the built-in Artifactize server first and turns it off for one project, saying its sessions will have no Run references; a server is refused by the library, then added with a write-only header, checked against an agent that does not take its transport, and a Chat session there says it started without it and without Run references; the server is turned off and removed after confirming",
+    journeys: ["J-SET-MCP", "J-CHAT-MCP"],
+    prepare: async (own) => {
+      const fixture = await createRelease(own);
+      const native = antigravity(fixture, environment(fixture));
+      renameSync(native.data.staged, native.data.installed);
+      writeText(native.data.version, "1.5.22");
+      writeText(native.env.DESKTOP_TEST_AGY_SIGNED_IN, "signed in");
+      return { fixture, args: ["--repo", fixture.repo], env: native.env, data: null };
+    },
+    run: async (app) => {
+      await app.settings.open();
+      const shown = await app.settings.tab("MCP");
+      let mcp = await app.settings.mcpUntil((each) => each.builtIn !== null, "the MCP settings are read");
+      assert.match(shown.text, /^Changes apply from the next session: ACP cannot change the MCP servers of a session that has started\./);
+      assert.deepEqual(mcp, { builtIn: { on: true, noRuns: null }, servers: [] }, "the built-in server alone, on");
+      // A server the library refuses says why in its words; the refused value leaves the form.
+      await app.settings.button("Add server");
+      await app.settings.select("mcp-agent", "Claude");
+      await app.settings.factUntil("mcp-accepts", (text) => text === "Takes stdio; HTTP and SSE not known yet", "an agent that has not said leaves every transport available");
+      await app.settings.enter("mcp-name", "docs search");
+      await app.settings.choose("mcp-transport", "http");
+      await app.settings.enter("mcp-url", MCP_URL);
+      await app.settings.button("Add header");
+      await app.settings.enterLabelled("Header", "Authorization");
+      await app.settings.enterLabelled("Value of Authorization", MCP_HEADER);
+      await app.settings.button("Save");
+      await app.settings.until((each) => each.text.includes("MCP server names must be 1–64 ASCII letters, digits, hyphens or underscores."), "the library refuses the name");
+      assert.equal(await app.settings.exposes(MCP_HEADER), false, "a submitted value leaves the form, refused or not");
+      await app.settings.enter("mcp-name", "docs-search");
+      await app.settings.enterLabelled("Value of Authorization", MCP_HEADER);
+      await app.settings.button("Save");
+      mcp = await app.settings.mcpUntil((each) => each.servers.length === 1, "the saved server is listed");
+      assert.deepEqual(mcp.servers, [{ on: true, cells: ["docs-search", "HTTP", MCP_URL, "All projects"] }]);
+      assert.equal(await app.settings.exposes(MCP_HEADER), false, "the header's value is never shown");
+      // Antigravity, asked, takes stdio servers only: its form says so and keeps HTTP, saved, chosen.
+      await app.settings.mcpServer("docs-search", "Edit");
+      await app.until(async () => (await app.settings.value("mcp-name")) === "docs-search", "the form holds the saved server");
+      await app.settings.select("mcp-agent", "Antigravity");
+      await app.settings.button("Ask again");
+      await app.settings.factUntil("mcp-accepts", (text) => text === "Takes stdio", "Antigravity said it takes stdio servers only", AGENT_SETUP_TIMEOUT);
+      assert.equal(await app.settings.fact("mcp-refused-http"), "Antigravity does not take HTTP servers: sessions with it start without them.");
+      assert.equal(await app.settings.radioUsable("mcp-transport", "sse"), false, "a transport the agent does not take cannot be chosen");
+      assert.equal(await app.settings.radioUsable("mcp-transport", "http"), true, "the saved transport stays chosen");
+      assert.equal(await app.settings.exposes(MCP_HEADER), false, "the saved header shows by its name alone");
+      assert.match((await app.settings.read())?.text ?? "", /authorization/, "the saved header's name");
+      await app.settings.button("Cancel");
+      // Off for this project: its new sessions will have no Run references.
+      const [, project] = await app.settings.options("mcp-project");
+      await app.settings.select("mcp-project", project);
+      assert.equal(await app.settings.toggleBuiltInMcp(), false);
+      mcp = await app.settings.mcpUntil((each) => each.builtIn?.noRuns !== null, "the tab says what turning it off means");
+      assert.match(mcp.builtIn?.noRuns ?? "", new RegExp(`^New Chat sessions in ${project} will have no Run references`));
+      await app.settings.close("Close");
+      // A session there starts without the server Antigravity does not take and without Run references.
+      await app.mode("Chat");
+      await app.chat.create();
+      await app.chat.model(AGY_MODELS[0].name);
+      await app.chat.send(`/${AGY_COMMAND.name}`, false);
+      await app.chat.trustWorkspace();
+      await app.chat.says(AGY_COMMAND_ANSWER);
+      await app.chat.finished();
+      const notice = await app.chat.mcpNotice((lines) => lines.length === 2, "the session says how it started");
+      assert.deepEqual(notice, [
+        "No Run references in this session: the Artifactize MCP server was off when it started.",
+        "Started without docs-search (the agent does not take HTTP servers).",
+      ]);
+      await app.chat.openMcpSettings();
+      await app.settings.until((each) => each.tabs.some((tab) => tab.name === "MCP" && tab.selected), "MCP settings open from the notice");
+      // Turned off, then removed once confirmed; Cancel keeps it.
+      assert.equal(await app.settings.toggleMcpServer("docs-search"), false);
+      await app.settings.mcpServer("docs-search", "Remove…");
+      assert.match(await app.settings.removeMcpAsked(), /docs-search/, "the dialog names the server");
+      await app.settings.answerRemoveMcp("Cancel");
+      assert.equal((await app.settings.mcp()).servers.length, 1, "Cancel keeps the server");
+      await app.settings.mcpServer("docs-search", "Remove…");
+      await app.settings.removeMcpAsked();
+      await app.settings.answerRemoveMcp("Remove");
+      await app.settings.mcpUntil((each) => each.servers.length === 0, "the removed server is gone");
+      await app.settings.close("Close");
     },
   }),
 

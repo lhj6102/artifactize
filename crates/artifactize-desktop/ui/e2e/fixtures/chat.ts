@@ -22,6 +22,9 @@ export const MOVE_PROMPT = "Read the marker in the moved checkout";
 export const MOVE_FILE = "elsewhere-only/marker.txt";
 export const MOVE_MARKER = "Moved checkout marker.";
 export const MOVE_ANSWER = "The moved checkout marker was read.";
+/** What the Draft Artifact declarations starter asks (J-CHAT-STARTERS), and the answer to it. */
+export const DECLARE_ASKED = "draft its Artifacts";
+export const DECLARE_ANSWER = "A first draft of the declarations is ready to review.";
 
 function call(id: string, name: string, args: object) {
   return { type: "function_call", id: `fc_${id}`, call_id: id, name, arguments: JSON.stringify(args), status: "completed" };
@@ -123,6 +126,9 @@ export async function installChatProvider(owned: Owned, fixture: Fixture, modelG
       } else if (body.includes('"call_id":"read-notes"')) {
         number = 2;
         output = [call("verify-notes", "artifactize__verify", { scope: { kind: "artifact", artifactId: "docs" } })];
+      } else if (body.includes(DECLARE_ASKED)) {
+        number = 3;
+        output = [{ type: "message", id: "msg_declare", role: "assistant", status: "completed", content: [{ type: "output_text", text: DECLARE_ANSWER, annotations: [] }] }];
       } else if (body.includes(WORK_PROMPT)) {
         output = [call("read-notes", "read", { path: "release/notes.md" })];
       } else {

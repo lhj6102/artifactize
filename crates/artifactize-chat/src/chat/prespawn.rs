@@ -13,7 +13,7 @@ use crate::{
         pool::{MAX_WARM_SESSIONS, PRESPAWN_IDLE_TTL, PreparedSession, WarmChild},
         transport::{redact_options, verify_launch},
     },
-    plugins::{self, Skills, relay::Relays},
+    plugins::{Skills, relay::Relays},
     types::SessionId,
 };
 
@@ -156,8 +156,14 @@ impl Chat {
             .as_ref()
             .map(|binding| binding.generation);
         let generation = expected.map_or(1, |generation| generation.saturating_add(1));
-        let turn = self.plugin_turn(&session, 1);
-        let definitions = plugins::load(&turn.owner)?;
+        let (definitions, session_mcp) =
+            self.project_mcp(&session.worktree, Some(checkout)).await?;
+        // Direct ACP descriptors have no turn-scoped relay gate. Defer opening these
+        // sessions until Send, so focusing the composer cannot enable their tools.
+        if session_mcp.has_servers() {
+            return Ok(());
+        }
+        let turn = self.plugin_turn(&session.id, &session.worktree, 1, Default::default());
         let skills = Skills::new(&definitions);
         let relays = Relays::prepare(&turn, &definitions, &skills, cancel)?;
         let mut inventory = crate::inventory(&self.state);
@@ -173,6 +179,7 @@ impl Chat {
             generation,
             &session.worktree,
             (&inventory, self.owner()),
+            session_mcp.clone(),
         )
         .await
         .map_err(|error| error.to_string())?;
@@ -181,11 +188,13 @@ impl Chat {
             biased;
             _ = cancel.cancelled() => None,
             opened = async {
-                child.connection.initialize().await?;
-                new_remote_session(&mut child.connection, &session.worktree, &relays.servers).await
+                let capabilities = child.connection.initialize().await?.capabilities;
+                let (servers, mcp) = session_mcp.for_agent(&relays.servers, capabilities.mcp);
+                let opened = new_remote_session(&mut child.connection, &session.worktree, &servers).await?;
+                Ok::<_, artifactize_acp::Problem>((opened, mcp))
             } => opened.ok(),
         };
-        let Some(opened) = opened else {
+        let Some((opened, mcp)) = opened else {
             child.terminate().await;
             return Ok(());
         };
@@ -217,6 +226,7 @@ impl Chat {
             runtime_fingerprint: launch.runtime_fingerprint().to_owned(),
             warm_owner: Some(warm_owner),
             handoff_owed: false,
+            mcp: Some(mcp),
         };
         if cancel.is_cancelled()
             || self

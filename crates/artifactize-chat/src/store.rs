@@ -5,6 +5,8 @@ use std::sync::Arc;
 use tokio::sync::OnceCell;
 
 pub(crate) mod chat;
+pub(crate) mod mcp;
+pub(crate) mod projects;
 mod sqlite;
 pub use receipts::Error;
 mod receipts {
@@ -19,7 +21,11 @@ mod receipts {
     }
 }
 
-const SCHEMA_VERSION: u32 = 2;
+const MCP_SCHEMA_VERSION: u32 = 3;
+/// The folders opened as projects. Version 4 is taken by a change made beside this one, whose
+/// table this migration never assumes.
+const PROJECTS_SCHEMA_VERSION: u32 = 5;
+const SCHEMA_VERSION: u32 = PROJECTS_SCHEMA_VERSION;
 
 /// The daemon runs all SQLite work on one dedicated thread. Its connection and any queued
 /// operation keep the state lease for their complete lifetime, even if the RPC is cancelled.
@@ -99,6 +105,16 @@ fn initialize(db: &mut Connection) -> Result<(), Error> {
             "CREATE TABLE chat_agent_catalogues(agent TEXT PRIMARY KEY, data TEXT NOT NULL);
              CREATE TABLE chat_direct_defaults(backend TEXT PRIMARY KEY, data TEXT NOT NULL);",
         )?;
+    }
+    if version < MCP_SCHEMA_VERSION {
+        tx.execute_batch("CREATE TABLE chat_mcp_settings(slot INTEGER PRIMARY KEY CHECK(slot = 1), data TEXT NOT NULL);")?;
+    }
+    if version < PROJECTS_SCHEMA_VERSION {
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS chat_projects(workspace TEXT PRIMARY KEY, opened_at TEXT NOT NULL);",
+        )?;
+    }
+    if version < SCHEMA_VERSION {
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
     tx.commit()?;

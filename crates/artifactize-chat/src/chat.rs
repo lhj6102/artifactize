@@ -745,6 +745,10 @@ impl Chat {
         StateOwner::take(&state, profile).map_err(|e| e.to_string())
     }
 
+    pub(crate) fn receipts(&self) -> &Receipts {
+        &self.receipts
+    }
+
     pub(crate) fn owner(&self) -> &StateOwner {
         &self.receipts.owner
     }
@@ -1030,15 +1034,42 @@ impl Chat {
         Ok(session)
     }
 
-    /// Discover the live choices used by the Chat branch picker, from saved sessions and the launch workspace.
+    /// Keep `folder` as a project from now on, and return the branch a new Chat in it uses. A
+    /// folder inside a Git checkout opens that checkout; any other folder is a project of its own.
+    pub async fn open_project(&self, folder: &Path) -> Result<Branch, String> {
+        let unreadable = || {
+            format!(
+                "{} is not a folder this computer can open.",
+                crate::platform::path_text(folder)
+            )
+        };
+        let folder = crate::workspace::canonical_target(folder).map_err(|_| unreadable())?;
+        if !artifactize_chat_client::platform::is_directory(&folder) {
+            return Err(unreadable());
+        }
+        let branch = crate::task::blocking(move || {
+            let identity = repository::identify(&folder);
+            let checkout = identity.worktree_path.clone().unwrap_or(folder);
+            Branch::at(checkout, &identity)
+        })
+        .await?;
+        crate::workspace::check_state(&self.state, &branch.workspace)?;
+        self.receipts.open_project(branch.workspace.clone()).await?;
+        Ok(branch)
+    }
+
+    /// Discover the live choices used by the Chat branch picker, from the launch workspace, the
+    /// folders opened as projects and saved sessions.
     pub async fn branches(&self, launch: Option<&Path>) -> Result<BranchListing, String> {
         // An archived session's checkout is still one of Chat's branches.
         let sessions = self.list(None, None, true).await?;
+        let opened = self.receipts.projects().await?;
         let launch = launch.map(Path::to_owned);
         crate::task::blocking(move || {
             let mut branches = Vec::new();
             for path in launch
                 .into_iter()
+                .chain(opened)
                 .chain(sessions.iter().map(|s| s.worktree.clone()))
             {
                 if !artifactize_chat_client::platform::is_directory(&path) {
@@ -1701,19 +1732,22 @@ impl Chat {
                     }
                 };
 
+                let (plugins, mcp) = self.project_mcp(&session.worktree, session.repository.as_ref()).await.map_err(SendError::Failed)?;
+                let mcp_secrets = mcp.secrets();
                 // Global provider keys were checked at admission. A verified ACP launch also
                 // knows the credentials private to that agent. Use the same scrubbed text in
                 // the title, durable user event, history, and eventual agent prompt.
                 let (text, attachments) = match &engine {
                     ChatEngine::Acp { launch, .. } => {
-                        let inventory = crate::inventory(&self.state);
+                        let mut inventory = crate::inventory(&self.state);
+                        inventory.merge(mcp_secrets.clone());
                         let attached = acp::engine::accepted_attachments(
                             attachments.to_vec(),
                             &launch.redactor(&inventory),
                         ).map_err(SendError::Failed)?;
                         (launch.scrub_text(&inventory, text), attached)
                     }
-                    _ if attachments.is_empty() => (text.to_owned(), Vec::new()),
+                    _ if attachments.is_empty() => (mcp_secrets.scrub(text), Vec::new()),
                     _ => {
                         return Err(SendError::Failed(
                             "Images, files and links can be sent to an agent only; this model takes text."
@@ -1742,6 +1776,7 @@ impl Chat {
                 }
                 let mut recorder = Recorder::chat(self.owner(), id, send)?;
                 recorder.observe(self.changed.clone());
+                recorder.include_inventory(mcp_secrets.clone());
                 recorder.event(Kind::Send(Send {
                     text: Some(text.clone()),
                     engine: Some(effective_engine_label),
@@ -1769,6 +1804,8 @@ impl Chat {
                     agent_access,
                     attachments,
                     text,
+                    (plugins, mcp),
+                    mcp_secrets,
                 ))
             }
             .await;
@@ -1788,6 +1825,8 @@ impl Chat {
             agent_access,
             attachments,
             text,
+            project_mcp,
+            mcp_secrets,
         ) = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
@@ -1806,6 +1845,8 @@ impl Chat {
             recorder,
             history,
             agent_access,
+            project_mcp,
+            mcp_secrets,
         })
     }
 
@@ -1822,124 +1863,119 @@ impl Chat {
             mut recorder,
             history,
             agent_access: _agent_access,
+            project_mcp: (plugin_definitions, session_mcp),
+            mcp_secrets,
         } = prepared;
-        let plugin_turn = self.plugin_turn(&session, send);
-        let plugin_definitions =
-            crate::plugins::load(&plugin_turn.owner).map_err(agent::error::Failure::from);
+        let plugin_turn = self.plugin_turn(&session.id, &session.worktree, send, mcp_secrets);
         let mut settled_acp: Option<(u64, Option<usize>, Option<WarmOwner>)> = None;
         let mut park_reaper = false;
-        let result = match plugin_definitions {
-            Ok(plugin_definitions) => {
-                let inventory = crate::inventory(&self.state);
-                let skills = crate::plugins::Skills::new(&plugin_definitions);
-                let tools = tools::Tools::new(&session.worktree, &plugin_turn.owner, &inventory)
-                    .guard_checkout(session.repository.as_ref());
-                match engine {
-                    ChatEngine::Direct {
-                        selection,
-                        engine_label,
-                        previous_engine_label,
-                        prior_turns_count,
-                    } => {
-                        if let Some(prev_label) = previous_engine_label
-                            && prior_turns_count > 0
-                        {
-                            recorder.event(Kind::Handoff(crate::agent::session::HandoffEvent {
+        let result = {
+            let mut inventory = crate::inventory(&self.state);
+            inventory.merge(plugin_turn.mcp_secrets.clone());
+            let skills = crate::plugins::Skills::new(&plugin_definitions);
+            let tools = tools::Tools::new(&session.worktree, &plugin_turn.owner, &inventory)
+                .guard_checkout(session.repository.as_ref());
+            match engine {
+                ChatEngine::Direct {
+                    selection,
+                    engine_label,
+                    previous_engine_label,
+                    prior_turns_count,
+                } => {
+                    if let Some(prev_label) = previous_engine_label
+                        && prior_turns_count > 0
+                    {
+                        recorder.event(Kind::Handoff(crate::agent::session::HandoffEvent {
                                 from: prev_label,
                                 to: engine_label.clone(),
                                 summary: format!(
                                     "Continued conversation in {engine_label} carrying {prior_turns_count} prior turn(s)."
                                 ),
                             }));
-                        }
-                        let plugins =
-                            crate::plugins::Catalog::connect(&plugin_turn, &plugin_definitions)
-                                .await;
-                        let skill_index = skills.index(&inventory);
-                        let turn = agent::chat_turn(
-                            &selection,
-                            &self.state,
-                            &tools,
-                            (&plugins, &plugin_turn, &skills),
-                            agent::ChatPrompt::new(
-                                history,
-                                text,
-                                session.moved_from.as_deref(),
-                                &session.worktree,
-                                &skill_index,
-                            ),
-                            &mut recorder,
-                            &active.cancel,
-                        );
-                        let requested = async {
-                            let mut check = tokio::time::interval(STOP_CHECK);
-                            check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                            loop {
-                                check.tick().await;
-                                if receipts.chat_stop_requested(&session.id, &owner).await
-                                    == Ok(true)
-                                {
-                                    active.cancel.cancel();
-                                    break;
-                                }
-                            }
-                        };
-                        tokio::pin!(turn);
-                        tokio::select! {
-                            answer = &mut turn => answer,
-                            () = requested => turn.await,
-                        }
                     }
-                    ChatEngine::Acp {
-                        config,
-                        launch,
-                        previous_engine_label,
-                        prior_turns,
-                        last_outcome,
-                    } => {
-                        let identity = session.repository.clone().unwrap_or_default();
-                        let outcome = acp::engine::run_turn(
-                            AcpTurnInput {
-                                session_id: &session.id,
-                                worktree: &session.worktree,
-                                identity: &identity,
-                                moved_from: session.moved_from.as_deref(),
-                                send,
-                                prior_turns: &prior_turns,
-                                last_outcome,
-                                previous_engine_label: previous_engine_label.as_deref(),
-                                user_text: &text,
-                                attachments: &attachments,
-                                requested_config: &config,
-                                binding: acp_binding,
-                                launch: *launch,
-                                state: &self.state,
-                                plugin_turn: &plugin_turn,
-                                plugins: &plugin_definitions,
-                                skills: &skills,
-                                receipts: &receipts,
-                                owner: &owner,
-                                pool: &self.pool,
-                                permission_notify: &self.permission_notify,
-                                questions: &self.questions,
-                                turn_cancel: &active.cancel,
-                            },
-                            &mut recorder,
-                        )
-                        .await;
-                        // Only a quiescent session counts as settled for `session/load`.
-                        let completed_send =
-                            (outcome.result.is_ok() && outcome.resumable).then_some(send);
-                        if outcome.warm_owner.is_some() {
-                            park_reaper = true;
+                    let plugins =
+                        crate::plugins::Catalog::connect(&plugin_turn, &plugin_definitions).await;
+                    let skill_index = skills.index(&inventory);
+                    let turn = agent::chat_turn(
+                        &selection,
+                        &self.state,
+                        &tools,
+                        (&plugins, &plugin_turn, &skills),
+                        agent::ChatPrompt::new(
+                            history,
+                            text,
+                            session.moved_from.as_deref(),
+                            &session.worktree,
+                            &skill_index,
+                        ),
+                        &mut recorder,
+                        &active.cancel,
+                    );
+                    let requested = async {
+                        let mut check = tokio::time::interval(STOP_CHECK);
+                        check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                        loop {
+                            check.tick().await;
+                            if receipts.chat_stop_requested(&session.id, &owner).await == Ok(true) {
+                                active.cancel.cancel();
+                                break;
+                            }
                         }
-                        settled_acp =
-                            Some((outcome.generation, completed_send, outcome.warm_owner));
-                        outcome.result
+                    };
+                    tokio::pin!(turn);
+                    tokio::select! {
+                        answer = &mut turn => answer,
+                        () = requested => turn.await,
                     }
                 }
+                ChatEngine::Acp {
+                    config,
+                    launch,
+                    previous_engine_label,
+                    prior_turns,
+                    last_outcome,
+                } => {
+                    let identity = session.repository.clone().unwrap_or_default();
+                    let outcome = acp::engine::run_turn(
+                        AcpTurnInput {
+                            session_id: &session.id,
+                            worktree: &session.worktree,
+                            identity: &identity,
+                            moved_from: session.moved_from.as_deref(),
+                            send,
+                            prior_turns: &prior_turns,
+                            last_outcome,
+                            previous_engine_label: previous_engine_label.as_deref(),
+                            user_text: &text,
+                            attachments: &attachments,
+                            requested_config: &config,
+                            binding: acp_binding,
+                            launch: *launch,
+                            state: &self.state,
+                            plugin_turn: &plugin_turn,
+                            plugins: &plugin_definitions,
+                            mcp: &session_mcp,
+                            skills: &skills,
+                            receipts: &receipts,
+                            owner: &owner,
+                            pool: &self.pool,
+                            permission_notify: &self.permission_notify,
+                            questions: &self.questions,
+                            turn_cancel: &active.cancel,
+                        },
+                        &mut recorder,
+                    )
+                    .await;
+                    // Only a quiescent session counts as settled for `session/load`.
+                    let completed_send =
+                        (outcome.result.is_ok() && outcome.resumable).then_some(send);
+                    if outcome.warm_owner.is_some() {
+                        park_reaper = true;
+                    }
+                    settled_acp = Some((outcome.generation, completed_send, outcome.warm_owner));
+                    outcome.result
+                }
             }
-            Err(error) => Err(error),
         };
         let answer = match result {
             Ok(text) => Answer::Completed(text),
@@ -1971,16 +2007,53 @@ impl Chat {
         recorder.notify();
     }
 
-    fn plugin_turn(&self, session: &Session, send: usize) -> crate::plugins::Turn {
+    async fn project_mcp(
+        &self,
+        worktree: &Path,
+        checkout: Option<&repository::Identity>,
+    ) -> Result<
+        (
+            Vec<artifactize_chat_client::settings::Plugin>,
+            store::mcp::SessionMcp,
+        ),
+        String,
+    > {
+        let configured = crate::plugins::load(self.owner())?;
+        let settings = self
+            .receipts
+            .mcp_for_project(
+                worktree,
+                checkout.unwrap_or(&repository::Identity::default()),
+            )
+            .await?;
+        // A disabled plugin still owns its name: a configured plugin can't be replaced by
+        // a user MCP server that happens to use the same label.
+        let plugins = configured
+            .iter()
+            .filter(|plugin| settings.plugin_enabled(&plugin.name))
+            .cloned()
+            .collect();
+        let mcp = settings.select(&configured);
+        Ok((plugins, mcp))
+    }
+
+    fn plugin_turn(
+        &self,
+        session: &SessionId,
+        workspace: &Path,
+        send: usize,
+        mcp_secrets: artifactize_provider::secret::Inventory,
+    ) -> crate::plugins::Turn {
         crate::plugins::Turn {
             owner: self.owner().clone(),
             state: self.state.clone(),
-            workspace: session.worktree.clone(),
-            session: session.id.clone(),
+            workspace: workspace.to_owned(),
+            session: session.clone(),
             send,
             change: self.changed.clone(),
             active: self.work.clone(),
             shutdown: self.shutdown.clone(),
+            mcp_secrets,
         }
     }
 
@@ -2418,6 +2491,11 @@ struct Prepared {
     recorder: Recorder,
     history: Vec<rig_core::message::Message>,
     agent_access: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
+    project_mcp: (
+        Vec<artifactize_chat_client::settings::Plugin>,
+        store::mcp::SessionMcp,
+    ),
+    mcp_secrets: artifactize_provider::secret::Inventory,
 }
 
 struct Active {

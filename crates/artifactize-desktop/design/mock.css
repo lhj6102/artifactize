@@ -3574,3 +3574,79 @@
   color: var(--ink-2);
   font-size: var(--text-small);
 }
+
+/* Chat's first-run path (D-CHAT-23..25): Open folder… after the projects, the Get started
+   checklist in the plan's look where the main area says how to start, and an empty session's
+   starters as quiet cards above the composer. */
+.m-chat-project.m-open-folder .m-item-name {
+  color: var(--ink-2);
+}
+.m-firstrun {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-width: var(--measure);
+  margin: 6px var(--pad);
+  padding: 8px 10px;
+  border: 1px solid var(--line-group);
+  border-radius: var(--radius-control);
+  background: var(--surface-panel);
+  font-size: var(--text-small);
+}
+.m-firstrun > .m-label {
+  padding: 0;
+}
+.m-step {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.m-step > .m-icon {
+  flex: none;
+  color: var(--ink-3);
+}
+.m-step-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.m-step-name {
+  color: var(--ink);
+}
+.m-step.done .m-step-name,
+.m-step-detail {
+  color: var(--ink-2);
+}
+.m-step > .m-button {
+  margin-left: auto;
+}
+.m-starters {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 8px;
+}
+.m-starter {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--line-panel);
+  border-radius: var(--radius-control);
+  background: var(--surface-panel);
+  color: var(--ink);
+}
+.m-starter.hover {
+  border-color: var(--line-input);
+}
+.m-starter > .m-icon {
+  flex: none;
+  margin-top: 1px;
+  color: var(--ink-3);
+}
+.m-starter .m-step-detail {
+  font-size: var(--text-small);
+}
+.m-composer > .m-starters {
+  margin-bottom: 8px;
+}

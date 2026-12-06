@@ -41,6 +41,7 @@ pub struct WarmChild {
     quiescent: bool,
     follower: Option<Follower>,
     pub(crate) prepared: Option<PreparedSession>,
+    pub(crate) mcp: crate::store::mcp::SessionMcp,
 }
 
 /// An opened session and the exact MCP routes it advertised, owned by the warm child until
@@ -61,6 +62,7 @@ impl WarmChild {
         generation: u64,
         worktree: &Path,
         (managed, owner): (&Inventory, &artifactize_chat_client::platform::Owner),
+        mcp: crate::store::mcp::SessionMcp,
     ) -> Result<Self, Problem> {
         let owner = owner.clone();
         let (connection, child) = launch
@@ -83,6 +85,7 @@ impl WarmChild {
             quiescent: false,
             follower: None,
             prepared: None,
+            mcp,
         })
     }
 

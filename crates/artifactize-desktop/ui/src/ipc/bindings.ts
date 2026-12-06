@@ -17,26 +17,26 @@ branch: string } |
 /**  A detached Git worktree, by its folder. */
 { kind: "detached"; common: PathKey; path: PathKey } | 
 /**  A folder outside Git. */
-{ kind: "folder"; path: PathKey } | null, selection: { engine: "direct"; backend: ChatDirectBackend; model: string; effort?: string | null } | { engine: "acp"; agent: string; config?: ChatConfigSelection[] } | { engine: "legacyClaudeAgent"; model: string; effort?: string | null } | null) => typedError<ChatSession, Failure>(__TAURI_INVOKE("chat_create", { worktree, branch, selection })),
+{ kind: "folder"; path: PathKey } | null, selection: { engine: "direct"; backend: ChatDirectBackend; model: string; effort?: string | null } | { engine: "acp"; agent: string; config?: ChatConfigSelection[] } | { engine: "legacyClaudeAgent"; model: string; effort?: string | null } | null) => typedError<ChatSession_Serialize, Failure>(__TAURI_INVOKE("chat_create", { worktree, branch, selection })),
 	/**
 	 *  Save the selected Chat target (ACP agent + config, or direct HTTP model + effort) for the
 	 *  next turn without sending a message.
 	 */
-	chatSetTarget: (id: string, selection: ChatTarget) => typedError<ChatSession, Failure>(__TAURI_INVOKE("chat_set_target", { id, selection })),
+	chatSetTarget: (id: string, selection: ChatTarget) => typedError<ChatSession_Serialize, Failure>(__TAURI_INVOKE("chat_set_target", { id, selection })),
 	/**  Keep the chosen view for this session without sending a message or reordering Chat. */
-	chatSetView: (id: string, view: ChatSessionView) => typedError<ChatSession, Failure>(__TAURI_INVOKE("chat_set_view", { id, view })),
+	chatSetView: (id: string, view: ChatSessionView) => typedError<ChatSession_Serialize, Failure>(__TAURI_INVOKE("chat_set_view", { id, view })),
 	/**  Move a saved Chat to one of the live choices without adding a message. */
-	chatSetWorktree: (id: string, worktree: string) => typedError<ChatSession, Failure>(__TAURI_INVOKE("chat_set_worktree", { id, worktree })),
+	chatSetWorktree: (id: string, worktree: string) => typedError<ChatSession_Serialize, Failure>(__TAURI_INVOKE("chat_set_worktree", { id, worktree })),
 	/**
 	 *  Name a session; `null` or a blank name gives it back the title its agent or first message
 	 *  gave it.
 	 */
-	chatRename: (id: string, name: string | null) => typedError<ChatSession, Failure>(__TAURI_INVOKE("chat_rename", { id, name })),
+	chatRename: (id: string, name: string | null) => typedError<ChatSession_Serialize, Failure>(__TAURI_INVOKE("chat_rename", { id, name })),
 	/**
 	 *  Pin, unpin, archive or unarchive a session. Archiving closes its agent's session; the
 	 *  library refuses it while a turn runs.
 	 */
-	chatShelve: (id: string, shelf: ChatShelf) => typedError<ChatSession, Failure>(__TAURI_INVOKE("chat_shelve", { id, shelf })),
+	chatShelve: (id: string, shelf: ChatShelf) => typedError<ChatSession_Serialize, Failure>(__TAURI_INVOKE("chat_shelve", { id, shelf })),
 	/**
 	 *  Remove a session and its conversation from Artifactize for good. The agent's own record of
 	 *  its session stays: ACP has no way to delete it. `false` when it was already gone.
@@ -63,6 +63,7 @@ branch: string } |
 	legacyMigrationNotice: boolean,
 	outcome: ChatOutcome | null,
 	unseen: boolean,
+	mcp?: ChatSessionMcp | null,
 } | null, Failure>(__TAURI_INVOKE("chat_latest_for_branch", { branch })),
 	/**
 	 *  Read the starting target for a new session. `null` means no agent or provider is ready and
@@ -81,7 +82,7 @@ branch: string } |
 	 *  List saved sessions newest first, each project's pinned ones first. `null` applies no
 	 *  worktree or query filter; archived sessions are listed only for `is:archived`.
 	 */
-	chatList: (worktree: string | null, query: string | null) => typedError<ChatSession[], Failure>(__TAURI_INVOKE("chat_list", { worktree, query })),
+	chatList: (worktree: string | null, query: string | null) => typedError<ChatSession_Serialize[], Failure>(__TAURI_INVOKE("chat_list", { worktree, query })),
 	/**  List agent-owned sessions for one folder, subject to Workspace Trust. */
 	chatAgentSessions: (workspace: PathKey) => typedError<ChatAgentSessions, Failure>(__TAURI_INVOKE("chat_agent_sessions", { workspace })),
 	/**  Open and save one agent-owned session before the common conversation view attaches. */
@@ -99,7 +100,7 @@ branch: string } |
 	 *  Read a session, its conversation with its Run references, and live ACP configOptions,
 	 *  then follow it while it is shown.
 	 */
-	chatOpen: (id: string) => typedError<ChatView, Failure>(__TAURI_INVOKE("chat_open", { id })),
+	chatOpen: (id: string) => typedError<ChatView_Serialize, Failure>(__TAURI_INVOKE("chat_open", { id })),
 	/**
 	 *  Accept a user message and start its streaming turn, or return `TrustRequired` before
 	 *  recording anything if the ACP agent has not been trusted for this workspace yet.
@@ -135,6 +136,31 @@ branch: string } |
 	 *  nothing when the Current cannot be read or the plan names nothing of it.
 	 */
 	chatPlanArtifacts: (worktree: PathKey, text: string) => typedError<string[], Failure>(__TAURI_INVOKE("chat_plan_artifacts", { worktree, text })),
+	/**
+	 *  Keep `folder`, a folder's full path, as a project of Chat's, and return the branch a new
+	 *  Chat in it works on: the checkout it is in, or the folder itself outside Git.
+	 */
+	chatOpenProject: (folder: PathKey) => typedError<ChatBranch, Failure>(__TAURI_INVOKE("chat_open_project", { folder })),
+	/**  Whether this machine has started a Run yet: the first-run checklist's last step. */
+	chatFirstRun: () => typedError<ChatFirstRun, Failure>(__TAURI_INVOKE("chat_first_run")),
+	/**  What an empty session in `worktree` offers to start with, read from the checkout now. */
+	chatStarters: (worktree: PathKey) => typedError<ChatStarter[], Failure>(__TAURI_INVOKE("chat_starters", { worktree })),
+	chatMcpList: (project: string | null) => typedError<ChatMcpSettings, Failure>(__TAURI_INVOKE("chat_mcp_list", { project })),
+	chatMcpAdd: (server: ChatMcpEdit) => typedError<ChatMcpServer, Failure>(__TAURI_INVOKE("chat_mcp_add", { server })),
+	chatMcpEdit: (name: string, server: ChatMcpEdit) => typedError<ChatMcpServer, Failure>(__TAURI_INVOKE("chat_mcp_edit", { name, server })),
+	chatMcpRemove: (name: string) => typedError<boolean, Failure>(__TAURI_INVOKE("chat_mcp_remove", { name })),
+	chatMcpSetEnabled: (name: string, enabled: boolean) => typedError<ChatMcpServer, Failure>(__TAURI_INVOKE("chat_mcp_set_enabled", { name, enabled })),
+	/**  Pass null as `enabled` to clear an override and inherit the default for this project. */
+	chatMcpSetBuiltinEnabled: (project: string | null, enabled: boolean | null) => typedError<null, Failure>(__TAURI_INVOKE("chat_mcp_set_builtin_enabled", { project, enabled })),
+	/**
+	 *  No cached initialize answer is distinct from stdio-only. Refresh uses the agent's
+	 *  existing isolated probe path; it never launches the agent in a project.
+	 */
+	chatMcpCapabilities: (agent: string, refresh: boolean) => typedError<{
+	stdio: boolean,
+	http: boolean,
+	sse: boolean,
+} | null, Failure>(__TAURI_INVOKE("chat_mcp_capabilities", { agent, refresh })),
 	/**  Navigate, read the state and return what to show. */
 	browse: (navigate: Navigate) => typedError<BrowseView, Failure>(__TAURI_INVOKE("browse", { navigate })),
 	/**  Redraw ages and running times from the shown snapshot, without reading the state. */
@@ -760,11 +786,74 @@ export type ChatDirectBackend = { kind: "builtin"; provider: string } | { kind: 
 
 export type ChatDistributionKind = "binary" | "archive" | "npx" | "uvx";
 
+/**  How far this machine is on the first-run path, beyond its agents (J-ONBOARD reads those). */
+export type ChatFirstRun = {
+	/**  A Run was started on this machine, whatever its outcome. */
+	verified: boolean,
+};
+
 export type ChatLauncherFingerprint = {
 	resolvedExecutable: PathKey,
 	executableSha256: string,
 	argsHash: string,
 };
+
+export type ChatMcpBuiltIn = {
+	name: string,
+	/**  Effective for the project passed to `chat_mcp_list`, or the default when omitted. */
+	enabled: boolean,
+	enabledByDefault: boolean,
+	projectOverrides: ChatMcpProjectOverride[],
+	/**  When false, a new Chat there won't emit Artifactize Run references. */
+	runReferencesAvailable: boolean,
+};
+
+export type ChatMcpCapabilities = {
+	stdio: boolean,
+	http: boolean,
+	sse: boolean,
+};
+
+export type ChatMcpEdit = {
+	name: string,
+	enabled: boolean,
+	scope: ChatMcpScope,
+	transport: ChatMcpTransport,
+	/**  Omit a key to keep it, or send null to clear it. A transport change clears old values. */
+	secrets?: { [key in string]: string | null },
+};
+
+export type ChatMcpProjectOverride = {
+	root: PathKey,
+	enabled: boolean,
+};
+
+export type ChatMcpScope = { kind: "allProjects" } | { kind: "projects"; roots: PathKey[] };
+
+export type ChatMcpServer = {
+	name: string,
+	enabled: boolean,
+	scope: ChatMcpScope,
+	transport: ChatMcpTransport,
+	secretKeys: string[],
+};
+
+export type ChatMcpSettings = {
+	builtIn: ChatMcpBuiltIn,
+	servers: ChatMcpServer[],
+};
+
+export type ChatMcpSkipReason = "unsupportedTransport" | "configuredPluginName";
+
+export type ChatMcpSkippedServer = {
+	name: string,
+	transport: ChatMcpTransportKind,
+	reason: ChatMcpSkipReason,
+};
+
+export type ChatMcpTransport = { kind: "stdio"; command: PathKey; args: string[] } | { kind: "http"; url: string } | { kind: "sse"; url: string };
+
+export type ChatMcpTransportKind = "stdio" | "http" | "sse";
 
 /**  One thing a person named with `@`, as the composer holds it and the conversation shows it. */
 export type ChatMention = 
@@ -879,7 +968,16 @@ export type ChatRunState = "preparing" | "running" | "waiting" | "waiting_human"
 
 export type ChatSendResult = { kind: "accepted" } | { kind: "trustRequired"; requirement: ChatTrustRequirement };
 
-export type ChatSession = {
+export type ChatSession = ChatSession_Serialize | ChatSession_Deserialize;
+
+export type ChatSessionMcp = {
+	runReferencesAvailable: boolean,
+	skipped: ChatMcpSkippedServer[],
+};
+
+export type ChatSessionView = "conversation" | "graph";
+
+export type ChatSession_Deserialize = {
 	id: string,
 	/**  The name it is shown by: a person's, else the title its agent or first message gave it. */
 	title: string,
@@ -899,9 +997,31 @@ export type ChatSession = {
 	legacyMigrationNotice: boolean,
 	outcome: ChatOutcome | null,
 	unseen: boolean,
+	mcp: ChatSessionMcp | null,
 };
 
-export type ChatSessionView = "conversation" | "graph";
+export type ChatSession_Serialize = {
+	id: string,
+	/**  The name it is shown by: a person's, else the title its agent or first message gave it. */
+	title: string,
+	/**  The name a person gave it, if any. */
+	name: string | null,
+	shelf: ChatShelf,
+	worktree: PathKey,
+	project: string,
+	branch: string,
+	branchKey: BranchKey,
+	view: ChatSessionView,
+	unavailable: string | null,
+	target: ChatTarget | null,
+	createdAt: string,
+	updatedAt: string,
+	activity: ChatActivity,
+	legacyMigrationNotice: boolean,
+	outcome: ChatOutcome | null,
+	unseen: boolean,
+	mcp?: ChatSessionMcp | null,
+};
 
 /**
  *  Where a session stands among the others: listed, pinned first in its project, or archived
@@ -920,6 +1040,25 @@ export type ChatSignal = {
 
 /**  What happened to the turn: how it ended, or that it waits on a permission or a question. */
 export type ChatSignalKind = "waiting" | "completed" | "failed" | "stopped" | "interrupted";
+
+/**  One starter: its name, a line saying what it is about, and the one prompt it sends. */
+export type ChatStarter = {
+	kind: ChatStarterKind,
+	title: string,
+	detail: string,
+	prompt: string,
+	/**  The Run a fix starter is about. */
+	run: string | null,
+};
+
+/**  What an empty session offers to start with, by what it asks the agent to do. */
+export type ChatStarterKind = 
+/**  Verify the session's branch. */
+"verify" | 
+/**  Draft the project's first Artifact declarations. */
+"declare" | 
+/**  Fix what the branch's newest ended Run found. */
+"fix";
 
 export type ChatTarget = { engine: "direct"; backend: ChatDirectBackend; model: string; effort?: string | null } | { engine: "acp"; agent: string; config?: ChatConfigSelection[] } | { engine: "legacyClaudeAgent"; model: string; effort?: string | null };
 
@@ -989,8 +1128,24 @@ export type ChatUsageCost = {
 	currency: string,
 };
 
-export type ChatView = {
-	session: ChatSession,
+export type ChatView = ChatView_Serialize | ChatView_Deserialize;
+
+export type ChatView_Deserialize = {
+	session: ChatSession_Deserialize,
+	activity: ChatActivity,
+	turns: ChatTurn[],
+	liveConfigOptions: ChatConfigOption[],
+	/**  The commands and context usage the session's agent reported. */
+	agent: ChatAgentState,
+	/**
+	 *  The engine or agent the conversation last ran on, when the session's target is another:
+	 *  the next message continues there with a Handoff.
+	 */
+	handoffFrom: string | null,
+};
+
+export type ChatView_Serialize = {
+	session: ChatSession_Serialize,
 	activity: ChatActivity,
 	turns: ChatTurn[],
 	liveConfigOptions: ChatConfigOption[],

@@ -654,6 +654,129 @@ async fn cd_prepared_chat_retires_the_unused_agent_after_idle_expiry() {
 }
 
 #[tokio::test]
+async fn cc_an_opened_folder_is_a_project_before_any_session_and_after_a_restart() {
+    use artifactize_chat_client::{Branch, Head, Place};
+    let mut fixture = Fixture::start().await;
+    let checkout = fixture.worktree.clone();
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&checkout)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "Git fixture setup: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    git(&["init", "-b", "release"]);
+    git(&[
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.invalid",
+        "-c",
+        "core.hooksPath=",
+        "commit",
+        "--no-gpg-sign",
+        "--allow-empty",
+        "-m",
+        "Fixture initial branch",
+    ]);
+    let inside = checkout.join("docs");
+    std::fs::create_dir_all(&inside).unwrap();
+    let plain = fixture.root.path().join("notes");
+    std::fs::create_dir_all(&plain).unwrap();
+    let same = |a: &std::path::Path, b: &std::path::Path| {
+        a.canonicalize().unwrap() == b.canonicalize().unwrap()
+    };
+    let listed = |fixture: &Fixture| {
+        let client = fixture.client.clone();
+        async move {
+            let Reply::Projects(listing) = client
+                .call(Request::Projects { launch: None })
+                .await
+                .unwrap()
+            else {
+                panic!("CC-OPERATIONS: projects are listed");
+            };
+            assert!(
+                listing.sessions.is_empty(),
+                "CC-OPERATIONS: no session works in an opened project yet"
+            );
+            listing.branches
+        }
+    };
+    let open = |folder: std::path::PathBuf| fixture.client.call(Request::OpenProject { folder });
+    assert!(
+        listed(&fixture).await.is_empty(),
+        "no project before one is opened"
+    );
+
+    let Reply::Project(Branch {
+        place,
+        workspace,
+        name,
+        ..
+    }) = open(inside.clone()).await.unwrap()
+    else {
+        panic!("CC-OPERATIONS: opening a folder answers with its branch");
+    };
+    assert!(
+        same(&workspace, &checkout),
+        "CC-OPERATIONS: a folder inside a Git checkout opens that checkout"
+    );
+    assert_eq!(name, "release");
+    assert_eq!(
+        place,
+        Place::Git {
+            common: checkout.join(".git").canonicalize().unwrap(),
+            head: Head::Branch("release".into()),
+        }
+    );
+    let Reply::Project(Branch {
+        place, workspace, ..
+    }) = open(plain.clone()).await.unwrap()
+    else {
+        panic!("CC-OPERATIONS: opening a folder answers with its branch");
+    };
+    assert!(
+        same(&workspace, &plain) && matches!(&place, Place::Folder(folder) if same(folder, &plain)),
+        "CC-OPERATIONS: a folder outside Git is a project of its own"
+    );
+    assert!(
+        matches!(
+            open(plain.join("missing")).await,
+            Err(artifactize_chat_client::Error::Refused(_))
+        ),
+        "CC-OPERATIONS: a path that is not a folder is refused"
+    );
+
+    for moment in ["opened", "after a daemon restart"] {
+        let branches = listed(&fixture).await;
+        assert_eq!(
+            branches.len(),
+            2,
+            "CC-OPERATIONS: both projects are listed {moment}"
+        );
+        assert!(
+            branches
+                .iter()
+                .any(|branch| same(&branch.workspace, &checkout))
+                && branches
+                    .iter()
+                    .any(|branch| same(&branch.workspace, &plain)),
+            "CC-OPERATIONS: the opened checkout and folder are listed {moment}"
+        );
+        if moment == "opened" {
+            fixture.restart().await;
+        }
+    }
+}
+
+#[tokio::test]
 async fn cc_catalogue_create_uses_the_latest_target_of_the_exact_branch() {
     use artifactize_chat_client::{ConfigCategory, ConfigSelection, Head, Place, Target};
     let fixture = Fixture::start().await;
@@ -3764,6 +3887,7 @@ async fn cd_local_endpoint_is_owner_only_and_rejects_another_os_peer() {
 #[tokio::test]
 async fn cc_remote_same_and_cc_cli_reach_the_populated_remote_daemon() {
     use artifactize_chat_client::{Attachment, Client, SessionId, Target};
+    use support::SshStage;
     if std::env::var_os(support::SSH_CASE).is_none() {
         support::in_ssh_environment("cc_remote_same_and_cc_cli_reach_the_populated_remote_daemon")
             .await;
@@ -3829,6 +3953,7 @@ async fn cc_remote_same_and_cc_cli_reach_the_populated_remote_daemon() {
         remote.call(Request::Read { id: decoy.clone() }).await,
         Err(artifactize_chat_client::Error::Refused(_))
     ));
+    SshStage::MatchedSessions.report();
     // No Chat account or credential was provisioned. Changing only the SSH account routes
     // the same ordinary Chat request to that account's already-populated endpoint.
     let alternate = Client::remote(support::SSH_ALT_HOST.parse().unwrap());
@@ -3849,6 +3974,7 @@ async fn cc_remote_same_and_cc_cli_reach_the_populated_remote_daemon() {
         remote.call(Request::Read { id: other }).await,
         Err(artifactize_chat_client::Error::Refused(_))
     ));
+    SshStage::IsolatedAccount.report();
     let projects = || Request::Projects { launch: None };
     assert_eq!(
         as_value!(remote.call(projects()).await.unwrap()),
@@ -3865,6 +3991,7 @@ async fn cc_remote_same_and_cc_cli_reach_the_populated_remote_daemon() {
         "CC-REMOTE-SAME: full replay"
     );
 
+    SshStage::AttachedViews.report();
     for should_stop in [false, true] {
         let send = Request::Send {
             id: id.clone(),
@@ -3927,6 +4054,12 @@ async fn cc_remote_same_and_cc_cli_reach_the_populated_remote_daemon() {
             as_value!(remote.call(read()).await.unwrap()),
             as_value!(local.call(read()).await.unwrap())
         );
+        (if should_stop {
+            SshStage::StoppedPermission
+        } else {
+            SshStage::SettledPermission
+        })
+        .report();
     }
     assert!(matches!(
         remote
@@ -3942,6 +4075,7 @@ async fn cc_remote_same_and_cc_cli_reach_the_populated_remote_daemon() {
         ));
     }
     drop((local_stream, remote_stream));
+    SshStage::RemovedSession.report();
 
     let run = support::cli_stdout(
         support::ssh_cli()
@@ -3969,6 +4103,7 @@ async fn cc_remote_same_and_cc_cli_reach_the_populated_remote_daemon() {
     assert!(run.contains(id));
     let list = support::cli_stdout(support::ssh_cli().arg("ls").output().await.unwrap());
     assert!(list.contains(id) && !list.contains(decoy.as_str()));
+    SshStage::RanCli.report();
     support::assert_cli_attach_and_send(support::ssh_cli, id, "first remote CLI prompt").await;
     support::settled(&remote, &session.id, 2).await;
     let logs = support::cli_stdout(
@@ -3983,6 +4118,8 @@ async fn cc_remote_same_and_cc_cli_reach_the_populated_remote_daemon() {
             && logs.contains("live cli fixture")
             && !logs.contains("caller account only")
     );
+
+    SshStage::MatchedCliLogs.report();
 
     async fn until_waiting(stream: &mut Attachment) -> (Vec<Value>, (bool, bool), String) {
         let mut items = Vec::new();
@@ -4207,7 +4344,16 @@ async fn cd_lifecycle_starts_on_demand_without_daemon_management_commands() {
         !lease.with_extension("log").exists(),
         "CD-LIFECYCLE: no startup before a client requests a conversation operation"
     );
-    support::cli_stdout(cli().arg("ls").output().await.unwrap());
+    let listed = cli().arg("ls").output().await.unwrap();
+    assert!(
+        listed.status.success(),
+        "first Chat list did not start its daemon: {}
+fixture daemon log: {}",
+        String::from_utf8_lossy(&listed.stderr),
+        std::fs::read_to_string(lease.with_extension("log"))
+            .unwrap_or_else(|error| format!("could not read daemon log: {error}"))
+    );
+    support::cli_stdout(listed);
     let live = artifactize_chat_client::Client::local_with_daemon(
         state.clone(),
         root.path().join("cannot-start-another"),

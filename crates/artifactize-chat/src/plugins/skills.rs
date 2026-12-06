@@ -7,7 +7,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::Arc};
 
-pub(super) const SERVER: &str = "chat-skills";
+pub(crate) const SERVER: &str = "chat-skills";
 pub(crate) const TOOL: &str = "load_skill";
 
 #[derive(Clone, Default)]

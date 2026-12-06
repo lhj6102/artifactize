@@ -33,6 +33,6 @@ artf media-capture-drivers : files = {
   select = [
     "build.ts", "portable.ts", "platform.ts", "input.ts", "keys.ts",
     "fixtures/declarations.ts", "fixtures/owned.ts", "fixtures/repo.ts",
-    "views/chat.ts", "views/graph.ts", "views/wait.ts",
+    "views/chat.ts", "views/graph.ts", "views/settings.ts", "views/wait.ts",
   ]
 }

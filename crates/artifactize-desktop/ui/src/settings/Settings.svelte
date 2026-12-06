@@ -1,6 +1,7 @@
 <script lang="ts">
   // Settings (J-SETTINGS): Agents holds every agent's CLI sign-in, the API providers' keys, the
-  // custom agents and providers and the models each lists; Limits holds the sign-off idle grace;
+  // custom agents and providers and the models each lists; MCP holds the MCP servers Chat gives
+  // an ACP agent when a session starts (J-SET-MCP); Limits holds the sign-off idle grace;
   // Notifications holds whether Chat's turns reach the system's notifications (J-SET-NOTIFY);
   // Remote store holds the shared review store. Secrets are never shown; a typed key or token
   // leaves the state as soon as it is submitted.
@@ -10,6 +11,7 @@
   import { useCommands } from "../shell/commands.svelte";
   import AgentsTab from "./AgentsTab.svelte";
   import LimitsTab from "./LimitsTab.svelte";
+  import McpTab from "./McpTab.svelte";
   import NotificationsTab from "./NotificationsTab.svelte";
   import RemoteStore from "./RemoteStore.svelte";
   import { SettingsState, setSettingsState } from "./settings-state.svelte";
@@ -24,6 +26,7 @@
 
   const TABS = [
     { id: "agents", label: "Agents" },
+    { id: "mcp", label: "MCP" },
     { id: "limits", label: "Limits" },
     { id: "notifications", label: "Notifications" },
     { id: "remote", label: "Remote store" },
@@ -76,6 +79,10 @@
   {#if app.settingsTab === "agents"}
     <div class="dialog-body" id="settings-panel-agents" role="tabpanel" aria-labelledby="settings-tab-agents">
       <AgentsTab />
+    </div>
+  {:else if app.settingsTab === "mcp"}
+    <div class="dialog-body" id="settings-panel-mcp" role="tabpanel" aria-labelledby="settings-tab-mcp">
+      <McpTab />
     </div>
   {:else if app.settingsTab === "notifications"}
     <div class="dialog-body" id="settings-panel-notifications" role="tabpanel" aria-labelledby="settings-tab-notifications">
