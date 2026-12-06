@@ -932,8 +932,10 @@ export class Chat {
   /** Quote the side chat's newest answer into the conversation's composer, and wait until the
    * composer holds it. */
   async quoteSide(): Promise<void> {
-    const quotes = await this.browser.$(SIDE).$$("button=Quote in chat").getElements();
-    await quotes[quotes.length - 1].click();
+    // The answer streams before its turn ends. Quote appears only on the ended answer.
+    const quote = this.browser.$(SIDE).$('(.//button[normalize-space(.)="Quote in chat"])[last()]');
+    await quote.waitForClickable({ timeoutMsg: "Quote in chat is ready beneath the ended side turn" });
+    await quote.click();
     await holds(this.browser, async () => (await this.composeState()).draft.includes("From the side chat:"), "the quoted answer stands in the composer");
   }
 
