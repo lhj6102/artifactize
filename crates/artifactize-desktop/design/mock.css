@@ -2359,7 +2359,7 @@
 .m-entry.kfocus {
   box-shadow: inset 0 0 0 2px var(--focus);
 }
-/* A Permission card and the Plan card a request to leave plan mode is (D-CHAT-13, D-CHAT-21):
+/* A Permission card and the Plan card a request to leave plan mode is (D-CHAT-13, D-CHAT-22):
    the panel surface in a panel line, its head the title and its state, the plan as Markdown,
    its steps after a group line, the Artifacts it may touch, then a row of small buttons. */
 .m-perm {

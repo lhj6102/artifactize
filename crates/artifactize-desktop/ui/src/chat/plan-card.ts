@@ -1,4 +1,4 @@
-// J-CHAT-PLAN / D-CHAT-21: what a plan card reads of a permission request that leaves plan mode
+// J-CHAT-PLAN / D-CHAT-22: what a plan card reads of a permission request that leaves plan mode
 // (ACP `switch_mode`): the plan the agent shows with it, the session's latest plan steps, the
 // agent's own options behind Accept and Reject, and how the request was settled. The options
 // and the request are the agent's; this only picks among them.

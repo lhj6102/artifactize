@@ -6,7 +6,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// The newest client/daemon protocol revision this side speaks. Bump it for a change a peer of
 /// the revision before would misread or silently drop, and keep speaking the older ones it can.
-pub const REVISION: u16 = 6;
+pub const REVISION: u16 = 8;
 /// The oldest revision this side still speaks.
 pub const MINIMUM_REVISION: u16 = 1;
 /// The first revision supporting inline questions.
@@ -18,7 +18,7 @@ pub const ATTACHMENTS_REVISION: u16 = 3;
 pub const SHELF_REVISION: u16 = 5;
 /// The first revision that reads a tool call's or a permission's `switchMode` kind; an older
 /// client could not decode it, so it reads such a kind as `other`.
-pub const SWITCH_MODE_REVISION: u16 = 6;
+pub const SWITCH_MODE_REVISION: u16 = 8;
 
 /// The newest revision a peer speaking `minimum..=maximum` and this side both speak.
 pub fn agreed(minimum: u16, maximum: u16) -> Option<u16> {

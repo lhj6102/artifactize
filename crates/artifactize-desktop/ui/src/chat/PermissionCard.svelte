@@ -1,6 +1,6 @@
 <script lang="ts">
   // D-CHAT-13: a Permission card, the agent's options as buttons until it is settled. A request
-  // that leaves plan mode (ACP `switch_mode`) is a plan card instead (J-CHAT-PLAN, D-CHAT-21):
+  // that leaves plan mode (ACP `switch_mode`) is a plan card instead (J-CHAT-PLAN, D-CHAT-22):
   // the plan the agent shows, the session's latest plan steps, an estimate of the Artifacts it
   // touches, and Accept · Revise… · Reject, each answering with one of the agent's own options.
   import type { ChatPlanStep } from "../ipc/client";
