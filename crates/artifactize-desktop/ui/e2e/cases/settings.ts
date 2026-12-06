@@ -352,7 +352,7 @@ export const scenarios: Scenario[] = [
       assert.equal(command.reason, AGY_COMMAND_OUTPUT[0].trim(), "a failed command says why on its line");
       await app.chat.choosePermission(AGY_PERMISSION_TITLE, "Allow once");
       await app.chat.says(agyChose("allow-once"));
-      await app.chat.permissionUntil(AGY_PERMISSION_TITLE, (card) => card.status === "Chosen: Allow once" && card.options.length === 0, "the card records the choice");
+      await app.chat.permissionUntil(AGY_PERMISSION_TITLE, (card) => card.status === "Chosen: Allow once" && card.options.length === 0 && card.folded, "the card records the choice, folded to its one line");
       await app.chat.finished();
       assert.deepEqual((await app.chat.tool(AGY_PERMISSION_TITLE)).diffs, diffs, "the edit shows every diff");
       // A new session in the now-trusted workspace offers its agent's commands before Send.

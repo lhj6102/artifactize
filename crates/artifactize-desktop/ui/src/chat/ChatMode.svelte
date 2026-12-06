@@ -38,7 +38,7 @@
   import { commandText, cost, suggestCommands, tokens } from "./agent-commands";
   import { IMAGE_TYPES, link, pickable, readFile } from "./attachments";
   import { mentionAt, mentionIcon, mentionName, sameMention, withMention } from "./mentions";
-  import { activity } from "./tool-line";
+  import { activity, taskStatus } from "./tool-line";
   import { places } from "../shell/find";
   import ChatActivity from "./ChatActivity.svelte";
   import ToolContent from "./ToolContent.svelte";
@@ -50,6 +50,8 @@
   import ModelPicker from "./ModelPicker.svelte";
   import SessionMenu from "./SessionMenu.svelte";
   import CurrentView from "./CurrentView.svelte";
+  import ChangesPanel from "./ChangesPanel.svelte";
+  import GraphStage from "../monitor/GraphStage.svelte";
   import ScanState from "./ScanState.svelte";
 
   const app = getAppState();
@@ -323,6 +325,15 @@
     if (session) c.composer(session.id)?.type(text);
     commandAt = 0;
     moved(text, at);
+  }
+
+  /** A line comment from the Changes panel becomes the next message: it is put in the
+   * composer after what is already typed there, for the person to send (J-CHAT-CHANGES). */
+  function commentInComposer(text: string) {
+    const typedNow = typed.trimEnd();
+    const next = typedNow === "" ? text : `${typedNow}\n\n${text}`;
+    write(next);
+    c.panes.composer?.focus({ preventScroll: true });
   }
 
   /** The caret moved: ask what the `@` word it ends names, or close the list when it ends none. */
@@ -609,6 +620,20 @@
   </div>
 {/snippet}
 
+<!-- What the agent reported it changed in an ended turn: one line that opens the Changes panel (J-CHAT-CHANGES, D-CHAT-31). -->
+{#snippet changedLine(turn: Shown, at: number)}
+  {#if turn.changes && turn.state.kind !== "running" && turn.state.kind !== "waitingPermission" && session}
+    {@const { files, added, removed } = turn.changes}
+    {@const sid = session.id}
+    {@const open = c.changes.shown?.session === sid && c.changes.shown.turn === at}
+    <button class="changed" aria-expanded={open} onclick={() => (open ? c.changes.close() : c.changes.open(sid, at, view))}>
+      <span class="icon"><Icon name="edit" /></span>
+      <span>Changed {files} {files === 1 ? "file" : "files"}</span>
+      <span class="counts">+{added} −{removed}</span>
+    </button>
+  {/if}
+{/snippet}
+
 <!-- What the agent did in a turn and how it ended, in the conversation and in the reply card. -->
 {#snippet turnBody(turn: Shown)}
   {@const turnActive = turn.state.kind === "running" || turn.state.kind === "waitingPermission"}
@@ -641,6 +666,9 @@
       <PermissionCard permission={part.block} sessionId={session?.id ?? null} steps={plans.get(part.block.permissionId)} />
     {:else if part.block.kind === "notice"}
       <p class="notice-block" role="status">{part.block.text}</p>
+    {:else if part.block.kind === "task"}
+      <!-- A Task with no Run: one quiet line, as a notice (D-CHAT-13). -->
+      <p class="notice-block" role="status">{part.block.task.message ?? `${part.block.task.tool}: ${taskStatus[part.block.task.status]}`}</p>
     {:else if part.block.kind === "handoff"}
       <!-- One quiet line, as a notice (D-CHAT-13). -->
       <p class="notice-block" role="status">Continued from {part.block.from} to {part.block.to}</p>
@@ -1022,6 +1050,7 @@
                 <Icon name="find" />
                 <!-- svelte-ignore a11y_autofocus -->
                 <input
+                  class="bare-field"
                   aria-label="Find in the conversation"
                   value={find.text}
                   autofocus
@@ -1086,6 +1115,14 @@
             {/key}
           {/if}
         {:else}
+          {@const shownSession = session}
+          {#snippet changesPanel()}
+            <ChangesPanel session={shownSession} oncomment={commentInComposer} />
+          {/snippet}
+          <!-- The Changes panel docks over the conversation's right as the Detail docks over a
+               graph, from the stage header down; the conversation and composer keep the rest. -->
+          <div class="conversation-stage">
+            <GraphStage detail={c.changes.shown?.session === session.id ? changesPanel : undefined}>
           <div class="chat">
             {#key session.id}
               <div class="reading">
@@ -1115,7 +1152,7 @@
                           </li>
                         {/each}
                       </ul>{/if}</div>
-                      <div class="turn">{@render turnBody(turn)}</div>
+                      <div class="turn">{@render turnBody(turn)}{@render changedLine(turn, at)}</div>
                     {/each}
                   </div>
                 </div>
@@ -1128,6 +1165,8 @@
               </div>
             {/key}
             {@render composer(session)}
+          </div>
+            </GraphStage>
           </div>
         {/if}
       </Stage>
@@ -1629,9 +1668,12 @@
     background: var(--surface-input);
     color: var(--ink-2);
   }
+  /* Being typed in, the whole field carries the 1px editing mark inside its edge, the keyboard's
+     ring outside it (D-SYS-13); the field takes the stage header's face, as its figure does. */
   .find:focus-within {
     outline: 2px solid var(--focus);
     outline-offset: 2px;
+    box-shadow: inset 0 0 0 1px var(--current-mark);
   }
   .find input {
     flex: 1;
@@ -1659,12 +1701,22 @@
     color: var(--red);
     font-size: var(--text-small);
   }
-  /* The conversation on the working surface, a column of the reading measure (D-CHAT-2). */
+  /* The Changes panel docks from the stage header's bottom: the conversation has no strip of
+     graph tools above it (D-CHAT-31). */
+  .conversation-stage {
+    --graph-top: 0px;
+    height: 100%;
+    min-height: 0;
+  }
+  /* The conversation on the working surface, a column of the reading measure (D-CHAT-2),
+     centred in what the Changes panel leaves of the area. */
   .chat {
     display: grid;
     grid-template-rows: minmax(0, 1fr) auto;
     height: 100%;
     min-height: 0;
+    box-sizing: border-box;
+    padding-right: var(--detail-cover, 0px);
     background: var(--surface-app);
   }
   .reading { position: relative; display: grid; grid-template-rows: minmax(0, 1fr); min-height: 0; }
@@ -1779,6 +1831,27 @@
     min-width: 0;
   }
   .failed { color: var(--red); }
+  /* What an ended turn changed: one quiet line as a tool's (D-CHAT-4), opening the Changes
+     panel (D-CHAT-31). */
+  .changed {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    align-self: flex-start;
+    min-height: var(--row-dense);
+    margin: 0;
+    padding: 0 4px 0 0;
+    border: 0;
+    background: none;
+    color: var(--ink-2);
+    font: inherit;
+    font-size: var(--text-small);
+    cursor: pointer;
+  }
+  .changed:hover, .changed[aria-expanded="true"] { background: var(--surface-group); }
+  .changed:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+  .changed .icon { display: inline-flex; color: var(--ink-3); }
+  .changed .counts { font-variant-numeric: tabular-nums; }
   .end {
     margin: 2px 0;
     color: var(--ink-2);

@@ -1338,9 +1338,13 @@ fn display_permission_options(
                 option_id: shown,
                 name: redactor.redact_all(&option.name),
                 kind: option.kind,
-                // ACP sends only the exact option the user selects, not a persistence policy.
-                // Native agents may remember any choice regardless of its advertised kind.
-                persists_in_agent_settings: true,
+                // An always option is the one ACP describes as remembered: the agent may save
+                // it in its own settings. A once option answers this request alone.
+                persists_in_agent_settings: matches!(
+                    option.kind,
+                    artifactize_acp::PermissionOptionKind::AllowAlways
+                        | artifactize_acp::PermissionOptionKind::RejectAlways
+                ),
             }
         })
         .collect();
@@ -2305,7 +2309,7 @@ mod tests {
     use artifactize_acp::{PermissionOption, PermissionOptionKind::*};
 
     #[test]
-    fn all_permission_choices_disclose_possible_agent_persistence() {
+    fn only_always_choices_disclose_possible_agent_persistence() {
         let reported = [AllowOnce, RejectOnce, AllowAlways, RejectAlways]
             .into_iter()
             .enumerate()
@@ -2317,11 +2321,12 @@ mod tests {
             .collect();
         let redactor = StreamRedactor::new(Vec::<String>::new());
         let (options, _) = display_permission_options(reported, &redactor);
-        assert_eq!(options.len(), 4);
-        assert!(
+        assert_eq!(
             options
                 .iter()
-                .all(|option| option.persists_in_agent_settings)
+                .map(|option| option.persists_in_agent_settings)
+                .collect::<Vec<_>>(),
+            [false, false, true, true]
         );
     }
 }

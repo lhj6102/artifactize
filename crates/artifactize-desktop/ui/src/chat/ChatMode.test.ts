@@ -337,7 +337,9 @@ it("lists sessions by project, sends a message and shows the turn as the library
     blocks: [
       { kind: "text", text: "Looking at the total." },
       tool({ name: "edit", arguments: JSON.stringify({ path: "checkout/total.ts", old_text: "a", new_text: "b\nc" }), output: "ok", failed: false, toolKind: "edit", summary: "edit checkout/total.ts +2 −1" }),
+      { kind: "task", task: { id: "task-1", tool: "artifactize__verify", status: "working", message: "Verifying", result: null, links: [{ uri: "artifactize:run/run-9", label: null }], runs: ["run-9"] } },
       { kind: "run", card: { id: "run-9", state: "red", failed: ["checkout/unit"], waiting: [] } },
+      { kind: "task", task: { id: "task-2", tool: "other__work", status: "inputRequired", message: null, result: null, links: [], runs: [] } },
     ],
     state: { kind: "completed" },
   }];
@@ -349,6 +351,9 @@ it("lists sessions by project, sends a message and shows the turn as the library
   const card = log.querySelector<HTMLElement>('[data-run="run-9"]')!;
   expect(card.textContent).toContain("RED");
   expect(card.textContent).toContain("checkout/unit");
+  // A Task that refers to a Run shows as its Run reference; another Task is a quiet line.
+  expect(within(log).queryByText("Verifying")).toBeNull();
+  expect(within(log).getByText("other__work: waiting for input").tagName).toBe("P");
   // Open in Verify shows that Run in Verify.
   await fireEvent.click(within(card).getByRole("button", { name: /Open in Verify/ }));
   expect(app.mode).toBe("verify");
@@ -1642,7 +1647,9 @@ it("renders rich ACP blocks, discloses persistence for any selected option, and 
   // The card shows the tool call it is about, with its diff.
   const card = log.getByRole("region", { name: "Permission request: Run cargo test" });
   expect(within(card).getByLabelText("Diff for src/app.rs").textContent).toContain("new line");
-  const once = log.getByRole("button", { name: "Allow once May be saved in agent settings" });
+  // Only the always option may be saved in the agent's settings, even when an older daemon
+  // flags the once option too.
+  const once = log.getByRole("button", { name: "Allow once" });
   expect(log.getByRole("button", { name: "Always allow May be saved in agent settings" })).toBeTruthy();
   await fireEvent.click(once);
   expect(calls.find(({ cmd }) => cmd === "chat_permission_respond")?.args).toEqual({
@@ -2025,4 +2032,87 @@ it("shows no MCP notice for a session that started with every server and its Run
   await fireEvent.click(await screen.findByRole("button", { name: /Fix checkout rounding/ }));
   const log = within(await screen.findByRole("log", { name: "Conversation" }));
   expect(log.queryByRole("group", { name: "MCP servers" })).toBeNull();
+});
+
+it("an ended turn that changed files says so in one line, which opens its changes with what would run, and a line comment goes to the composer", async () => {
+  const changes = {
+    summary: { files: 1, added: 1, removed: 1 },
+    files: [{
+      path: "checkout/total.ts", added: 1, removed: 1, truncated: false,
+      hunks: [{ lines: [
+        { kind: "kept", text: "export function total() {" },
+        { kind: "removed", text: "  return sum;" },
+        { kind: "added", text: "  return round(sum);" },
+      ] }],
+    }],
+  };
+  const sessionWide = { summary: { files: 2, added: 3, removed: 1 }, files: [...changes.files, { path: "README.md", added: 2, removed: 0, truncated: false, hunks: [{ lines: [{ kind: "added", text: "Rounded." }, { kind: "added", text: "Done." }] }] }] };
+  const scanned = {
+    branch: session.branchKey, scannedAt: Date.UTC(2026, 10, 21), declarations: 1, revision: 2, scan: { state: "scanned" }, checking: null, artifacts: 1,
+    wouldRun: [{ node: "e:checkout/unit", artifact: "checkout", name: "unit", title: "The unit tests pass", profile: "runtime", reason: "Its inputs changed." }],
+  };
+  const { calls, state } = backendWith((cmd, args) => {
+    if (cmd === "chat_changes") return (args.scope as { kind: string }).kind === "turn" ? changes : sessionWide;
+    if (cmd === "current_scan") return scanned;
+    return undefined;
+  });
+  state.turns = [
+    { attachments: [], user: "Round the total.", blocks: [{ kind: "text", text: "Rounded." }], state: { kind: "completed" }, changes: changes.summary },
+    { attachments: [], user: "Keep going.", blocks: [], state: { kind: "running" }, changes: { files: 1, added: 2, removed: 0 } },
+  ];
+  state.running = true;
+  show();
+  await fireEvent.click(await screen.findByRole("button", { name: /Fix checkout rounding/ }));
+  const log = await screen.findByRole("log", { name: "Conversation" });
+  // Only the ended turn has its line; the running one says nothing yet.
+  const line = await within(log).findByRole("button", { name: "Changed 1 file +1 −1" });
+  expect(within(log).queryAllByRole("button", { name: /^Changed / })).toHaveLength(1);
+  await fireEvent.click(line);
+  const panel = await screen.findByRole("region", { name: "Changes" });
+  await waitFor(() => expect(calls.find(({ cmd }) => cmd === "chat_changes")?.args).toMatchObject({ id: "chat-1", scope: { kind: "turn", at: 0 } }));
+  await within(panel).findByText("checkout/total.ts");
+  expect(panel.textContent).toContain("1 file +1 −1");
+  expect(panel.textContent).toContain("Only the edits the agent reported are shown here");
+  // What would run is the branch's Current, checked as Check all checks it.
+  await waitFor(() => expect(calls.some(({ cmd }) => cmd === "current_scan")).toBe(true));
+  const wouldRun = await within(panel).findByRole("list", { name: "Would run" });
+  expect(wouldRun.textContent).toContain("checkout/unit");
+  // The whole session's changes.
+  await fireEvent.click(within(panel).getByRole("tab", { name: "This session" }));
+  await within(panel).findByText("README.md");
+  expect(panel.textContent).toContain("2 files +3 −1");
+  // A comment on a line becomes the next message, in the composer, not sent.
+  await fireEvent.click(within(panel).getByRole("button", { name: /^Comment on added line: +return round\(sum\);$/ }));
+  const field = await within(panel).findByLabelText<HTMLTextAreaElement>("Comment on this line");
+  await fireEvent.input(field, { target: { value: "Round half up." } });
+  await fireEvent.click(within(panel).getByRole("button", { name: "Add to message" }));
+  const composer = screen.getByLabelText<HTMLTextAreaElement>("Message");
+  expect(composer.value).toBe("In checkout/total.ts, about this added line:\n>   return round(sum);\nRound half up.");
+  expect(calls.some(({ cmd }) => cmd === "chat_send")).toBe(false);
+  await fireEvent.click(within(panel).getByRole("button", { name: "Close (Esc)" }));
+  await waitFor(() => expect(screen.queryByRole("region", { name: "Changes" })).toBeNull());
+});
+
+it("a settled permission card folds to one line, its title and how it was settled, which a click unfolds", async () => {
+  const { state } = backend();
+  state.turns = [{
+    attachments: [], user: "Patch it", state: { kind: "completed" },
+    blocks: [{
+      kind: "permission", permissionId: "perm-9", title: "Edit src/app.rs", toolKind: "edit", summary: "edit src/app.rs", detail: null,
+      status: "delivered", selectedOptionId: "once", callId: "edit-9",
+      content: [{ kind: "diff", diff: { path: "src/app.rs", oldText: "old line", newText: "new line", truncated: false } }],
+      options: [{ optionId: "once", name: "Allow once", kind: "allow_once", persistsInAgentSettings: false }],
+    }],
+  }];
+  show();
+  await fireEvent.click(await screen.findByRole("button", { name: /Fix checkout rounding/ }));
+  const card = await screen.findByRole("region", { name: "Permission request: Edit src/app.rs" });
+  const line = card.querySelector("summary")!;
+  expect(line.textContent?.replace(/\s+/g, " ").trim()).toBe("Edit src/app.rs Chosen: Allow once");
+  expect(within(card).queryAllByRole("button", { name: /Allow once/ })).toHaveLength(0);
+  const details = card.querySelector("details")!;
+  expect(details.open).toBe(false);
+  await fireEvent.click(line);
+  expect(details.open).toBe(true);
+  expect(within(card).getByLabelText("Diff for src/app.rs").textContent).toContain("new line");
 });

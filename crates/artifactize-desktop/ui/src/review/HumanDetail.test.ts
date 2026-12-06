@@ -328,7 +328,25 @@ describe("HumanDetail", () => {
     expect(screen.queryByRole("log", { name: "Tool log" })).toBeNull();
   });
 
-  it("lists Points after the runs; Insert puts a point into the issues field at its caret, else at its end; remove goes by point identity", async () => {
+  it("shows tool runs and points newest last, as they happened", async () => {
+    const early: ReviewPoint = { text: "L2:C9", at: "2026-11-23T00:01:00Z", source: "release · Markdown" };
+    const late: ReviewPoint = { text: "#checkout .total", at: "2026-11-23T00:03:00Z", source: "checkout · HTML Viewer" };
+    const kept = draftLibrary();
+    backend("review", undefined, kept);
+    const review = new Review("run-a-2", new Jobs());
+    renderHosted(HumanDetail, { review, onback: () => {} });
+    await within(await screen.findByRole("group", { name: "Decision" })).findByText("Yours");
+    kept.draft.points = [early, late];
+    await review.readDraft();
+    const ran = { run: "1", at: Date.parse("2026-11-23T00:02:00Z"), operation: "notes", artifact: "release", lines: [], end: { text: "■ exit 0", error: false } };
+    review.logged([ran]);
+    await screen.findByRole("button", { name: "Ran notes · release" });
+    const said = [...document.querySelectorAll(".column > .run, .column > .points li")].map((row) =>
+      row.matches(".run") ? "run" : row.querySelector(".text")?.textContent);
+    expect(said).toEqual(["L2:C9", "run", "#checkout .total"]);
+  });
+
+  it("lists Points; Insert puts a point into the issues field at its caret, else at its end; remove goes by point identity", async () => {
     const old: ReviewPoint = { text: "L2:C9", at: "2026-11-23T00:01:00Z", source: "release · Markdown" };
     const fresh: ReviewPoint = { text: "#checkout .total", at: "2026-11-23T00:02:00Z", source: "checkout · HTML Viewer" };
     const kept = draftLibrary();

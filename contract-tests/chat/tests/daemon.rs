@@ -2469,6 +2469,33 @@ async fn cd_tool_reports_keep_what_an_agent_reported_about_its_tool_calls() {
         ),
         "CD-TOOL-REPORTS: the saved permission retains the tool content"
     );
+    let disclosed = turn
+        .blocks
+        .iter()
+        .find_map(|block| match block {
+            Block::Permission {
+                call_id: Some(id),
+                options,
+                ..
+            } if id == "edit" => Some(
+                options
+                    .iter()
+                    .map(|option| (option.option_id.as_str(), option.persists_in_agent_settings))
+                    .collect::<Vec<_>>(),
+            ),
+            _ => None,
+        })
+        .expect("the saved permission");
+    assert_eq!(
+        disclosed,
+        [
+            ("yes", false),
+            ("always", true),
+            ("no", false),
+            ("never", true)
+        ],
+        "CC-TYPED: only an always option says the agent may save it in its settings"
+    );
 }
 
 /// CC-TYPED: a permission that leaves plan mode keeps its standard `switch_mode` kind, the plan

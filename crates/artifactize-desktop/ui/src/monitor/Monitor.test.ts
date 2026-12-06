@@ -54,6 +54,7 @@ const current = (revision: number, checking = 0): CurrentView => ({
   scan: { state: checking > 0 ? "scanning" : "scanned" },
   checking,
   artifacts: 2,
+  wouldRun: [],
 });
 
 /** The time a Current's header shows for a scan, as the app writes it. */

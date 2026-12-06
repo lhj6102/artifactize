@@ -29,6 +29,7 @@ import {
 import { keyOf } from "../monitor/monitor-state.svelte";
 import { providerEntries, readAgent, readAgentCatalogues, readProvider, type MenuAgent, type MenuProvider } from "./model-providers";
 import { overBound, preview, type Attached } from "./attachments";
+import { ChangesPanel } from "./changes-state.svelte";
 import { estimateText, isPlan, plansBefore, REVISE_PROMPT } from "./plan-card";
 
 class Composer {
@@ -234,6 +235,8 @@ export class ChatModeState {
   readonly folded = new SvelteSet<string>();
   /** Each session's reply card in its Graph view (J-CHAT-GRAPH). */
   readonly replies = new SvelteMap<string, { at: number; folded: boolean }>();
+  /** The shown session's Changes panel (J-CHAT-CHANGES). */
+  readonly changes: ChangesPanel;
   /** Find in the conversation (J-CHAT-FIND). */
   find = $state<{ text: string; at: number } | null>(null);
   /** How many places in the shown conversation hold the find field's text, as drawn. */
@@ -263,7 +266,9 @@ export class ChatModeState {
     readonly shown: () => boolean,
     /** Where what the library tells of the bar's Chat count goes. */
     readonly told: (attention: ChatAttention) => void = () => {},
-  ) {}
+  ) {
+    this.changes = new ChangesPanel(ipc);
+  }
 
   search(query: string): void {
     if (query === this.query) return;
@@ -425,6 +430,7 @@ export class ChatModeState {
       this.view = null;
       this.picking = false;
       this.find = null;
+      this.changes.close();
     }
     this.reveal = reveal;
     this.#composers[id] ??= new Composer();
@@ -456,7 +462,11 @@ export class ChatModeState {
     try {
       const session = await call(this.ipc.chatSetView(id, kind));
       if (kind === "conversation") this.replies.delete(id);
-      else this.find = null;
+      else {
+        this.find = null;
+        // The Changes panel is the conversation's (J-CHAT-CHANGES).
+        if (this.changes.shown?.session === id) this.changes.close();
+      }
       if (changing !== this.#views || this.view?.session.id !== id) return;
       this.view = { ...this.view, session };
       this.error = null;
@@ -615,6 +625,7 @@ export class ChatModeState {
       const view = await call(this.ipc.chatOpen(id));
       if (mine !== this.#reads || this.selected !== id) return;
       this.view = view;
+      this.changes.follow(view);
       const echo = this.#echo?.pending;
       if (this.#echo?.id === id && echo && view.turns.length > echo.at) this.#echo = { id, pending: null };
       for (const questionId of this.#questionDrafts.keys()) {

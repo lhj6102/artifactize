@@ -5,7 +5,6 @@ use std::sync::{Arc, Mutex};
 
 use artifactize_core::{
     monitor::{NodeId, code},
-    store::{self, definitions::Source},
     types::{ArtifactName, RunId},
 };
 use serde::Serialize;
@@ -21,20 +20,20 @@ use crate::{
 /// The code of the Run last read: a Run's code never changes, and a Run in progress is read
 /// again for every new snapshot, so its files are read from the state once.
 #[derive(Default)]
-pub struct Saved(Mutex<Option<(RunId, Arc<Vec<Source>>)>>);
+pub struct Saved(Mutex<Option<(RunId, Arc<code::Saved>)>>);
 
 impl Saved {
     async fn sources(
         &self,
         state: &std::path::Path,
         run: &RunId,
-    ) -> Result<Arc<Vec<Source>>, Failure> {
+    ) -> Result<Arc<code::Saved>, Failure> {
         if let Some((id, sources)) = self.0.lock().expect("the saved code lock").as_ref()
             && id == run
         {
             return Ok(sources.clone());
         }
-        let sources = store::read_run_sources(state, run.as_str())
+        let sources = code::saved(state, run)
             .await
             .map_err(Failure::Read)?
             .ok_or_else(|| {
@@ -246,14 +245,14 @@ pub async fn run_code(app: tauri::State<'_, App>, run: RunKey) -> Result<RunCode
     crate::failure::joined(
         tokio::task::spawn_blocking(move || {
             let environment = selected.run.run.definitions.environment();
-            code::code(
-                &sources,
-                &environment,
-                &selected.tree,
-                time::OffsetDateTime::now_utc(),
-            )
-            .map(shown)
-            .map_err(Failure::Read)
+            sources
+                .code(
+                    &environment,
+                    &selected.tree,
+                    time::OffsetDateTime::now_utc(),
+                )
+                .map(shown)
+                .map_err(Failure::Read)
         })
         .await,
     )?

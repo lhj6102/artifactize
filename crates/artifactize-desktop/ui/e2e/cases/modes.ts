@@ -1,7 +1,7 @@
 // Mode references as a person follows them across Verify, Review and Chat.
 import assert from "node:assert/strict";
 import { renameSync } from "node:fs";
-import { AGY_SAVED_REPLY, AGY_SAVED_TITLE, AGY_VERIFY_ANSWER, AGY_VERIFY_PROMPT } from "../fixtures/agy-protocol.ts";
+import { AGY_CHANGELOG_ANSWER, AGY_CHANGELOG_FILE, AGY_CHANGELOG_PROMPT, AGY_CHANGES_ANSWER, AGY_CHANGES_FILE, AGY_CHANGES_PROMPT, AGY_COMMAND_FILE, AGY_MODELS, AGY_SAVED_REPLY, AGY_SAVED_TITLE, AGY_VERIFY_ANSWER, AGY_VERIFY_PROMPT } from "../fixtures/agy-protocol.ts";
 import { antigravity } from "../fixtures/antigravity.ts";
 import { claudeCode } from "../fixtures/claude.ts";
 import { CHAT_ANSWER, CHAT_GATE, CHAT_MODEL, DECLARE_ANSWER, DEFAULT_MODEL, GRAPH_ANSWER, GRAPH_GATE, GRAPH_PROMPT, NEXT_DELTA, CONTINUE_ANSWER, CONTINUE_PROMPT, installChatProvider, PARTIAL_ANSWER, QUIT_PROMPT, STOP_PROMPT, STOP_STREAM_CLOSED, WORK_PROMPT } from "../fixtures/chat.ts";
@@ -385,6 +385,58 @@ export const scenarios: Scenario[] = [
       await app.chat.openRun(started);
       await docsRun(app, started);
       await app.pane.branch("repo  master", (branch) => branch.expanded && branch.entries.some((entry) => entry.id === started && entry.shown), "Open in Verify expanded the branch and selected the agent's Run");
+    },
+  }),
+  scenario({
+    id: "chat-changes",
+    title: "A turn whose agent reported editing a file and ran a command ends with one line saying what it changed; the line opens Changes on that turn, with what verify would run again on the checkout, the command's change included; a later turn's Changes shows its own file or the whole session's, and a comment on a line goes into the composer unsent",
+    journeys: ["J-CHAT-CHANGES"],
+    prepare: async (owned) => {
+      const fixture = await createRelease(owned);
+      const native = antigravity(fixture, environment(fixture));
+      renameSync(native.data.staged, native.data.installed);
+      writeText(native.data.version, "1.5.22");
+      writeText(native.env.DESKTOP_TEST_AGY_SIGNED_IN, "signed in");
+      return { fixture, args: ["--repo", fixture.repo], env: native.env, data: null };
+    },
+    run: async (app) => {
+      await app.mode("Chat");
+      await app.chat.create();
+      await app.chat.model(AGY_MODELS[0].name);
+      await app.chat.send(AGY_CHANGES_PROMPT, false);
+      await app.chat.trustWorkspace();
+      await app.chat.says(AGY_CHANGES_ANSWER);
+      await app.chat.finished();
+      // The reported edit is one line replaced; the command's change is not an edit it reported.
+      assert.deepEqual(await app.chat.changedLines(1), ["Changed 1 file +1 −1"]);
+      await app.chat.openChanges(0);
+      const turn = await app.chat.changesUntil((shown) => shown.files.length > 0 && shown.wouldRun !== null, "Changes shows the turn's file and what would run");
+      assert.equal(turn.scope, "This turn");
+      assert.equal(turn.total, "1 file +1 −1");
+      assert.deepEqual(turn.files, [`${AGY_CHANGES_FILE} +1 −1`], "the edit by its path from the checkout's root");
+      assert.match(turn.note, /^Only the edits the agent reported are shown here/);
+      // What would run is the checkout's: the reported edit's sign-off and the command's docs.
+      assert.ok(turn.wouldRun?.includes("release/signoff"), `the edited notes' sign-off would run again: ${turn.wouldRun?.join(", ")}`);
+      assert.ok(turn.wouldRun?.includes("docs/lint"), `the docs the command changed (${AGY_COMMAND_FILE}) would run again: ${turn.wouldRun?.join(", ")}`);
+      await app.chat.closeChanges();
+      // A later turn's line shows its own file; the session shows both.
+      await app.chat.send(AGY_CHANGELOG_PROMPT);
+      await app.chat.says(AGY_CHANGELOG_ANSWER);
+      await app.chat.finished();
+      assert.deepEqual(await app.chat.changedLines(2), ["Changed 1 file +1 −1", "Changed 1 file +2 −0"]);
+      await app.chat.openChanges(1);
+      const later = await app.chat.changesUntil((shown) => shown.files.length > 0, "Changes shows the later turn's file");
+      assert.deepEqual(later.files, [`${AGY_CHANGELOG_FILE} +2 −0`]);
+      await app.chat.changesScope("This session");
+      const whole = await app.chat.changesUntil((shown) => shown.scope === "This session" && shown.files.length === 2, "Changes shows the session's files");
+      assert.equal(whole.total, "2 files +3 −1");
+      assert.deepEqual(whole.files, [`${AGY_CHANGES_FILE} +1 −1`, `${AGY_CHANGELOG_FILE} +2 −0`]);
+      // A comment on a line becomes the next message, waiting in the composer.
+      const comment = "Say which Friday.";
+      await app.chat.commentOnLine(AGY_CHANGES_FILE, "- Ready to ship on Friday.", comment);
+      assert.equal((await app.chat.composeState()).draft, `In ${AGY_CHANGES_FILE}, about this added line:\n> - Ready to ship on Friday.\n${comment}`);
+      assert.deepEqual(await app.chat.changedLines(2), ["Changed 1 file +1 −1", "Changed 1 file +2 −0"], "the comment was not sent");
+      await app.chat.closeChanges();
     },
   }),
   scenario({

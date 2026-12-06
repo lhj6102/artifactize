@@ -12,6 +12,7 @@ use crate::{
     ids::{RunKey, SessionKey},
 };
 
+pub(crate) mod changes;
 pub(crate) mod first_run;
 pub(crate) mod fix;
 pub(crate) mod mcp;
@@ -948,6 +949,10 @@ pub enum ChatBlock {
     Notice {
         text: String,
     },
+    /// A Task the agent started, how it stands and its links (CC-TYPED).
+    Task {
+        task: ChatTask,
+    },
     /// A message's image, audio, resource or link, in its place among the message's text.
     Content {
         content: ChatToolContent,
@@ -961,6 +966,85 @@ pub enum ChatBlock {
     Run {
         card: ChatRun,
     },
+}
+
+/// A Task the agent started (CC-TYPED); one that refers to a Run shows as its Run reference
+/// (DS-RUN-REFERENCE), and any other as a quiet line.
+#[derive(Debug, Clone, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatTask {
+    pub id: String,
+    pub tool: String,
+    pub status: ChatTaskStatus,
+    pub message: Option<String>,
+    pub result: Option<String>,
+    pub links: Vec<ChatLink>,
+    /// The Runs its links name, in order.
+    pub runs: Vec<RunKey>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum ChatTaskStatus {
+    Working,
+    InputRequired,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+impl From<client::TaskStatus> for ChatTaskStatus {
+    fn from(status: client::TaskStatus) -> Self {
+        match status {
+            client::TaskStatus::Working => Self::Working,
+            client::TaskStatus::InputRequired => Self::InputRequired,
+            client::TaskStatus::Completed => Self::Completed,
+            client::TaskStatus::Failed => Self::Failed,
+            client::TaskStatus::Cancelled => Self::Cancelled,
+        }
+    }
+}
+
+/// A link as the agent's server gave it, not interpreted.
+#[derive(Debug, Clone, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatLink {
+    pub uri: String,
+    pub label: Option<String>,
+}
+
+impl From<client::Task> for ChatTask {
+    fn from(task: client::Task) -> Self {
+        let runs = task
+            .links
+            .iter()
+            .filter_map(|link| run_link::linked(&link.uri))
+            .fold(Vec::new(), |mut runs, run| {
+                if !runs.contains(&run) {
+                    runs.push(run);
+                }
+                runs
+            })
+            .into_iter()
+            .map(RunKey::from)
+            .collect();
+        Self {
+            id: task.id,
+            tool: task.tool,
+            status: task.status.into(),
+            message: task.message,
+            result: task.result,
+            links: task
+                .links
+                .into_iter()
+                .map(|link| ChatLink {
+                    uri: link.uri,
+                    label: link.label,
+                })
+                .collect(),
+            runs,
+        }
+    }
 }
 
 impl From<client::Block> for ChatBlock {
@@ -1060,11 +1144,7 @@ impl From<client::Block> for ChatBlock {
             client::Block::Content { content } => Self::Content {
                 content: content.into(),
             },
-            client::Block::Task { task } => Self::Notice {
-                text: task
-                    .message
-                    .unwrap_or_else(|| format!("{}: {:?}", task.tool, task.status)),
-            },
+            client::Block::Task { task } => Self::Task { task: task.into() },
             client::Block::Links { links } => Self::Notice {
                 text: links
                     .into_iter()
@@ -1109,6 +1189,9 @@ pub struct ChatTurn {
     pub attachments: Vec<ChatToolContent>,
     pub blocks: Vec<ChatBlock>,
     pub state: ChatTurnState,
+    /// What the agent reported it changed in the turn, when it changed a file (J-CHAT-CHANGES).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changes: Option<changes::ChatChangeSummary>,
 }
 
 #[derive(Debug, Clone, Serialize, Type)]
@@ -1638,10 +1721,11 @@ pub async fn chat_open(app: tauri::State<'_, App>, id: SessionKey) -> Result<Cha
     } = app.chat.open(session_id(id)).await.map_err(Failure::Read)?;
     app.chat_worktrees.watch(std::slice::from_ref(&session));
     let activity = ChatActivity::new(session.running, session.waiting_permission);
+    let root = artifactize_tools::files::path_text(&session.worktree);
     Ok(ChatView {
         session: session.into(),
         activity,
-        turns: conversation(app.chat.verify_state(), turns).await,
+        turns: conversation(app.chat.verify_state(), &root, turns).await,
         live_config_options: live_config_options.into_iter().map(Into::into).collect(),
         agent: agent.into(),
         handoff_from,
@@ -1651,10 +1735,15 @@ pub async fn chat_open(app: tauri::State<'_, App>, id: SessionKey) -> Result<Cha
 /// The turns as this app shows them. A Run a block refers to becomes one Run reference where
 /// the conversation first refers to it, read through the Verify library; later references to
 /// the same Run add nothing, and a Task or links with no Run read as a quiet line.
-async fn conversation(state: &std::path::Path, turns: Vec<client::Turn>) -> Vec<ChatTurn> {
+async fn conversation(
+    state: &std::path::Path,
+    root: &str,
+    turns: Vec<client::Turn>,
+) -> Vec<ChatTurn> {
     let mut referred = std::collections::BTreeSet::new();
     let mut shown = Vec::with_capacity(turns.len());
     for turn in turns {
+        let changed = changes::changes(&turn.blocks, root);
         let mut blocks = Vec::with_capacity(turn.blocks.len());
         for block in turn.blocks {
             let refers = run_link::runs(&block);
@@ -1673,7 +1762,6 @@ async fn conversation(state: &std::path::Path, turns: Vec<client::Turn>) -> Vec<
                         blocks.push(client::Block::Links { links: others }.into());
                     }
                 }
-                client::Block::Task { .. } if !refers.is_empty() => {}
                 block => blocks.push(block.into()),
             }
             for run in new {
@@ -1694,6 +1782,7 @@ async fn conversation(state: &std::path::Path, turns: Vec<client::Turn>) -> Vec<
                 .collect(),
             blocks,
             state: turn.state.into(),
+            changes: (!changed.is_empty()).then(|| changes::summary(&changed)),
         });
     }
     shown
@@ -2058,6 +2147,7 @@ mod tests {
         };
         let shown = conversation(
             state.path(),
+            "/repo",
             vec![
                 turn(vec![task, other, links]),
                 turn(vec![Block::Links {
@@ -2072,6 +2162,15 @@ mod tests {
                 .map(|block| match block {
                     ChatBlock::Run { card } => format!("run {}", card.id.clone().into_inner()),
                     ChatBlock::Notice { text } => format!("notice {text}"),
+                    ChatBlock::Task { task } => format!(
+                        "task {} {}",
+                        task.id,
+                        task.runs
+                            .iter()
+                            .map(|run| run.clone().into_inner().to_string())
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    ),
                     _ => "other".into(),
                 })
                 .collect::<Vec<_>>()
@@ -2079,8 +2178,9 @@ mod tests {
         assert_eq!(
             kinds(&shown[0]),
             [
+                "task task run-one",
                 "run run-one",
-                "notice Working elsewhere",
+                "task other ",
                 "notice https://example.test/report"
             ]
         );

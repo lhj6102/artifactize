@@ -56,3 +56,20 @@ export const AGY_SAVED_REPLY = "Start with the migration notes.";
 export const AGY_VERIFY_PROMPT = "Verify the release docs.";
 export const AGY_VERIFY_TITLE = "verify (artifactize MCP Server)";
 export const AGY_VERIFY_ANSWER = "Verify started on my own Artifactize server.";
+
+/** A prompt the stand-in answers by editing a file of the checkout, reporting the edit as an
+ * ACP diff, and by running a command that changes another file without reporting it. */
+export const AGY_CHANGES_PROMPT = "Move the release to Friday.";
+export const AGY_CHANGES_ANSWER = "The release notes say Friday now.";
+/** The reported edit: one line replaced in the release's notes, written on disk too. */
+export const AGY_CHANGES_FILE = "release/notes.md";
+export const AGY_CHANGES_OLD = "# Release notes\n- Ready to ship.\n";
+export const AGY_CHANGES_NEW = "# Release notes\n- Ready to ship on Friday.\n";
+/** What the command changes on disk; its tool call carries no diff. */
+export const AGY_COMMAND_FILE = "docs/notes.md";
+export const AGY_COMMAND_FORMAT = "npm run format --prefix docs";
+/** A second turn's reported edit: a new file of two lines. */
+export const AGY_CHANGELOG_PROMPT = "Start a changelog.";
+export const AGY_CHANGELOG_ANSWER = "The changelog is started.";
+export const AGY_CHANGELOG_FILE = "CHANGELOG.md";
+export const AGY_CHANGELOG_TEXT = "# Changelog\n- The release moves to Friday.\n";

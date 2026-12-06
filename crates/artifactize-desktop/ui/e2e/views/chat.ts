@@ -11,7 +11,13 @@ const COMPOSER_CHIPS = `${MAIN} .composer ul[aria-label="Attachments"]`;
 /** A first question or permission can follow ACP initialize (15 s) plus session/open (30 s),
  * including the admitted executable rechecks before those requests reach the agent. */
 export const ACP_START_TIMEOUT = 60_000;
-type PermissionCard = { status: string; options: string[]; diffs: string[] };
+/** A permission card: its status, its option buttons, the diffs it shows, and whether it is
+ * folded to its one line, as a settled card is. */
+type PermissionCard = { status: string; options: string[]; diffs: string[]; folded: boolean };
+/** The Changes panel: whose edits it shows, their count, what would run (null until checked),
+ * each file with its count, and the sentence on what it leaves out. */
+type ChangesShown = { scope: string; total: string; wouldRun: string[] | null; files: string[]; note: string };
+const CHANGES = `${MAIN} section.panel[aria-label="Changes"]`;
 /** A plan card (J-CHAT-PLAN): its status, the plan's list items and inline code as read, its
  * steps, the Artifacts it may touch and its actions. */
 type PlanCard = { status: string; plan: string[]; code: string[]; steps: string[]; touches: string[]; actions: string[] };
@@ -236,6 +242,7 @@ export class Chat {
         status: card.querySelector(".perm-status")?.textContent?.trim() ?? "",
         options: [...card.querySelectorAll(".perm-actions button > span:first-child")].map((each) => each.textContent?.trim() ?? ""),
         diffs: [...card.querySelectorAll(".diff")].map((each) => each.getAttribute("aria-label") ?? ""),
+        folded: card.querySelector("details:not([open])") !== null,
       };
     }, title);
   }
@@ -755,6 +762,65 @@ export class Chat {
       [...document.querySelectorAll<HTMLElement>(`${selector} .turn`)].some((turn) =>
         turn.querySelector("p.end")?.textContent?.trim() === "Stopped" && turn.innerText.includes(partial)),
     `${MAIN} ${LOG}`, kept), "the stopped turn keeps its partial response in the conversation");
+  }
+
+  /** The conversation's Changed lines, once there are `count` of them, in its order. */
+  changedLines(count: number): Promise<string[]> {
+    return until(this.browser, () => this.browser.execute((log) => [...document.querySelectorAll<HTMLElement>(`${log} button.changed`)]
+      .map((line) => line.textContent?.replace(/\s+/g, " ").trim() ?? ""), `${MAIN} ${LOG}`), (lines) => lines.length === count, `the conversation has ${count} Changed lines`);
+  }
+
+  /** Click the conversation's `at`th Changed line and wait until Changes shows. */
+  async openChanges(at: number): Promise<void> {
+    const line = this.browser.$$(`${MAIN} ${LOG} button.changed`)[at];
+    await line.click();
+    await this.browser.$(CHANGES).waitForDisplayed({ timeoutMsg: "the Changed line opened Changes" });
+  }
+
+  /** What Changes shows, or null while it is closed. */
+  changes(): Promise<ChangesShown | null> {
+    return this.browser.execute((query) => {
+      const panel = document.querySelector<HTMLElement>(query);
+      if (!panel) return null;
+      const text = (element: Element | null) => element?.textContent?.replace(/\s+/g, " ").trim() ?? "";
+      const list = panel.querySelector('ul[aria-label="Would run"]');
+      const none = [...panel.querySelectorAll('section[aria-label="Would run"] p')].some((line) => text(line) === "Nothing would run again.");
+      return {
+        scope: text(panel.querySelector('[role="tab"][aria-selected="true"]')),
+        total: text(panel.querySelector(".total")),
+        wouldRun: list ? [...list.querySelectorAll("li .mono")].map(text) : none ? [] : null,
+        files: [...panel.querySelectorAll('[role="group"][aria-label^="Changes to "]')].map((file) => `${text(file.querySelector(".path"))} ${text(file.querySelector(".counts"))}`),
+        note: text(panel.querySelector(".note")),
+      };
+    }, CHANGES);
+  }
+
+  async changesUntil(ok: (shown: ChangesShown) => boolean, what: string): Promise<ChangesShown> {
+    return until(this.browser, () => this.changes(), (shown): shown is ChangesShown => shown !== null && ok(shown), what, ACP_START_TIMEOUT) as Promise<ChangesShown>;
+  }
+
+  /** Choose whose edits Changes shows by its plain text choice. */
+  async changesScope(scope: "This turn" | "This session"): Promise<void> {
+    await this.browser.$(CHANGES).$(`[role="tab"]=${scope}`).click();
+    await holds(this.browser, async () => (await this.changes())?.scope === scope, `Changes shows ${scope}`);
+  }
+
+  /** Comment `comment` on the line reading `line` of `path` in Changes and add it to the
+   * message; wait until the composer holds it. */
+  async commentOnLine(path: string, line: string, comment: string): Promise<void> {
+    const file = this.browser.$(CHANGES).$(`[role="group"][aria-label=${JSON.stringify(`Changes to ${path}`)}]`);
+    const row = file.$(`.//button[contains(concat(" ", normalize-space(@class), " "), " line ") and .//span[contains(concat(" ", normalize-space(@class), " "), " text ") and .=${JSON.stringify(line)}]]`);
+    await row.click();
+    const field = `${CHANGES} textarea[aria-label="Comment on this line"]`;
+    await this.browser.$(field).waitForDisplayed({ timeoutMsg: `a comment field opened under ${line}` });
+    await fill(this.browser, field, comment);
+    await this.browser.$(CHANGES).$("button=Add to message").click();
+    await holds(this.browser, async () => (await this.composeState()).draft.endsWith(comment), "the comment stands in the composer");
+  }
+
+  async closeChanges(): Promise<void> {
+    await this.browser.$(CHANGES).$('button[aria-label="Close (Esc)"]').click();
+    await this.browser.$(CHANGES).waitForExist({ reverse: true, timeoutMsg: "Changes closed" });
   }
 
   /** The end-of-turn status lines (`Stopped`, `Interrupted · …`, error text) shown in the conversation. */
