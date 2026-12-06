@@ -27,6 +27,7 @@ import {
   type Share,
   type SignoffGrace,
   type Target,
+  type UsageReport,
 } from "../ipc/client";
 
 /** What the Agents tab shows at its right (J-SET-AGENTS): an agent (built-in, from the
@@ -203,6 +204,10 @@ export class SettingsState {
   graceSeconds = $state<number | null>(null);
   graceError = $state<string | null>(null);
   graceSaving = $state(false);
+  /** What Chat and Agent evals cost, read whenever the Usage tab is shown; replaced whole. */
+  usage = $state.raw<UsageReport | null>(null);
+  usageError = $state<string | null>(null);
+  usageReading = $state(false);
 
   /** The MCP tab's servers and the built-in Artifactize server (J-SET-MCP). */
   readonly mcp: McpState;
@@ -570,6 +575,19 @@ export class SettingsState {
       this.graceError = null;
     } catch (failure) {
       this.graceError = message(failure);
+    }
+  }
+
+  /** Read what Chat and Agent evals cost; what was read before stays shown meanwhile. */
+  async loadUsage() {
+    this.usageReading = true;
+    try {
+      this.usage = await call(this.#commands.usageReport());
+      this.usageError = null;
+    } catch (failure) {
+      this.usageError = message(failure);
+    } finally {
+      this.usageReading = false;
     }
   }
 

@@ -98,7 +98,7 @@ function backend(launch: LaunchView, snapshot: () => BrowseView, steps: { view: 
         case "human_search":
           return {
             reviews: snapshot().waiting.map((row) => ({
-              id: row.id, target: { run: "run-0", node: "e:release/signoff" }, title: row.title, eval: row.eval,
+              id: row.id, target: { run: "run-0", node: "e:release/signoff", artifact: "a:release" }, title: row.title, eval: row.eval,
               worktree: "/app", project: row.project, branch: row.branch, age: row.age, mark: row.mark, claimant: null, mine: false,
             })),
             next: null,
@@ -349,6 +349,26 @@ it("opens Settings on Agents at start for a person with no agent or API provider
     await waitFor(() => expect(calls.some((call) => call.command === "agents_set_up")).toBe(true));
     await screen.findByRole("button", { name: "Settings" });
     expect(screen.queryByRole("dialog", { name: "Settings" })).toBeNull();
+  } finally {
+    setUp = null;
+  }
+});
+
+it("keeps the Settings onboarding opened over a graph launch, which opens Chat beneath it", async () => {
+  try {
+    setUp = false;
+    const main = branch("main", []);
+    // The launch's branch is read only once onboarding has opened Settings: the order in which
+    // a slow first snapshot meets onboarding.
+    let read = false;
+    backend({ ...monitor(), mode: "graph" }, () => browseView(read ? 2 : 1, { branches: [main], launch: main.key, refreshed: read }));
+    render(App);
+    await screen.findByRole("dialog", { name: "Settings" });
+    read = true;
+    await emit("state-changed", { resync: false });
+    await waitFor(() => expect(workspace("Chat").hidden).toBe(false));
+    await screen.findByText("Workspace not checked");
+    expect(screen.getByRole("dialog", { name: "Settings" })).toBeTruthy();
   } finally {
     setUp = null;
   }

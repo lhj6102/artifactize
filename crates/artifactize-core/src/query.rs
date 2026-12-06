@@ -1,6 +1,7 @@
 //! Read-only state queries and result projections.
 
 mod summary;
+pub mod usage;
 pub use summary::{
     Kinds, RunOutput, Source, SourceKind, profile_name, request_output, request_summary, reused,
     run_output, run_summary, source,

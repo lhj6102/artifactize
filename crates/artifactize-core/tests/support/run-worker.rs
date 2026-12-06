@@ -21,8 +21,19 @@ enum Entry {
     #[command(name = "__execute")]
     Execute { run_id: RunId },
 }
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<(), String> {
+fn main() -> Result<(), String> {
+    // A fixture Run uses only the state its test gave it, never a review store the host
+    // environment names. No test reaches a review store through this worker.
+    // SAFETY: no other thread exists yet; the runtime starts below.
+    unsafe { std::env::set_var("ARTIFACTIZE_REMOTE", "off") };
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| error.to_string())?
+        .block_on(run())
+}
+
+async fn run() -> Result<(), String> {
     let args = Arguments::parse();
     if matches!(args.command, Entry::Engine) {
         let hook: runs::BeforeRunHook = std::sync::Arc::new(|state, _run_id| {

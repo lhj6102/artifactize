@@ -189,6 +189,7 @@ dependencies = [
  "artifactize-chat-client",
  "artifactize-foundation",
  "artifactize-provider",
+ "chrono",
  "futures-util",
  "getrandom 0.4.3",
  "globset",

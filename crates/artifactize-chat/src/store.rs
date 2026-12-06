@@ -8,6 +8,7 @@ pub(crate) mod chat;
 pub(crate) mod mcp;
 pub(crate) mod projects;
 mod sqlite;
+pub(crate) mod usage;
 pub use receipts::Error;
 mod receipts {
     #[derive(Debug, thiserror::Error)]
@@ -22,10 +23,13 @@ mod receipts {
 }
 
 const MCP_SCHEMA_VERSION: u32 = 3;
-/// The folders opened as projects. Version 4 is taken by a change made beside this one, whose
+/// The folders opened as projects. Version 4 was held by a change made beside this one, whose
 /// table this migration never assumes.
 const PROJECTS_SCHEMA_VERSION: u32 = 5;
-const SCHEMA_VERSION: u32 = PROJECTS_SCHEMA_VERSION;
+/// What agents reported they cost (CC-USAGE). Created only if missing, so a store a build of
+/// that change left at version 4 with the table already in it migrates as well.
+const USAGE_SCHEMA: u32 = 6;
+const SCHEMA_VERSION: u32 = USAGE_SCHEMA;
 
 /// The daemon runs all SQLite work on one dedicated thread. Its connection and any queued
 /// operation keep the state lease for their complete lifetime, even if the RPC is cancelled.
@@ -113,6 +117,9 @@ fn initialize(db: &mut Connection) -> Result<(), Error> {
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS chat_projects(workspace TEXT PRIMARY KEY, opened_at TEXT NOT NULL);",
         )?;
+    }
+    if version < USAGE_SCHEMA {
+        tx.execute_batch(usage::SCHEMA)?;
     }
     if version < SCHEMA_VERSION {
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;

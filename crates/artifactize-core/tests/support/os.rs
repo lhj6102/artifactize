@@ -3525,6 +3525,17 @@ pub fn sqlite_python() -> &'static str {
     program
 }
 
+/// Stop the process born at `birth` (and its group with `group`), only while that same process
+/// still holds `pid`, and wait for it to exit: a PID reused by another process is never signalled.
+pub fn stop_owned(pid: u32, birth: u64, group: bool) -> std::io::Result<()> {
+    observation::stop_owned(
+        pid,
+        birth,
+        group,
+        patience(std::time::Duration::from_secs(10)),
+    )
+}
+
 /// Independently stop a registered process if a lifecycle assertion unwinds.
 pub struct OwnedProcess {
     pub pid: u32,
@@ -3811,6 +3822,52 @@ def session_directory():
 def exit_session(code):
     sys.exit(code)
 "#
+}
+
+/// `session_birth()`: this process's own birth as [`observed_start_time`] reads it, so a test
+/// owns a recorded process by identity even after its PID was reused.
+pub fn session_birth_probe() -> &'static str {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        r#"def session_birth():
+    with open('/proc/self/stat', 'rb') as stat:
+        return int(stat.read().rsplit(b')', 1)[1].split()[19])
+"#
+    }
+    #[cfg(target_os = "macos")]
+    {
+        r#"def session_birth():
+    import ctypes, ctypes.util
+    class Info(ctypes.Structure):
+        # proc_bsdinfo up to its start time: twelve 32-bit fields, comm, name, five 32-bit
+        # fields and nice, then the start in seconds and microseconds.
+        _fields_ = [('head', ctypes.c_uint32 * 12), ('comm', ctypes.c_char * 16), ('name', ctypes.c_char * 32),
+            ('tail', ctypes.c_uint32 * 5), ('nice', ctypes.c_int32), ('sec', ctypes.c_uint64), ('usec', ctypes.c_uint64)]
+    libproc = ctypes.CDLL(ctypes.util.find_library('proc') or '/usr/lib/libproc.dylib', use_errno=True)
+    libproc.proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int]
+    libproc.proc_pidinfo.restype = ctypes.c_int
+    info = Info()
+    if libproc.proc_pidinfo(os.getpid(), 3, 1, ctypes.byref(info), ctypes.sizeof(info)) != ctypes.sizeof(info):
+        raise OSError(ctypes.get_errno(), 'proc_pidinfo')
+    return info.sec * 1000000 + info.usec
+"#
+    }
+    #[cfg(windows)]
+    {
+        r#"def session_birth():
+    import ctypes
+    from ctypes import wintypes
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel.GetCurrentProcess.restype = wintypes.HANDLE
+    times = kernel.GetProcessTimes
+    times.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+    times.restype = wintypes.BOOL
+    creation, exited, system, user = (wintypes.FILETIME() for _ in range(4))
+    if not times(kernel.GetCurrentProcess(), ctypes.byref(creation), ctypes.byref(exited), ctypes.byref(system), ctypes.byref(user)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return (creation.dwHighDateTime << 32) | creation.dwLowDateTime
+"#
+    }
 }
 
 /// Session descendants keep this file open until killed. Windows deliberately

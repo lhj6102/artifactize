@@ -274,6 +274,9 @@ impl Client {
                 Request::Rename { .. } | Request::Shelve { .. } => {
                     "Update the Chat daemon on the host to rename, pin or archive chats."
                 }
+                Request::Usage | Request::SessionUsage { .. } => {
+                    "Update the Chat daemon on the host to show what Chat cost."
+                }
                 request if request.required_revision() == wire::MCP_REVISION => {
                     "Update or restart the Chat daemon on the host to manage MCP servers."
                 }

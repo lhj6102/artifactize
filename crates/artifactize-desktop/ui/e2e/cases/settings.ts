@@ -63,7 +63,8 @@ export const scenarios: Scenario[] = [
       assert.deepEqual(shown.tabs, [
         { name: "Agents", selected: true },
         { name: "MCP", selected: false },
-        { name: "Limits", selected: false },
+        { name: "Usage", selected: false },
+        { name: "Review", selected: false },
         { name: "Notifications", selected: false },
         { name: "Schedules", selected: false },
         { name: "Remote store", selected: false },
@@ -78,7 +79,7 @@ export const scenarios: Scenario[] = [
       assert.deepEqual(row("Antigravity")?.caps, ["(Chat)"]);
       // OpenAI's key from the environment: connected, for Chat and Review.
       assert.deepEqual([row("OpenAI")?.connection, ...(row("OpenAI")?.caps ?? [])], ["Connected", "Chat", "Review"]);
-      shown = await app.settings.tab("Limits");
+      shown = await app.settings.tab("Review");
       assert.match(shown.text, /Sign-off idle grace/);
       await app.settings.tab("Agents");
       await app.settings.entry("OpenAI");
@@ -249,8 +250,8 @@ export const scenarios: Scenario[] = [
 
   scenario({
     id: "settings-antigravity",
-    title: "Antigravity is Chat only and says why; its setup checks its CLI installation and version, cancels and finishes sign-in by hand, lists its account's models for Chat, trusts the workspace in Chat, runs a command the agent offers and shows the context it uses, names a file, an Artifact and a Run with @, revises then accepts a plan, stops a turn, revokes trust, and signs out",
-    journeys: ["J-SET-ANTIGRAVITY", "J-SET-SIGN-IN", "J-SET-CAPABILITIES", "J-CHAT-SEND", "J-CHAT-STOP", "J-CHAT-COMMANDS", "J-CHAT-USAGE", "J-CHAT-MENTION", "J-CHAT-PLAN"],
+    title: "Antigravity is Chat only and says why; its setup checks its CLI installation and version, cancels and finishes sign-in by hand, lists its account's models for Chat, trusts the workspace in Chat, runs a command the agent offers and shows the context it uses and what the session, today and the project cost, which Settings' Usage tab sums per agent, project and day, names a file, an Artifact and a Run with @, revises then accepts a plan, stops a turn, revokes trust, and signs out",
+    journeys: ["J-SET-ANTIGRAVITY", "J-SET-SIGN-IN", "J-SET-CAPABILITIES", "J-CHAT-SEND", "J-CHAT-STOP", "J-CHAT-COMMANDS", "J-CHAT-USAGE", "J-CHAT-USAGE-DETAIL", "J-SET-USAGE", "J-CHAT-MENTION", "J-CHAT-PLAN"],
     prepare: async (own) => {
       const fixture = await createRelease(own);
       return { fixture, args: ["--repo", fixture.repo], ...antigravity(fixture, standInBrowser(fixture, environment(fixture))) };
@@ -369,7 +370,21 @@ export const scenarios: Scenario[] = [
         { type: "text", text: `/${AGY_COMMAND.name} ` },
         { type: "resource_link", uri: AGY_LINK, name: AGY_LINK },
       ], "the command reached the agent as typed, with its attachment and no preamble");
-      await app.chat.usage("25%", "50k of 200k tokens");
+      await app.chat.usage("25%", "50k of 200k tokens, $0.42");
+      // A click on the gauge opens what the session, today and its project cost, as Chat sums
+      // the agent's reports; Usage in Settings shows the same cost per agent, project and day.
+      assert.deepEqual(await app.chat.usagePopoverUntil((sums) => sums["This session"] === "$0.42", "the popover sums the reported cost"), {
+        Context: "50k of 200k tokens",
+        "This session": "$0.42",
+        Today: "$0.42",
+        "This project": "$0.42",
+      });
+      await app.chat.usageInSettings();
+      await app.settings.until((shown) => shown.tabs.some((tab) => tab.name === "Usage" && tab.selected), "Settings opened on its Usage tab");
+      assert.deepEqual(await app.settings.tableUntil("Chat cost by agent", (rows) => rows.length > 0, "Chat's cost per agent"), [["Antigravity", "$0.42"]]);
+      const days = await app.settings.tableUntil("Chat cost by day", (rows) => rows.length > 0, "Chat's cost per day");
+      assert.deepEqual(days.map((row) => row.slice(1)), [["Antigravity", "repo", "$0.42"]], "the day's agent and project with what they cost");
+      await app.settings.close("Close");
       // Leaving plan mode is a plan card: the plan, its steps and the Artifacts it may touch.
       // Revise… answers with the agent's reject option and leaves a follow-up in the composer,
       // unsent; sent, the agent plans again, and Accept answers with its allow option.
@@ -772,7 +787,7 @@ export const scenarios: Scenario[] = [
     },
     run: async (app, { fixture }) => {
       await app.settings.open();
-      await app.settings.tab("Limits");
+      await app.settings.tab("Review");
       assert.equal(await app.settings.value("grace-seconds"), "120", "the grace in force");
       assert.equal(await app.settings.usable("Save"), false, "Save waits for another value");
       const grace = 5;

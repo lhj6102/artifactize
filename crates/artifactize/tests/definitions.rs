@@ -31,6 +31,8 @@ impl Project {
     }
     fn cli(&self, args: &[&str]) -> Output {
         Command::new(support::os::cli())
+            // No review store but the fixture's own state.
+            .env("ARTIFACTIZE_REMOTE", "off")
             .arg("--repo")
             .arg(&self.repo)
             .arg("--state-dir")

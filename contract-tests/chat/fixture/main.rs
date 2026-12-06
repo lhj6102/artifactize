@@ -816,10 +816,21 @@ fn agent() -> Result<()> {
                 answer(&mut output, &request, json!({"stopReason":"end_turn"}))?;
                 // Reported after the turn, while the agent waits for its next prompt.
                 if reports_state {
-                    send(
-                        &mut output,
-                        state(json!({"sessionUpdate":"usage_update","used":900,"size":100_000})),
-                    )?;
+                    let mut usage =
+                        json!({"sessionUpdate":"usage_update","used":900,"size":100_000});
+                    // An agent that names its session's running cost: a quarter more each turn,
+                    // counted across its processes as an agent keeps its own session's total.
+                    let costed = cwd.join("session-cost");
+                    if costed.is_file() {
+                        let turns = std::fs::read_to_string(&costed)?
+                            .trim()
+                            .parse::<u32>()
+                            .unwrap_or(0)
+                            + 1;
+                        std::fs::write(&costed, turns.to_string())?;
+                        usage["cost"] = json!({"amount":0.25 * f64::from(turns),"currency":"USD"});
+                    }
+                    send(&mut output, state(usage))?;
                     if prompt.ends_with("What changed?") {
                         let gate =
                             PathBuf::from(std::env::var_os("MOCK_GATE").ok_or("Missing gate")?);

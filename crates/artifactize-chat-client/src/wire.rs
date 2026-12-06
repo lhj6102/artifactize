@@ -24,9 +24,10 @@ pub const SHELF_REVISION: u16 = 5;
 /// The first revision that reads a tool call's or a permission's `switchMode` kind; an older
 /// client could not decode it, so it reads such a kind as `other`.
 pub const SWITCH_MODE_REVISION: u16 = 10;
+/// The first revision that sums what agents reported they cost: 1 to 10 cannot read the request.
+pub const USAGE_REVISION: u16 = 11;
 /// The first revision with side chats: a session of its own linked to another, left out of the
-/// session list. An older daemon has no such requests. Revision 11 is taken by a change made
-/// beside this one.
+/// session list. An older daemon has no such requests.
 pub const SIDE_REVISION: u16 = 12;
 
 /// The newest revision a peer speaking `minimum..=maximum` and this side both speak.
@@ -290,6 +291,12 @@ pub enum Request {
     ConfigurePlugins {
         plugins: Vec<Plugin>,
     },
+    /// What Chat's agents reported they cost, per agent, per project and per recent day.
+    Usage,
+    /// What a session, today and the session's project cost, as its popover shows it.
+    SessionUsage {
+        id: SessionId,
+    },
 }
 
 impl Request {
@@ -300,6 +307,7 @@ impl Request {
             Self::Send { attachments, .. } if !attachments.is_empty() => ATTACHMENTS_REVISION,
             Self::AnswerQuestion { .. } => QUESTIONS_REVISION,
             Self::Rename { .. } | Self::Shelve { .. } => SHELF_REVISION,
+            Self::Usage | Self::SessionUsage { .. } => USAGE_REVISION,
             Self::CreateDefault { .. } | Self::Prespawn { .. } | Self::CachedAgentCatalogues => {
                 CHAT_PREPARATION_REVISION
             }
@@ -375,6 +383,8 @@ pub enum Reply {
     SignIn(SignInStatus),
     Login(LoginState),
     Plugins(Vec<Plugin>),
+    Usage(Box<UsageReport>),
+    SessionUsage(Box<SessionUsage>),
     McpSettings(mcp::Settings),
     McpServer(mcp::Server),
 }

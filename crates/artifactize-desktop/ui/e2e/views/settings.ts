@@ -1,7 +1,7 @@
-// Settings as a person reads it: a modal over the screen with its tabs (Agents, MCP, Limits,
-// Notifications, Schedules, Remote store), the Agents tab's one list of agents and API providers
-// with each one's setup, the MCP servers, the scheduled verifies, the shared review store and
-// the limits; each action waits for what it shows.
+// Settings as a person reads it: a modal over the screen with its tabs (Agents, MCP, Usage,
+// Review, Notifications, Schedules, Remote store), the Agents tab's one list of agents and API
+// providers with each one's setup, the MCP servers, what Chat and Agent evals cost, the sign-off
+// grace, the scheduled verifies and the shared review store; each action waits for what it shows.
 import { clickAt, pointerGapClick, visibleCenter } from "../input.ts";
 import { fill } from "../keys.ts";
 import { chooseOption, holds, until } from "./wait.ts";
@@ -111,9 +111,19 @@ export class Settings {
   }
 
   /** Click the tab `name`: it shows. */
-  async tab(name: "Agents" | "MCP" | "Limits" | "Notifications" | "Schedules" | "Remote store"): Promise<Shown> {
+  async tab(name: "Agents" | "MCP" | "Usage" | "Review" | "Notifications" | "Schedules" | "Remote store"): Promise<Shown> {
     await this.browser.$(SETTINGS).$(`[role="tab"]=${name}`).click();
     return this.until((shown) => shown.tabs.some((tab) => tab.name === name && tab.selected), `the ${name} tab shown`);
+  }
+
+  /** The rows of the table named `name` on the shown tab, each its cells' text, once `ok`
+   * holds them. */
+  async tableUntil(name: string, ok: (rows: string[][]) => boolean, what: string): Promise<string[][]> {
+    const read = () => this.browser.execute((selector, table) => {
+      const shown = document.querySelector(`${selector} table[aria-label="${table}"]`);
+      return shown ? [...shown.querySelectorAll("tbody tr")].map((row) => [...row.querySelectorAll("td")].map((cell) => cell.textContent?.trim() ?? "")) : null;
+    }, SETTINGS, name);
+    return (await until(this.browser, read, (rows) => !!rows && ok(rows), what))!;
   }
 
   /** The MCP tab, once it shows the library's settings. */

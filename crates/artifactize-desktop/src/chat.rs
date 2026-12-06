@@ -329,12 +329,13 @@ pub enum ChatActivity {
     Idle,
     /// A turn runs.
     Running,
-    /// A turn runs and waits for an answer to a permission request.
+    /// A turn runs and waits on a person: an answer to a permission request or to a blocking
+    /// agent question, which the library reports alike as `waiting_permission`.
     WaitingPermission,
 }
 
 impl ChatActivity {
-    /// From the library's live flags; a permission waits only while its turn runs.
+    /// From the library's live flags; a permission or a question waits only while its turn runs.
     fn new(running: bool, waiting_permission: bool) -> Self {
         match (running, waiting_permission) {
             (false, _) => Self::Idle,
@@ -2007,7 +2008,7 @@ async fn open_web_link<O: Future<Output = std::io::Result<()>>>(
         .map_err(|error| Failure::Action(format!("Cannot open link: {error}")))
 }
 
-fn session_id(key: SessionKey) -> SessionId {
+pub(crate) fn session_id(key: SessionKey) -> SessionId {
     key.into_inner()
         .as_str()
         .parse()

@@ -693,6 +693,26 @@ export class Chat {
       && (await meter.getAttribute("aria-valuetext")) === tokens, `the context gauge shows ${share} and reads ${tokens}`);
   }
 
+  /** Click the composer's context gauge, opening its usage popover if it is not open, and
+   * read the popover's sums by their names once `ok` holds them. */
+  async usagePopoverUntil(ok: (sums: Record<string, string>) => boolean, what: string): Promise<Record<string, string>> {
+    const gauge = this.browser.$(`${MAIN} button[aria-haspopup="dialog"][aria-label^="Usage: "]`);
+    if ((await gauge.getAttribute("aria-expanded")) !== "true") await gauge.click();
+    const read = () => this.browser.execute((main) => {
+      const popover = document.querySelector(`${main} [role="dialog"][aria-label="Usage"]`);
+      if (!popover) return null;
+      return Object.fromEntries([...popover.querySelectorAll("dt")].map((term) =>
+        [term.textContent?.trim() ?? "", term.nextElementSibling?.textContent?.trim() ?? ""]));
+    }, MAIN);
+    return (await until(this.browser, read, (sums) => !!sums && ok(sums), what))!;
+  }
+
+  /** Click Usage in Settings in the open usage popover: the popover closes and Settings opens. */
+  async usageInSettings(): Promise<void> {
+    await this.browser.$(MAIN).$('[role="dialog"][aria-label="Usage"]').$("button=Usage in Settings").click();
+    await holds(this.browser, async () => !(await this.browser.$(`${MAIN} [role="dialog"][aria-label="Usage"]`).isExisting()), "the usage popover closed");
+  }
+
   /** Attach a link to the next message through the composer's link field. */
   async attachLink(uri: string): Promise<void> {
     await this.browser.$(`${MAIN} button[aria-label="Attach a link"]`).click();
