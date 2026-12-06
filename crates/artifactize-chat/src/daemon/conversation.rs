@@ -22,7 +22,7 @@ pub(super) async fn follow(
         Ok(saved) => saved,
         Err(error) => return daemon.write(output, Reply::Failed(error)).await,
     };
-    let replay = view(saved).map_err(io::Error::other)?;
+    let replay = for_revision(view(saved).map_err(io::Error::other)?, revision);
     if replay_requires_update(&replay, revision) {
         return daemon.write(output, update_client()).await;
     }
@@ -46,6 +46,7 @@ pub(super) async fn follow(
         for (offset, event) in changes {
             let turn = event.send.unwrap_or(0);
             for item in items(event.kind).map_err(io::Error::other)? {
+                let item = item_for_revision(item, revision);
                 if item_requires_update(&item, revision) {
                     return daemon.write(output, update_client()).await;
                 }
@@ -91,10 +92,44 @@ pub(super) async fn write_pages(
     cursor: u64,
     revision: u16,
 ) -> io::Result<()> {
+    let replay = for_revision(replay, revision);
     if replay_requires_update(&replay, revision) {
         return daemon.write(output, update_client()).await;
     }
     write_replay(daemon, output, replay, cursor).await
+}
+
+/// What a client at `revision` reads of a conversation: a kind it cannot decode reads as the
+/// kind it would have read before (CD-VERSIONS).
+fn for_revision(mut replay: client::View, revision: u16) -> client::View {
+    for turn in &mut replay.turns {
+        turn.blocks = std::mem::take(&mut turn.blocks)
+            .into_iter()
+            .map(|block| block_for_revision(block, revision))
+            .collect();
+    }
+    replay
+}
+
+fn item_for_revision(item: Item, revision: u16) -> Item {
+    match item {
+        Item::Block { block } => Item::Block {
+            block: Box::new(block_for_revision(*block, revision)),
+        },
+        item => item,
+    }
+}
+
+/// Before [`wire::SWITCH_MODE_REVISION`] a client knew no `switchMode` kind: such a tool call or
+/// permission reads as `other`, as it did, and is answered the same way.
+fn block_for_revision(mut block: Block, revision: u16) -> Block {
+    if revision < wire::SWITCH_MODE_REVISION
+        && let Block::Tool { tool_kind, .. } | Block::Permission { tool_kind, .. } = &mut block
+        && *tool_kind == client::ToolKind::SwitchMode
+    {
+        *tool_kind = client::ToolKind::Other;
+    }
+    block
 }
 
 /// Give an older client an update message rather than omitting history or sending an
@@ -373,4 +408,63 @@ fn items(kind: Kind) -> Result<Vec<Item>, String> {
             _ => Vec::new(),
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use client::{PermissionStatus, ToolKind};
+
+    fn permission(tool_kind: ToolKind) -> Block {
+        Block::Permission {
+            permission_id: "leave-plan".into(),
+            title: "Leave plan mode".into(),
+            tool_kind,
+            summary: "Leave plan mode".into(),
+            detail: None,
+            options: Vec::new(),
+            status: PermissionStatus::Pending,
+            selected_option_id: None,
+            call_id: Some("leave-plan".into()),
+            content: Vec::new(),
+        }
+    }
+
+    fn kind(block: &Block) -> ToolKind {
+        match block {
+            Block::Permission { tool_kind, .. } | Block::Tool { tool_kind, .. } => *tool_kind,
+            _ => panic!("not a tool or permission"),
+        }
+    }
+
+    /// CD-VERSIONS: a client from before `switchMode` reads it as `other`; a current one keeps it.
+    #[test]
+    fn switch_mode_reads_as_other_before_its_revision() {
+        let older = wire::SWITCH_MODE_REVISION - 1;
+        let current = wire::SWITCH_MODE_REVISION;
+        assert_eq!(
+            kind(&block_for_revision(permission(ToolKind::SwitchMode), older)),
+            ToolKind::Other
+        );
+        assert_eq!(
+            kind(&block_for_revision(
+                permission(ToolKind::SwitchMode),
+                current
+            )),
+            ToolKind::SwitchMode
+        );
+        assert_eq!(
+            kind(&block_for_revision(permission(ToolKind::Edit), older)),
+            ToolKind::Edit
+        );
+        let Item::Block { block } = item_for_revision(
+            Item::Block {
+                block: Box::new(permission(ToolKind::SwitchMode)),
+            },
+            older,
+        ) else {
+            panic!("the item stays a block");
+        };
+        assert_eq!(kind(&block), ToolKind::Other);
+    }
 }

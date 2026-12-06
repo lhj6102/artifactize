@@ -27,7 +27,13 @@ const WINDOW: Section = {
 
 const COMPOSER: Section = {
   title: "Conversation",
-  keys: [["Enter", "Send"], ["Shift+Enter", "Break a line"], ["Esc", "Stop the running turn"], ["Ctrl+F", "Find in the conversation"]],
+  keys: [
+    ["Enter", "Send"],
+    ["Shift+Enter", "Break a line"],
+    ["Esc", "Stop the running turn"],
+    ["Ctrl+F", "Find in the conversation"],
+    ["Enter on a plan card", "Accept the plan"],
+  ],
 };
 
 const GRAPH: Section = {

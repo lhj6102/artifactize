@@ -76,6 +76,7 @@ pub fn bindings<R: tauri::Runtime>() -> Builder<R> {
             chat::chat_stop,
             chat::chat_open_link,
             chat::mention::chat_mentions,
+            chat::plan::chat_plan_artifacts,
             chat::first_run::chat_open_project,
             chat::first_run::chat_first_run,
             chat::first_run::chat_starters,

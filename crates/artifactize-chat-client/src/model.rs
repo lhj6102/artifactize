@@ -332,6 +332,9 @@ pub enum ToolKind {
     Read,
     Edit,
     Command,
+    /// ACP `switch_mode`: the agent asks to change its session mode, such as leaving plan mode.
+    /// Read from revision [`crate::wire::SWITCH_MODE_REVISION`].
+    SwitchMode,
     Other,
 }
 

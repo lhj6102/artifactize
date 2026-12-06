@@ -2359,6 +2359,83 @@
 .m-entry.kfocus {
   box-shadow: inset 0 0 0 2px var(--focus);
 }
+/* A Permission card and the Plan card a request to leave plan mode is (D-CHAT-13, D-CHAT-22):
+   the panel surface in a panel line, its head the title and its state, the plan as Markdown,
+   its steps after a group line, the Artifacts it may touch, then a row of small buttons. */
+.m-perm {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--line-panel);
+  border-radius: var(--radius-control);
+  background: var(--surface-panel);
+  font-size: var(--text-small);
+}
+.m-perm.kfocus {
+  box-shadow: 0 0 0 2px var(--focus);
+}
+.m-perm-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.m-perm-title {
+  font-weight: 600;
+  color: var(--ink);
+}
+.m-perm-status {
+  color: var(--ink-2);
+}
+.m-perm-status.waiting {
+  color: var(--yellow);
+}
+.m-perm-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.m-plan-text ol,
+.m-plan-steps {
+  margin: 0;
+  padding-left: 20px;
+}
+.m-plan-text code {
+  padding: 0 4px;
+  border-radius: var(--radius-control);
+  background: var(--surface-group);
+  font: var(--text-small) var(--mono);
+}
+.m-plan-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 0 0;
+  border-top: 1px solid var(--line-group);
+  list-style: none;
+}
+.m-plan-steps li,
+.m-touched {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.m-plan-steps .m-icon,
+.m-touched .m-icon {
+  color: var(--ink-3);
+}
+.m-plan-touches {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  margin: 0;
+  color: var(--ink-2);
+}
+.m-touched {
+  color: var(--ink);
+}
 /* A Run reference: a row inside a group line, the Run's status icon, Verify, the Run ID, its
    status word and what needs attention, then Open in Verify. */
 .m-runref {

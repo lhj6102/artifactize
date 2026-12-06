@@ -534,6 +534,8 @@ pub enum ToolKind {
     Read,
     Edit,
     Command,
+    /// ACP `switch_mode`: the agent asks to change its session mode, such as leaving plan mode.
+    SwitchMode,
     Other,
 }
 
@@ -551,6 +553,7 @@ impl ToolKind {
             Self::Read => "read",
             Self::Edit => "edit",
             Self::Command => "command",
+            Self::SwitchMode => "switch_mode",
             Self::Other => "other",
         }
     }
@@ -559,6 +562,7 @@ impl ToolKind {
             "read" => Self::Read,
             "edit" => Self::Edit,
             "command" => Self::Command,
+            "switch_mode" => Self::SwitchMode,
             _ => Self::Other,
         }
     }
