@@ -17,6 +17,7 @@ import { Jobs } from "../ipc/jobs.svelte";
 import { Review } from "../review/review.svelte";
 import { ReviewModeState } from "../review/review-mode-state.svelte";
 import { ChatModeState } from "../chat/chat-state.svelte";
+import { ChatUsage } from "../chat/usage.svelte";
 import { Leaving } from "./leaving.svelte";
 import { Notices } from "./notices.svelte";
 import { Release } from "./release.svelte";
@@ -56,6 +57,8 @@ export class AppState {
   readonly reviewMode = new ReviewModeState();
   /** Chat's sessions and the one shown. */
   readonly chat: ChatModeState = new ChatModeState(this.ipc, () => this.mode === "chat", (told) => this.chatAttention(told));
+  /** What each Chat session, today and the session's project cost, for the usage popover. */
+  readonly chatUsage = new ChatUsage(this.ipc);
   settingsTab = $state<SettingsTab>("agents");
 
   openSettings(tab?: SettingsTab) {
@@ -302,9 +305,11 @@ export class AppState {
     void this.chat.newChat(branch ?? (shown.kind === "none" ? null : shown.branch), branch !== undefined);
   }
 
-  /** Show a branch's Current in its most recent Chat session, or start New chat there. */
-  async showBranchGraph(branch: BranchKey): Promise<void> {
-    this.monitor.settings = false;
+  /** Show a branch's Current in its most recent Chat session, or start New chat there. The
+   * launch's own graph (`launched`) leaves Settings as it is: onboarding may already have opened
+   * it over the mode, and stays over the graph beneath (J-ONBOARD). */
+  async showBranchGraph(branch: BranchKey, launched = false): Promise<void> {
+    if (!launched) this.monitor.settings = false;
     this.mode = "chat";
     await this.chat.openBranchGraph(branch, () => {
       if (this.mode === "chat") this.newChat(branch);
@@ -355,4 +360,4 @@ export class AppState {
 export const [getAppState, setAppState] = createContext<AppState>();
 
 /** Settings' tabs (J-SETTINGS). */
-export type SettingsTab = "agents" | "mcp" | "limits" | "notifications" | "schedules" | "remote";
+export type SettingsTab = "agents" | "mcp" | "usage" | "review" | "notifications" | "schedules" | "remote";

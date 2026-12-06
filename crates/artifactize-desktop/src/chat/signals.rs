@@ -61,6 +61,8 @@ enum Turn {
 
 impl Turn {
     fn of(session: &client::Session) -> Self {
+        // The library sets `waiting_permission` for a blocking agent question as well as for a
+        // permission request, so both mark the session waiting.
         if session.waiting_permission {
             return Self::Waiting;
         }

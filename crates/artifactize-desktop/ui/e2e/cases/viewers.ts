@@ -68,7 +68,8 @@ export const scenarios: Scenario[] = [
       await w.mode("Verify");
       await w.pet();
       assert.equal(await w.title(), "Artifactize review");
-      const pet = await w.petUntil((shown) => shown.choices.length > 0, "the pet offers the verdicts of the claimed review");
+      // The pet reads the draft again once the library says it changed: the removal reaches it.
+      const pet = await w.petUntil((shown) => shown.choices.length > 0 && shown.points.join() === points.join(), "the pet offers the verdicts of the claimed review and its remaining Point");
       assert.ok(pet.head.startsWith(`${NOTES}/signoff · run-`));
       assert.deepEqual(pet.points, points);
       assert.equal(pet.point, true, "Point while the notes' viewer is open");

@@ -6,7 +6,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// The newest client/daemon protocol revision this side speaks. Bump it for a change a peer of
 /// the revision before would misread or silently drop, and keep speaking the older ones it can.
-pub const REVISION: u16 = SWITCH_MODE_REVISION;
+pub const REVISION: u16 = USAGE_REVISION;
 /// The first revision supporting managed MCP servers.
 pub(crate) const MCP_REVISION: u16 = 6;
 /// The first revision that opens a folder as a project: an older daemon has no such request.
@@ -24,6 +24,8 @@ pub const SHELF_REVISION: u16 = 5;
 /// The first revision that reads a tool call's or a permission's `switchMode` kind; an older
 /// client could not decode it, so it reads such a kind as `other`.
 pub const SWITCH_MODE_REVISION: u16 = 10;
+/// The first revision that sums what agents reported they cost: 1 to 10 cannot read the request.
+pub const USAGE_REVISION: u16 = 11;
 
 /// The newest revision a peer speaking `minimum..=maximum` and this side both speak.
 pub fn agreed(minimum: u16, maximum: u16) -> Option<u16> {
@@ -277,6 +279,12 @@ pub enum Request {
     ConfigurePlugins {
         plugins: Vec<Plugin>,
     },
+    /// What Chat's agents reported they cost, per agent, per project and per recent day.
+    Usage,
+    /// What a session, today and the session's project cost, as its popover shows it.
+    SessionUsage {
+        id: SessionId,
+    },
 }
 
 impl Request {
@@ -287,6 +295,7 @@ impl Request {
             Self::Send { attachments, .. } if !attachments.is_empty() => ATTACHMENTS_REVISION,
             Self::AnswerQuestion { .. } => QUESTIONS_REVISION,
             Self::Rename { .. } | Self::Shelve { .. } => SHELF_REVISION,
+            Self::Usage | Self::SessionUsage { .. } => USAGE_REVISION,
             Self::CreateDefault { .. } | Self::Prespawn { .. } | Self::CachedAgentCatalogues => {
                 CHAT_PREPARATION_REVISION
             }
@@ -361,6 +370,8 @@ pub enum Reply {
     SignIn(SignInStatus),
     Login(LoginState),
     Plugins(Vec<Plugin>),
+    Usage(Box<UsageReport>),
+    SessionUsage(Box<SessionUsage>),
     McpSettings(mcp::Settings),
     McpServer(mcp::Server),
 }

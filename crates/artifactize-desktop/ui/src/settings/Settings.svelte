@@ -1,21 +1,22 @@
 <script lang="ts">
   // Settings (J-SETTINGS): Agents holds every agent's CLI sign-in, the API providers' keys, the
   // custom agents and providers and the models each lists; MCP holds the MCP servers Chat gives
-  // an ACP agent when a session starts (J-SET-MCP); Limits holds the sign-off idle grace;
-  // Notifications holds whether Chat's turns and failed scheduled verifies reach the system's
-  // notifications (J-SET-NOTIFY); Schedules holds the scheduled verifies (J-SET-SCHEDULE);
-  // Remote store holds the shared review store. Secrets are never shown; a typed key or token
+  // an ACP agent when a session starts (J-SET-MCP); Usage what Chat and Agent evals cost
+  // (J-SET-USAGE); Review holds the sign-off idle grace; Notifications holds whether Chat's turns
+  // and failed scheduled verifies reach the system's notifications (J-SET-NOTIFY); Schedules holds
+  // the scheduled verifies (J-SET-SCHEDULE); Remote store holds the shared review store. Secrets are never shown; a typed key or token
   // leaves the state as soon as it is submitted.
   import { untrack } from "svelte";
   import type { Attachment } from "svelte/attachments";
   import { useIpc } from "../ipc/client";
   import { useCommands } from "../shell/commands.svelte";
   import AgentsTab from "./AgentsTab.svelte";
-  import LimitsTab from "./LimitsTab.svelte";
   import McpTab from "./McpTab.svelte";
   import NotificationsTab from "./NotificationsTab.svelte";
   import RemoteStore from "./RemoteStore.svelte";
+  import ReviewTab from "./ReviewTab.svelte";
   import SchedulesTab from "./SchedulesTab.svelte";
+  import UsageTab from "./UsageTab.svelte";
   import { SettingsState, setSettingsState } from "./settings-state.svelte";
   import { getAppState } from "../shell/app.svelte";
 
@@ -29,7 +30,8 @@
   const TABS = [
     { id: "agents", label: "Agents" },
     { id: "mcp", label: "MCP" },
-    { id: "limits", label: "Limits" },
+    { id: "usage", label: "Usage" },
+    { id: "review", label: "Review" },
     { id: "notifications", label: "Notifications" },
     { id: "schedules", label: "Schedules" },
     { id: "remote", label: "Remote store" },
@@ -90,6 +92,10 @@
     <div class="dialog-body" id="settings-panel-mcp" role="tabpanel" aria-labelledby="settings-tab-mcp">
       <McpTab />
     </div>
+  {:else if app.settingsTab === "usage"}
+    <div class="dialog-body" id="settings-panel-usage" role="tabpanel" aria-labelledby="settings-tab-usage">
+      <UsageTab />
+    </div>
   {:else if app.settingsTab === "notifications"}
     <div class="dialog-body" id="settings-panel-notifications" role="tabpanel" aria-labelledby="settings-tab-notifications">
       <NotificationsTab />
@@ -103,8 +109,8 @@
       <RemoteStore />
     </div>
   {:else}
-    <div class="dialog-body" id="settings-panel-limits" role="tabpanel" aria-labelledby="settings-tab-limits">
-      <LimitsTab />
+    <div class="dialog-body" id="settings-panel-review" role="tabpanel" aria-labelledby="settings-tab-review">
+      <ReviewTab />
     </div>
   {/if}
 </div>

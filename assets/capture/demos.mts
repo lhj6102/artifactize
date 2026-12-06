@@ -39,7 +39,7 @@
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -77,6 +77,17 @@ const STATUS_COLOURS = ["--green", "--red", "--running", "--queued"].map((token)
   if (!value) throw new Error(`the theme has no ${token}`);
   return `0x${value}`;
 });
+
+/** The fixture's environment with this machine's Rust toolchains, as a person's terminal has
+ * them: an older release's own scripts run Cargo, and under the fixture's home rustup would
+ * first install a toolchain, outlasting the timeouts those releases declared. */
+function releaseEnvironment(fixture: Parameters<typeof environment>[0]): ReturnType<typeof environment> {
+  return {
+    ...environment(fixture),
+    RUSTUP_HOME: process.env.RUSTUP_HOME ?? join(homedir(), ".rustup"),
+    CARGO_HOME: process.env.CARGO_HOME ?? join(homedir(), ".cargo"),
+  };
+}
 
 const wrapped = (mode: string[], quiet = false) => onDisplay(new URL(import.meta.url), mode, WIDTH, HEIGHT, quiet);
 
@@ -152,14 +163,17 @@ type Segment = { frames: Frame[]; speed: number; caption: string; hold: number }
 type Recording = { segments: Segment[]; at: { x: number; y: number } };
 
 /** Inside the top-left corner of the element `selector` names, as drawn now, clear of the
- * graph's edges: a caption box reaches 18 px past its text. */
-async function corner(browser: WebdriverIO.Browser, selector: string): Promise<{ x: number; y: number }> {
-  const box = await browser.execute((query) => {
+ * graph's edges: a caption box reaches 18 px past its text. With `below`, the box also starts
+ * under the element that selector names, so a caption never covers what the app shows there. */
+async function corner(browser: WebdriverIO.Browser, selector: string, below?: string): Promise<{ x: number; y: number }> {
+  const box = await browser.execute((query, under) => {
     const rect = document.querySelector(query)?.getBoundingClientRect();
-    return rect ? { x: rect.left, y: rect.top } : null;
-  }, selector);
+    const clear = under ? document.querySelector(under)?.getBoundingClientRect() : undefined;
+    return rect ? { x: rect.left, y: rect.top, clear: clear ? clear.bottom : null } : null;
+  }, selector, below ?? "");
   if (!box) throw new Error(`${selector} is not drawn`);
-  return { x: Math.round(box.x + 28), y: Math.round(box.y + 28) };
+  const y = Math.max(box.y + 28, box.clear === null ? 0 : box.clear + 18 + 6);
+  return { x: Math.round(box.x + 28), y: Math.round(y) };
 }
 
 /** Take frames until `done` resolves and the app shows the final state `final` waits for,
@@ -413,6 +427,12 @@ async function reviewLoop(candidate: Candidate, work: string): Promise<Recording
       for (const [index, fails] of FAILS.entries()) {
         const lights = planned(bugs);
         const last = fails.length === 0;
+        // record() needs LIVE_FRAMES frames of this Run in progress. No try is fully reused: the
+        // first runs everything, and each later one runs again what the fix before it changed
+        // (the last runs release, whose BUG try 3 found). Each such check takes its seconds, so
+        // its Artifact is seen waiting or running for at least that long.
+        const runs = LOOP.flatMap((artifact) => artifact.evals.map(([check]) => `${artifact.name}/${check}`)).filter((id) => !reusable.has(id));
+        if (runs.length === 0) throw new Error(`try ${index + 1} would reuse every eval, so no frame could show it in progress`);
         const frames = join(work, `loop-${index + 1}`);
         mkdirSync(frames);
         const started = run(candidate.cli, ["--repo", fixture.repo, "--state-dir", fixture.state, "verify", "--all", "--json"], { env: { ...env } });
@@ -497,7 +517,9 @@ function releases(): string[] {
 }
 
 /** TOML for one 0.7–0.8 `artifactize.json`: its name and evals. A mount's alias in an
- * instruction becomes a reference to the Artifact it mounted. */
+ * instruction becomes a reference to the Artifact it mounted, written as `{name}`, the
+ * reference of the pre-0.27 declarations this tree is still in: `config migrate` at the end
+ * of checkout() turns each into an `@{artf name}` slot, so the relation is kept. */
 function convertJson(text: string): string {
   const old = JSON.parse(text) as {
     name: string; mounts?: Record<string, string>;
@@ -558,7 +580,8 @@ function checkout(ref: string, tree: string, state: string, cli: string, env: No
     });
     if (converted !== text) writeFileSync(file, converted);
   }
-  // 0.17–0.18 allowed `space::name`; a name is one identifier now, `space-name`.
+  // 0.17–0.18 allowed `space::name`; a name is one identifier now, `space-name`. References
+  // keep the pre-0.27 `{name}` form here, for `config migrate` below.
   for (const file of files(tree, (name) => name.endsWith(".artf"))) {
     const text = readFileSync(file, "utf8");
     const spaced = /^(name = ")([^"]*)"/gm;
@@ -617,19 +640,21 @@ async function graphGrowth(candidate: Candidate, work: string): Promise<Recordin
     mkdirSync(fixture.repo, { recursive: true });
     git(fixture, fixture.repo, "init", "-q", "--initial-branch=main", fixture.repo);
     const commit = (step: { ref: string; caption: string }) => {
-      checkout(step.ref, fixture.repo, fixture.state, candidate.cli, environment(fixture));
+      checkout(step.ref, fixture.repo, fixture.state, candidate.cli, releaseEnvironment(fixture));
       git(fixture, fixture.repo, "add", "-A");
       git(fixture, fixture.repo, "commit", "-q", "--allow-empty", "-m", step.caption);
     };
     commit(steps[0]);
     // The general capture fixture supplies a placeholder key to suppress onboarding.
     // This demo opens Current with no provider or agent ready, so use real onboarding.
-    const env = { ...environment(fixture), GEMINI_API_KEY: undefined, ARTIFACTIZE_GEMINI_BASE_URL: undefined };
+    const env = { ...releaseEnvironment(fixture), GEMINI_API_KEY: undefined, ARTIFACTIZE_GEMINI_BASE_URL: undefined };
     const session = await launchCapture(scope, candidate.app, ["graph", "--repo", fixture.repo, "--state-dir", fixture.state, "--reviewer", "alice"], env, WIDTH, HEIGHT, WAIT, (close) => { stop = close; });
     const { browser } = session;
     stop = session.stop;
     let at = { x: 0, y: 0 };
     const settings = new Settings(browser);
+    // Onboarding opens Settings on Agents over the launch's graph whichever of the two comes
+    // first: the launch's own graph never closes it (J-ONBOARD), so it is there to close.
     await settings.until((shown) => shown.tabs.some((tab) => tab.name === "Agents" && tab.selected), "Settings opened on Agents for a provider-less launch", WAIT);
     await settings.close("Close");
     const chat = new Chat(browser);
@@ -670,7 +695,7 @@ async function graphGrowth(candidate: Candidate, work: string): Promise<Recordin
       // The graph drawn is this release's only once these are exactly its own, never the
       // previous one's.
       const graph = JSON.parse(run(candidate.cli, ["--repo", fixture.repo, "--state-dir", fixture.state, "config", "graph", "--json"],
-        { env: environment(fixture) })) as { artifacts: Record<string, unknown>; relations: { source: string; target: string; kind: string }[] };
+        { env: releaseEnvironment(fixture) })) as { artifacts: Record<string, unknown>; relations: { source: string; target: string; kind: string }[] };
       const names = new Set(Object.keys(graph.artifacts));
       // Where each Artifact is drawn: one copy inside each whole that names it as a part, its key
       // the path of wholes down to it, and once at the top for an Artifact that is no part. A part
@@ -743,7 +768,8 @@ async function graphGrowth(candidate: Candidate, work: string): Promise<Recordin
         const before = shown();
         setTimeout(() => done(before !== null && before === shown()), 300);
       }, CHAT_MAIN, expected), { timeout: WAIT, timeoutMsg: `${step.caption}'s whole graph is in view` });
-      at = await corner(browser, ".current .canvas");
+      // The Current's scan status stays readable above each release's caption.
+      at = await corner(browser, ".current .canvas", `${CHAT_MAIN} .status-line`);
       const file = join(frames, `${step.caption}.png`);
       await writeFrame(browser, file);
       segments.push({ frames: [{ file, at: 0 }], speed: 1, caption: step.caption, hold: GIF.step });

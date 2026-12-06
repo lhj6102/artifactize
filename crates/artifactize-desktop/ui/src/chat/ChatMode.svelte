@@ -35,7 +35,7 @@
   import Reference from "../shell/Reference.svelte";
   import { composing } from "../shell/keys";
   import { targetSummary } from "./model-providers";
-  import { commandText, cost, suggestCommands, tokens } from "./agent-commands";
+  import { commandText, suggestCommands } from "./agent-commands";
   import { IMAGE_TYPES, link, pickable, readFile } from "./attachments";
   import { mentionAt, mentionIcon, mentionName, sameMention, withMention } from "./mentions";
   import { activity, taskStatus } from "./tool-line";
@@ -53,6 +53,7 @@
   import ChangesPanel from "./ChangesPanel.svelte";
   import GraphStage from "../monitor/GraphStage.svelte";
   import ScanState from "./ScanState.svelte";
+  import UsageGauge from "./UsageGauge.svelte";
 
   const app = getAppState();
   const { current, chat: c } = app;
@@ -872,27 +873,7 @@
         {/if}
         <span class="spacer"></span>
         {#if agent.usage && current.target?.engine === "acp"}
-          {@const usage = agent.usage}
-          {@const share = Math.min(1, usage.used / usage.size)}
-          {@const spent = usage.cost?.amount != null ? cost(usage.cost.amount, usage.cost.currency) : null}
-          <!-- The context the session uses, as its agent reports it (J-CHAT-USAGE). -->
-          <span
-            class="usage"
-            class:high={share >= 0.8}
-            role="meter"
-            aria-label="Context used"
-            aria-valuemin={0}
-            aria-valuemax={100}
-            aria-valuenow={Math.round(share * 100)}
-            aria-valuetext={`${tokens(usage.used)} of ${tokens(usage.size)} tokens${spent ? `, ${spent}` : ""}`}
-          >
-            <svg class="ring" viewBox="0 0 16 16" aria-hidden="true">
-              <circle cx="8" cy="8" r="6" pathLength="100" />
-              <circle class="used" cx="8" cy="8" r="6" pathLength="100" stroke-dasharray={`${share * 100} 100`} />
-            </svg>
-            <span>{Math.round(share * 100)}%</span>
-            {#if spent}<span class="spent">{spent}</span>{/if}
-          </span>
+          <UsageGauge session={current.id} usage={agent.usage} />
         {/if}
         {#if stopping}
           <span class="stopping" role="status"><span class="tone-running"><Icon name="running" /></span>Stopping…</span>
@@ -2032,13 +2013,6 @@
   .mention-icon.quiet { color: var(--ink-3); }
   /* A Run's verdict word, in its colour as its reference has it (D-CHAT-5). */
   .mention-verdict { font-size: var(--text-small); font-weight: inherit; white-space: nowrap; }
-  /* The context gauge: a ring filled as the context fills, its share and the cost beside it. */
-  .usage { display: inline-flex; align-items: center; gap: 4px; color: var(--ink-2); font-size: var(--text-small); font-variant-numeric: tabular-nums; }
-  .ring { width: 14px; height: 14px; transform: rotate(-90deg); }
-  .ring circle { fill: none; stroke: var(--line-group); stroke-width: 2.5; }
-  .ring .used { stroke: var(--ink-2); }
-  .usage.high .ring .used { stroke: var(--yellow); }
-  .spent { color: var(--ink-2); }
   .rejected, .stopping { display: flex; align-items: center; gap: 8px; font-size: var(--text-small); }
   .rejected { margin: 0 0 6px; }
   .rejected .failed { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }

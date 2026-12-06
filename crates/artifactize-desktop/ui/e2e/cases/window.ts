@@ -265,12 +265,11 @@ export const scenarios: Scenario[] = [
       assert.equal((await app.pane.branch(original)).starred, true, "Verify still shows the old saved star");
       addWorktree(fixture, "refreshed-worktree");
       await app.command("Refresh");
-      let refreshed = await app.pane.branches();
-      await app.until(async () => {
-        refreshed = await app.pane.branches();
-        return refreshed.some((branch) => branch.name === original && !branch.starred);
-      }, "the manual Refresh reloads the persisted branch stars");
-      assert.ok(refreshed.some((branch) => branch.name === added), "the refreshed branch list shows the worktree added on disk");
+      await app.until(async () => (await app.pane.branches()).some((branch) => branch.name === original && !branch.starred),
+        "the manual Refresh reloads the persisted branch stars");
+      // The rescan may land after the stars reload, so the list is awaited rather than read once.
+      await app.until(async () => (await app.pane.branches()).some((branch) => branch.name === added),
+        "the refreshed branch list shows the worktree added on disk");
       assert.equal(await app.graph.title(), run, "Refresh keeps the Run selected");
       // The same command while Review is in front still reloads the saved state.
       await app.pane.star(original);

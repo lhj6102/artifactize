@@ -873,6 +873,7 @@ impl Receipts {
     /// names that remote session of its target agent: the commands, the context usage and a
     /// title; options and modes go to the running turn's view of them, or else to the options
     /// kept between turns. `fresh` marks a remote session just started, whose usage starts over.
+    /// A usage report also adds what it cost to the usage sums (CC-USAGE).
     /// Returns whether anything changed.
     pub(crate) async fn record_agent_state(
         &self,
@@ -883,6 +884,7 @@ impl Receipts {
     ) -> Result<bool, String> {
         let id = id.clone();
         let remote = remote.to_owned();
+        let day = super::usage::Day::today();
         self.call(move |db| {
             let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let mut session = saved_chat(&transaction, &id)?;
@@ -899,11 +901,13 @@ impl Receipts {
             let before = (session.agent_state.clone(), session.title.clone());
             if fresh {
                 session.agent_state.usage = None;
+                session.agent_state.counted = None;
             }
             if let Some(commands) = reported.commands.clone() {
                 session.agent_state.commands = commands;
             }
             if let Some(usage) = reported.usage.clone() {
+                count_usage(&transaction, &mut session, &usage, day)?;
                 session.agent_state.usage = Some(usage);
             }
             if let Some(title) = &reported.title {
@@ -1059,6 +1063,33 @@ impl Receipts {
                 Ok(updated != 0)
             })
             .await
+    }
+
+    /// Whether a permission of the turn this owner runs still waits for the person's choice. A
+    /// plain read without the write lock: a turn checks it before paying to revalidate its
+    /// agent for the reply.
+    pub(crate) async fn chat_permission_waits(
+        &self,
+        session_id: &SessionId,
+        owner_token: &str,
+        permission_id: &str,
+    ) -> Result<bool, String> {
+        let session_id = session_id.clone();
+        let owner_token = owner_token.to_owned();
+        let permission_id = permission_id.to_owned();
+        Ok(read(self, move |db| {
+            let status: Option<String> = db
+                .query_row(
+                    "SELECT status FROM chat_pending_permissions \
+                     WHERE session_id=?1 AND owner_token=?2 AND permission_id=?3",
+                    params![session_id, owner_token, permission_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(status.as_deref() == Some("PENDING"))
+        })
+        .await?
+        .unwrap_or(false))
     }
 
     /// Deliver the person's choice to the agent: claim it (`SELECTED -> DELIVERING`) against the
@@ -1459,6 +1490,37 @@ impl Receipts {
             })
             .await
     }
+}
+
+/// Count one usage report of `session`'s agent into the usage sums on `day`: the rise of its
+/// running cost since the cost counted last, or a row without cost when it names none.
+fn count_usage(
+    db: &Connection,
+    session: &mut Session,
+    usage: &crate::acp::ContextUsage,
+    day: super::usage::Day,
+) -> Result<(), Error> {
+    let Some(binding) = &session.acp_binding else {
+        return Ok(());
+    };
+    let spent = usage
+        .cost
+        .as_ref()
+        .map(|cost| super::usage::rise(session.agent_state.counted.as_ref(), cost));
+    super::usage::record(
+        db,
+        &super::usage::Report {
+            day,
+            session: &session.id,
+            agent: binding.agent_id.as_str(),
+            project: &super::usage::Project::of(session)?,
+            spent,
+        },
+    )?;
+    if let Some(cost) = &usage.cost {
+        session.agent_state.counted = Some(cost.clone());
+    }
+    Ok(())
 }
 
 fn saved_chat(db: &Connection, id: &SessionId) -> Result<Session, Error> {

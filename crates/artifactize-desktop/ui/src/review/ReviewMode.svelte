@@ -227,9 +227,7 @@
   function goBack() {
     const target = review?.view?.target;
     if (!target) return;
-    const eval_ = target.node;
-    const artifact = eval_.startsWith("e:") ? `a:${eval_.slice(2).split("/")[0]}` : eval_;
-    app.showRun(target.run, artifact, eval_);
+    app.showRun(target.run, target.artifact, target.node);
   }
 
   /** Move focus to the list or the main area; the Pane shows first when it is hidden. */
