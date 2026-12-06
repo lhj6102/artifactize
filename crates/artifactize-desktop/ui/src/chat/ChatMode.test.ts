@@ -6,6 +6,7 @@ import { emit } from "@tauri-apps/api/event";
 import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/svelte";
 import { afterEach, beforeAll, expect, it, vi } from "vitest";
 import { tick } from "svelte";
+import { events } from "../ipc/client";
 import type {
   ChatAgentAvailability,
   ChatAgentCatalogEntry,
@@ -316,6 +317,26 @@ function show() {
   hosted.app.mode = "chat";
   return hosted;
 }
+
+it("reads the first reply written after Send’s snapshot but before the window is listening", async () => {
+  let listening!: (stop: () => void) => void;
+  const register = vi.spyOn(events.sessionChanged, "listen").mockReturnValueOnce(new Promise((resolve) => { listening = resolve; }));
+  const { calls, state } = backend();
+  show();
+  await fireEvent.click(await screen.findByRole("button", { name: /Fix checkout rounding/ }));
+  const composer = await screen.findByLabelText<HTMLTextAreaElement>("Message");
+  await fireEvent.input(composer, { target: { value: "Keep working." } });
+  await fireEvent.keyDown(composer, { key: "Enter" });
+  await waitFor(() => expect(calls.filter(({ cmd }) => cmd === "chat_open")).toHaveLength(2));
+  await screen.findByRole("button", { name: "Stop (Esc)" });
+  expect(register).toHaveBeenCalledOnce();
+
+  // The agent is held after its first chunk. There is no later update to make the view catch up.
+  state.turns = [{ attachments: [], user: "Keep working.", blocks: [{ kind: "text", text: "First reply before listening." }], state: { kind: "running" } }];
+  listening(() => {});
+  await within(screen.getByRole("log", { name: "Conversation" })).findByText("First reply before listening.");
+  expect(screen.getByRole("button", { name: "Stop (Esc)" })).toBeTruthy();
+});
 
 it("lists sessions by project, sends a message and shows the turn as the library streams it", async () => {
   const { calls, state } = backend();

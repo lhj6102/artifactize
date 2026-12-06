@@ -16,7 +16,8 @@ describe("subscribe", () => {
       return registration;
     };
     const seen: number[] = [];
-    const stop = subscribe(listen, (payload) => seen.push(payload));
+    let ready = false;
+    const stop = subscribe(listen, (payload) => seen.push(payload), () => { ready = true; });
     stop();
     registered();
     // subscribe() registered its continuation first, so removal completes before this await.
@@ -24,6 +25,7 @@ describe("subscribe", () => {
     deliver({ payload: 1 });
     expect(removed).toBe(1);
     expect(seen).toEqual([]);
+    expect(ready).toBe(false);
   });
 
   it("delivers payloads until stopped", async () => {
