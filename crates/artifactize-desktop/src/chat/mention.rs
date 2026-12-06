@@ -483,7 +483,7 @@ async fn resolve(
         }
         ChatMention::Run { id } => {
             let id = id.into_inner();
-            let reference = runs::reference(state, &id)
+            let evidence = runs::evidence(state, &id)
                 .await
                 .map_err(|error| Failure::Missing(format!("Run {id} cannot be read: {error}")))?;
             let defined = {
@@ -494,7 +494,7 @@ async fn resolve(
             };
             Ok(embedded(
                 format!("{RUN_LINK}{id}"),
-                run_text(&reference, defined.as_ref()),
+                run_text(&evidence, defined.as_ref()),
             ))
         }
     }
@@ -572,7 +572,7 @@ async fn latest_run(state: &Path, worktree: &Path) -> Option<runs::Reference> {
 }
 
 /// A Run's state as the library names it: `GREEN`, `WAITING_HUMAN`, ….
-fn state_word(state: runs::State) -> String {
+pub(super) fn state_word(state: runs::State) -> String {
     serde_json::to_value(state)
         .ok()
         .and_then(|value| value.as_str().map(str::to_uppercase))
@@ -651,9 +651,11 @@ fn artifact_text(
     text
 }
 
-/// What an embedded Run says: its verdict and the evals that failed or wait for a person, each
-/// with where its Artifact is defined when this checkout declares it.
-fn run_text(reference: &runs::Reference, current: Option<&Current>) -> String {
+/// What an embedded Run says: its verdict, the evals that failed or wait for a person, each
+/// with where its Artifact is defined when this checkout declares it, how many of its results
+/// were reused, and the Human sign-offs it holds, by whom (J-CHAT-COMMIT cites the same).
+fn run_text(evidence: &runs::Evidence, current: Option<&Current>) -> String {
+    let reference = &evidence.reference;
     let named = |eval: &artifactize_core::types::EvalId| {
         let defined = eval
             .as_str()
@@ -667,13 +669,21 @@ fn run_text(reference: &runs::Reference, current: Option<&Current>) -> String {
     };
     let failing: Vec<_> = reference.failed.iter().map(named).collect();
     let waiting: Vec<_> = reference.waiting.iter().map(named).collect();
+    let signed: Vec<_> = evidence
+        .signed_off
+        .iter()
+        .map(|signoff| format!("- {}", super::commit::signed_off_text(signoff)))
+        .collect();
     format!(
-        "Artifactize Run {}: {}.\nThe Artifactize MCP server reads it with resources/read: {RUN_LINK}{}\n{}{}",
+        "Artifactize Run {}: {}.\nThe Artifactize MCP server reads it with resources/read: {RUN_LINK}{}\n{}{}Reused results: {} of {} evals.\n{}",
         reference.run,
         state_word(reference.state),
         reference.run,
         listed("Failing evals", &failing),
         listed("Waiting for a person", &waiting),
+        evidence.reused,
+        evidence.evals,
+        listed("Signed off by people", &signed),
     )
 }
 
@@ -789,12 +799,17 @@ mod tests {
         );
     }
 
-    fn run(state: runs::State, failed: &[&str], waiting: &[&str]) -> runs::Reference {
-        runs::Reference {
-            run: "run-7".parse().unwrap(),
-            state,
-            failed: failed.iter().map(|eval| eval.parse().unwrap()).collect(),
-            waiting: waiting.iter().map(|eval| eval.parse().unwrap()).collect(),
+    fn run(state: runs::State, failed: &[&str], waiting: &[&str]) -> runs::Evidence {
+        runs::Evidence {
+            reference: runs::Reference {
+                run: "run-7".parse().unwrap(),
+                state,
+                failed: failed.iter().map(|eval| eval.parse().unwrap()).collect(),
+                waiting: waiting.iter().map(|eval| eval.parse().unwrap()).collect(),
+            },
+            evals: 3,
+            reused: 1,
+            signed_off: Vec::new(),
         }
     }
 
@@ -809,11 +824,20 @@ mod tests {
             "Artifactize Run run-7: RED.\n\
              The Artifactize MCP server reads it with resources/read: artifactize:run/run-7\n\
              Failing evals:\n- ship/check\n\
-             Waiting for a person:\n- release/signoff\n"
+             Waiting for a person:\n- release/signoff\n\
+             Reused results: 1 of 3 evals.\n\
+             Signed off by people: none.\n"
         );
-        let waiting = run_text(&run(runs::State::WaitingHuman, &[], &[]), None);
+        let mut signed = run(runs::State::WaitingHuman, &[], &[]);
+        signed.signed_off.push(runs::SignedOff {
+            eval: "release/notes".parse().unwrap(),
+            reviewer: Some("bob".parse().unwrap()),
+            verdict: runs::SignoffVerdict::Green,
+        });
+        let waiting = run_text(&signed, None);
         assert!(waiting.starts_with("Artifactize Run run-7: WAITING_HUMAN.\n"));
-        assert!(waiting.ends_with("Failing evals: none.\nWaiting for a person: none.\n"));
+        assert!(waiting.contains("Failing evals: none.\nWaiting for a person: none.\n"));
+        assert!(waiting.ends_with("Signed off by people:\n- release/notes by bob (GREEN)\n"));
     }
 
     fn file(uri: &str, label: Option<&str>) -> client::ContentBlock {

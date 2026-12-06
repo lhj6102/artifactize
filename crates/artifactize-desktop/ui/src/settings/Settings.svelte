@@ -116,6 +116,8 @@
 </div>
 
 <style>
+  /* The dialog around it keeps one size, 900 × 640px, on every tab and in every state (D-SET-1):
+     App.svelte opens it as `.dialog.settings-dialog`, which app.css sizes; this fills it. */
   .settings {
     display: flex;
     flex: 1;

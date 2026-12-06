@@ -47,6 +47,12 @@ pub fn checked_out_branch(path: &Path) -> Option<String> {
     })
 }
 
+/// Whether the Git checkout at `path` has a remote to push to; a folder outside Git has none.
+/// It only reads the repository's configuration.
+pub fn has_remote(path: &Path) -> bool {
+    git(path, &["remote"]).is_some_and(|output| !output.trim_ascii().is_empty())
+}
+
 /// Missing paths and non-Git workspaces have no inferred Git identity.
 pub fn identify(path: &Path) -> Identity {
     let common_dir = git_path(path, "--git-common-dir");
