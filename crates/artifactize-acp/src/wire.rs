@@ -114,12 +114,15 @@ pub const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(15);
 pub const SESSION_OPEN_TIMEOUT: Duration = Duration::from_secs(30);
 /// Timeout for `session/set_config_option` and legacy model/mode setters.
 pub const CONFIG_TIMEOUT: Duration = Duration::from_secs(10);
-/// Grace window to drain stdout after sending `session/cancel` before terminating the child.
+/// How long a stopped prompt may stay silent before Stop settles without its end; each final
+/// update the agent sends restarts it.
 pub const PROMPT_CANCEL_GRACE: Duration = Duration::from_secs(2);
 /// A person may need to confirm the account in a browser while the agent signs in.
 pub const AUTHENTICATE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// At most this many sign-in methods of one agent are kept.
 const MAX_AUTH_METHODS: usize = 16;
+/// At most this many final updates of a stopped prompt are kept before Stop settles.
+const CANCEL_DRAIN_UPDATES: usize = 256;
 /// Best-effort write timeout for the `session/cancel` notification itself.
 const CANCEL_WRITE_GRACE: Duration = Duration::from_millis(250);
 /// Maximum size of one JSON-RPC line on ACP stdio.
@@ -1687,15 +1690,17 @@ impl Connection {
         mut update: impl FnMut(SessionEvent),
     ) {
         self.clear_active_prompt();
-        // Bound how long we wait for another frame, not an answer to a frame we
-        // already received. A slow authority recheck must not drop that answer.
-        let deadline = tokio::time::Instant::now() + PROMPT_CANCEL_GRACE;
-        loop {
+        // The grace bounds how long the agent stays silent, not how long the caller takes to
+        // keep what it sent: each final update restarts it, so a busy daemon recording one
+        // update does not cut off the next one the agent has already written. A slow
+        // authority recheck must not drop an answer either. A count, not a clock, ends an
+        // agent that keeps streaming after Stop.
+        for _ in 0..CANCEL_DRAIN_UPDATES {
             match self
                 .next_prompt_frame_until(
                     prompt_request_id,
                     session_id,
-                    tokio::time::sleep_until(deadline),
+                    tokio::time::sleep(PROMPT_CANCEL_GRACE),
                 )
                 .await
             {

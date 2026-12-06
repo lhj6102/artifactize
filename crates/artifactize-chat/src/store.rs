@@ -20,7 +20,10 @@ mod receipts {
     }
 }
 
-const SCHEMA_VERSION: u32 = 3;
+const SCHEMA_VERSION: u32 = USAGE_SCHEMA;
+/// The first schema with what agents reported they cost (CC-USAGE). Schema 3 belongs to the MCP
+/// server backend, which is numbered before this change.
+const USAGE_SCHEMA: u32 = 4;
 
 /// The daemon runs all SQLite work on one dedicated thread. Its connection and any queued
 /// operation keep the state lease for their complete lifetime, even if the RPC is cancelled.
@@ -101,8 +104,7 @@ fn initialize(db: &mut Connection) -> Result<(), Error> {
              CREATE TABLE chat_direct_defaults(backend TEXT PRIMARY KEY, data TEXT NOT NULL);",
         )?;
     }
-    if version < 3 {
-        // What agents reported they cost (CC-USAGE).
+    if version < USAGE_SCHEMA {
         tx.execute_batch(usage::SCHEMA)?;
     }
     if version < SCHEMA_VERSION {
