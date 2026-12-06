@@ -4,8 +4,10 @@
   import Icon from "../shell/Icon.svelte";
   import type { Review } from "./review.svelte";
 
-  let { review, insert, ready, compact = false, limited = false }: {
+  let { review, insert, ready, compact = false, limited = false, shown = null }: {
     review: Review;
+    /** The points it lists, in order; by default all the draft's. */
+    shown?: ReviewPoint[] | null;
     insert: (text: string) => void;
     /** A issues field is there to take an Insert. */
     ready: boolean;
@@ -13,7 +15,8 @@
     limited?: boolean;
   } = $props();
 
-  const points = $derived(review.draft?.points ?? []);
+  const all = $derived(review.draft?.points ?? []);
+  const points = $derived(shown ?? all);
   const key = (point: ReviewPoint) => JSON.stringify([point.at, point.source, point.text]);
   const newest = $derived(review.latestPoint ? key(review.latestPoint) : null);
   const time = (at: string) => new Date(at).toTimeString().slice(0, 5);
@@ -26,7 +29,7 @@
 
 <ul class="points" class:compact class:limited aria-label="Points" {@attach follow}>
   {#each points as point, at (`${key(point)}:${at}`)}
-    <li class:newest={at === points.length - 1 && key(point) === newest}>
+    <li class:newest={point === all.at(-1) && key(point) === newest}>
       <span class="point"><Icon name="point" /></span>
       <span class="text">{point.text}</span>
       {#if !compact}
@@ -34,7 +37,7 @@
       {/if}
       <button class="button small quiet" disabled={!ready} onclick={() => insert(point.text)}>Insert</button>
       {#if !compact}
-        <button class="remove" aria-label="Remove point: {point.text}" onclick={() => void review.removePoint(point)}><Icon name="remove" /></button>
+        <button class="remove" aria-label="Remove point: {point.text}" title="Remove point" onclick={() => void review.removePoint(point)}><Icon name="remove" /></button>
       {/if}
     </li>
   {/each}
