@@ -1,5 +1,5 @@
 // A burst of change events costs at most two reads, and none while what they feed is hidden.
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { Coalesced } from "./coalesced";
 
 /** A read that ends when the test says so, counting how often it started. */
@@ -10,10 +10,7 @@ function gated() {
     started += 1;
     return new Promise<void>((done) => ends.push(done));
   };
-  const finish = async () => {
-    ends.shift()?.();
-    await new Promise((settle) => setTimeout(settle, 0));
-  };
+  const finish = () => ends.shift()?.();
   return { read, finish, started: () => started };
 }
 
@@ -23,9 +20,10 @@ describe("Coalesced", () => {
     const refresh = new Coalesced(reads.read);
     for (let event = 0; event < 50; event += 1) refresh.request();
     expect(reads.started()).toBe(1);
-    await reads.finish();
-    expect(reads.started()).toBe(2);
-    await reads.finish();
+    reads.finish();
+    await vi.waitFor(() => expect(reads.started()).toBe(2));
+    reads.finish();
+    await vi.waitFor(() => expect(refresh.reading).toBe(false));
     expect(reads.started()).toBe(2);
   });
 
@@ -39,7 +37,8 @@ describe("Coalesced", () => {
     refresh.showing();
     refresh.showing();
     expect(reads.started()).toBe(1);
-    await reads.finish();
+    reads.finish();
+    await vi.waitFor(() => expect(refresh.reading).toBe(false));
     expect(reads.started()).toBe(1);
   });
 
@@ -50,11 +49,13 @@ describe("Coalesced", () => {
     refresh.request();
     refresh.request();
     shown = false;
-    await reads.finish();
+    reads.finish();
+    await vi.waitFor(() => expect(refresh.reading).toBe(false));
     expect(reads.started()).toBe(1);
     shown = true;
     refresh.showing();
     expect(reads.started()).toBe(2);
-    await reads.finish();
+    reads.finish();
+    await vi.waitFor(() => expect(refresh.reading).toBe(false));
   });
 });

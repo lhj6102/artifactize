@@ -340,4 +340,4 @@ export class AppState {
 export const [getAppState, setAppState] = createContext<AppState>();
 
 /** Settings' tabs (J-SETTINGS). */
-export type SettingsTab = "agents" | "limits" | "notifications" | "remote";
+export type SettingsTab = "agents" | "mcp" | "limits" | "notifications" | "remote";
