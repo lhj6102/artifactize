@@ -315,7 +315,13 @@ async fn handle_client(
     .await?;
 
     let request: ClientFrame = tokio::select! {
-        _ = client_shutdown.cancelled() => return Ok(()),
+        _ = client_shutdown.cancelled() => {
+            // A welcomed client may already be sending its request. Answer it before closing,
+            // so it retries against the next engine instead of reading a reset connection:
+            // an unkeyed submission cannot tell a reset from a Run that was created.
+            let _ = write_bounded(&mut stream, &ServerFrame::ShuttingDown).await;
+            return Ok(());
+        }
         result = tokio::time::timeout(REQUEST_TIMEOUT, read_frame(&mut stream)) => result??,
     };
     let response = match request {
@@ -688,6 +694,11 @@ mod tests {
             .expect("hung client must not block engine shutdown")
             .unwrap()
             .unwrap();
+        let farewell: ServerFrame = read_frame(&mut hung).await.unwrap();
+        assert!(
+            matches!(farewell, ServerFrame::ShuttingDown),
+            "a welcomed client is told the engine stopped, never left with a bare close: {farewell:?}"
+        );
         drop(hung);
     }
 
