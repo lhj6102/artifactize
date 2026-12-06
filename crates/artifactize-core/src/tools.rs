@@ -16,6 +16,7 @@ use std::{
     collections::BTreeMap,
     ffi::OsString,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use serde::Serialize;
@@ -115,6 +116,7 @@ pub struct Registry<'a> {
     scope: Scope<'a>,
     tools: BTreeMap<crate::config::ToolName, RegisteredTool<'a>>,
     sessions: Option<&'a sessions::Sessions>,
+    caller_env: Option<Arc<BTreeMap<OsString, OsString>>>,
 }
 
 impl<'a> Registry<'a> {
@@ -199,6 +201,7 @@ impl<'a> Registry<'a> {
             scope,
             tools,
             sessions: None,
+            caller_env: None,
         })
     }
 
@@ -206,12 +209,23 @@ impl<'a> Registry<'a> {
         &'b self,
         sessions: &'b sessions::Sessions,
     ) -> Result<Registry<'b>, String> {
-        Registry::with_scope(self.config, self.scope.clone())
-            .map(|registry| registry.with_sessions(sessions))
+        Registry::with_scope(self.config, self.scope.clone()).map(|registry| {
+            registry
+                .with_sessions(sessions)
+                .with_caller_env(self.caller_env.clone())
+        })
     }
 
     pub fn with_sessions(mut self, sessions: &'a sessions::Sessions) -> Self {
         self.sessions = Some(sessions);
+        self
+    }
+
+    pub(crate) fn with_caller_env(
+        mut self,
+        caller_env: Option<Arc<BTreeMap<OsString, OsString>>>,
+    ) -> Self {
+        self.caller_env = caller_env;
         self
     }
 
@@ -332,9 +346,12 @@ impl<'a> Registry<'a> {
                 if let Some(fixed_args) = &tool_declaration.args {
                     let owner = scope::tool_id(&tool.definition.artifact_id);
                     // An Agent's help program gets only the explicit standalone variables.
-                    let launcher = crate::process::Launcher {
-                        env: artifactize_tools::launch::passed_environment(),
-                    };
+                    let env = self
+                        .caller_env
+                        .as_deref()
+                        .map(crate::platform::environment::for_command_from)
+                        .unwrap_or_else(artifactize_tools::launch::passed_environment);
+                    let launcher = crate::process::Launcher { env };
                     let scope = self.scope.tool_scope();
                     let context = builtin::Context {
                         root: &self.config.root,
@@ -398,6 +415,7 @@ impl<'a> Registry<'a> {
         } else {
             tokio::runtime::Handle::current()
         };
+        let caller_env = self.caller_env.clone();
         crate::task::joined(
             executor
                 .spawn(async move {
@@ -408,6 +426,7 @@ impl<'a> Registry<'a> {
                         &output_root,
                         cancellation,
                         environment,
+                        caller_env.as_deref(),
                         cleanup,
                     )
                     .await
@@ -557,6 +576,10 @@ fn preflight_executable(
         })
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "invocation, arguments, workspace/output roots, cancellation, session handle, caller environment and cleanup"
+)]
 async fn invoke(
     invocation: Invocation,
     args: Value,
@@ -564,6 +587,7 @@ async fn invoke(
     output_root: &Path,
     cancellation: CancellationToken,
     environment: Option<sessions::ownership::Call>,
+    caller_env: Option<&BTreeMap<OsString, OsString>>,
     cleanup: impl FnOnce(crate::platform::PrivateTempDir) -> std::io::Result<()>,
 ) -> ToolResult {
     let run = || {
@@ -582,9 +606,15 @@ async fn invoke(
         timeout_ms,
     } = invocation;
     let result = async {
-        let mut command =
-            runtime::Command::prepare(program, argv, workspace, directory.path(), Some(timeout_ms))
-                .map_err(|_| "Agent tool preparation failed.")?;
+        let mut command = runtime::Command::prepare_with_env(
+            program,
+            argv,
+            workspace,
+            directory.path(),
+            Some(timeout_ms),
+            caller_env,
+        )
+        .map_err(|_| "Agent tool preparation failed.")?;
         command.cwd = cwd;
         if let Some(environment) = &environment {
             command.inherit_session(&environment.environment);

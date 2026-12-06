@@ -250,21 +250,37 @@ fn read_config(state: &Path) -> Result<Option<Config>, String> {
 /// Resolve the remote from the environment and `$STATE/remote.json` without network access.
 /// `None` means no remote is configured or `ARTIFACTIZE_REMOTE=off`.
 pub fn remote(state: Option<&Path>, repo: Option<&Path>) -> Result<Option<Remote>, String> {
+    remote_with_env(state, repo, None)
+}
+
+/// Resolve the remote using a captured caller environment when present (used by the Verify
+/// engine daemon so concurrent Runs keep their submitters' remote settings).
+pub(crate) fn remote_with_env(
+    state: Option<&Path>,
+    repo: Option<&Path>,
+    caller_env: Option<&std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>>,
+) -> Result<Option<Remote>, String> {
+    let env_var = |name: &str| match caller_env {
+        Some(env) => {
+            crate::platform::environment::lookup_text(env, name).filter(|value| !value.is_empty())
+        }
+        None => variable(name),
+    };
     let state_dir = crate::store::state_dir(state)?;
     let config = read_config(&state_dir)?;
-    let url = match (variable("ARTIFACTIZE_REMOTE"), &config) {
+    let url = match (env_var("ARTIFACTIZE_REMOTE"), &config) {
         (Some(url), _) if url == "off" => return Ok(None),
         (Some(url), _) => url,
         (None, Some(config)) => config.url.clone(),
         (None, None) => return Ok(None),
     };
     let url = parse_url(&url)?;
-    let share = match variable("ARTIFACTIZE_REMOTE_SHARE") {
+    let share = match env_var("ARTIFACTIZE_REMOTE_SHARE") {
         Some(share) => serde_json::from_value(serde_json::Value::String(share))
             .map_err(|_| "ARTIFACTIZE_REMOTE_SHARE must be summary or full.".to_owned())?,
         None => config.map(|config| config.share).unwrap_or_default(),
     };
-    let token = if let Some(token) = variable("ARTIFACTIZE_REMOTE_TOKEN") {
+    let token = if let Some(token) = env_var("ARTIFACTIZE_REMOTE_TOKEN") {
         Credential::Environment(
             token
                 .try_into()

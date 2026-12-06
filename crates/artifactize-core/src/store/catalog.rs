@@ -156,10 +156,10 @@ pub async fn read_open_run_ids(state: &Path) -> Result<Vec<crate::types::RunId>,
                 return Ok(Vec::new());
             }
             let mut query = transaction.prepare(
-                "SELECT id FROM runs WHERE CASE WHEN json_valid(data) THEN json_extract(data,'$.status') IN (?1,?2) ELSE 0 END",
+                "SELECT id FROM runs WHERE status IN ('RUNNING','WAITING_HUMAN') AND CASE WHEN json_valid(data) THEN json_extract(data,'$.status') IN ('RUNNING','WAITING_HUMAN') ELSE 0 END",
             )?;
             let ids = query
-                .query_map([RunStatus::Running, RunStatus::WaitingHuman], |row| row.get(0))?
+                .query_map([], |row| row.get(0))?
                 .collect::<Result<Vec<_>, _>>()?;
             Ok::<_, Error>(ids)
         })

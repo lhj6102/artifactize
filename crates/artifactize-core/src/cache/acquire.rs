@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ffi::OsString,
     path::Path,
     sync::Arc,
 };
@@ -201,6 +202,7 @@ impl Inputs {
         output_root: &Path,
         parallelism: &Parallelism,
         cancellation: CancellationToken,
+        caller_env: Option<Arc<BTreeMap<OsString, OsString>>>,
     ) -> Result<BTreeMap<ArtifactName, PreparedFingerprint>, String> {
         // Missing targets are per-eval errors. The Broker revalidates and reports the
         // affected requests; other evals still prepare their keys.
@@ -213,6 +215,7 @@ impl Inputs {
             output_root,
             parallelism,
             cancellation,
+            caller_env,
             |id, fingerprint| {
                 fingerprints.insert(id.clone(), fingerprint);
             },
@@ -236,6 +239,7 @@ impl Inputs {
             output_root,
             parallelism,
             cancellation,
+            None,
             ready,
         )
         .await
@@ -253,6 +257,25 @@ pub async fn prepare<'a>(
     parallelism: &Parallelism,
     cancellation: CancellationToken,
 ) -> Result<BTreeMap<&'a ArtifactName, PreparedFingerprint>, String> {
+    prepare_with_env(
+        config,
+        artifacts,
+        output_root,
+        parallelism,
+        cancellation,
+        None,
+    )
+    .await
+}
+
+async fn prepare_with_env<'a>(
+    config: &RepoConfig,
+    artifacts: impl IntoIterator<Item = &'a ArtifactName>,
+    output_root: &Path,
+    parallelism: &Parallelism,
+    cancellation: CancellationToken,
+    caller_env: Option<Arc<BTreeMap<OsString, OsString>>>,
+) -> Result<BTreeMap<&'a ArtifactName, PreparedFingerprint>, String> {
     let artifacts = artifacts.into_iter().collect::<Vec<_>>();
     for id in &artifacts {
         let artifact = config
@@ -268,6 +291,7 @@ pub async fn prepare<'a>(
         output_root,
         parallelism,
         cancellation,
+        caller_env,
         |id, fingerprint| {
             prepared.insert(id, fingerprint);
         },
@@ -282,6 +306,7 @@ async fn acquire_each<'a>(
     output_root: &Path,
     parallelism: &Parallelism,
     cancellation: CancellationToken,
+    caller_env: Option<Arc<BTreeMap<OsString, OsString>>>,
     mut ready: impl FnMut(&'a ArtifactName, PreparedFingerprint),
 ) -> Result<(), String> {
     let config = source.config();
@@ -298,10 +323,11 @@ async fn acquire_each<'a>(
         let id = ids[index];
         let token = &tokens[index];
         let batch = &batch;
+        let caller_env = caller_env.clone();
         async move {
             let result = match parallelism.slots.acquire().await {
                 Ok(_slot) if !token.is_cancelled() => {
-                    compute(source, id, output_root, batch, token.clone()).await
+                    compute(source, id, output_root, batch, token.clone(), caller_env).await
                 }
                 _ => Err(process::Error::Cancelled.to_string()),
             };
@@ -354,13 +380,25 @@ pub async fn recheck(
     parallelism: &Parallelism,
     cancellation: CancellationToken,
 ) -> Result<Option<crate::types::ReuseKey>, String> {
+    recheck_with_env(config, eval, output_root, parallelism, cancellation, None).await
+}
+
+pub(crate) async fn recheck_with_env(
+    config: &RepoConfig,
+    eval: &Eval,
+    output_root: &Path,
+    parallelism: &Parallelism,
+    cancellation: CancellationToken,
+    caller_env: Option<Arc<BTreeMap<OsString, OsString>>>,
+) -> Result<Option<crate::types::ReuseKey>, String> {
     validate_file_inputs(config, eval)?;
-    let fingerprints = prepare(
+    let fingerprints = prepare_with_env(
         config,
         dependencies(config, eval),
         output_root,
         parallelism,
         cancellation,
+        caller_env,
     )
     .await?;
     validate_file_inputs(config, eval)?;
@@ -377,7 +415,26 @@ pub(crate) async fn recheck_observations(
     parallelism: &Parallelism,
     cancellation: CancellationToken,
 ) -> Result<bool, String> {
-    let current = prepare(config, expected.keys(), output, parallelism, cancellation).await?;
+    recheck_observations_with_env(config, expected, output, parallelism, cancellation, None).await
+}
+
+pub(crate) async fn recheck_observations_with_env(
+    config: &RepoConfig,
+    expected: &BTreeMap<ArtifactName, crate::types::Fingerprint>,
+    output: &Path,
+    parallelism: &Parallelism,
+    cancellation: CancellationToken,
+    caller_env: Option<Arc<BTreeMap<OsString, OsString>>>,
+) -> Result<bool, String> {
+    let current = prepare_with_env(
+        config,
+        expected.keys(),
+        output,
+        parallelism,
+        cancellation,
+        caller_env,
+    )
+    .await?;
     Ok(expected.iter().all(|(name, value)| {
         current
             .get(name)
@@ -399,6 +456,7 @@ async fn compute(
     output_root: &Path,
     batch: &Batch,
     cancellation: CancellationToken,
+    caller_env: Option<Arc<BTreeMap<OsString, OsString>>>,
 ) -> Result<PreparedFingerprint, String> {
     let config = source.config();
     scope::validate_file_target(&config.root, &config.artifacts[id])
@@ -415,7 +473,7 @@ async fn compute(
                 .map_err(|error| format!("Artifactsum for Artifact {id} failed: {error}"))
         }
         Some(Fingerprint::Script { .. }) => Ok(PreparedFingerprint {
-            value: script(source, id, output_root, batch, cancellation)
+            value: script(source, id, output_root, batch, cancellation, caller_env)
                 .await
                 .map_err(|error| format!("Fingerprint script for Artifact {id} failed: {error}"))?,
             manifest: None,
@@ -479,6 +537,7 @@ async fn script(
     output_root: &Path,
     batch: &Batch,
     cancellation: CancellationToken,
+    caller_env: Option<Arc<BTreeMap<OsString, OsString>>>,
 ) -> Result<crate::types::Fingerprint, String> {
     if cancellation.is_cancelled() {
         return Err(process::Error::Cancelled.to_string());
@@ -498,13 +557,16 @@ async fn script(
         .await?;
     let command = match source {
         Source::Borrowed(config) | Source::Snapshot(config) => {
-            prepare_script(config, artifact_id, scratch.path())?
+            prepare_script(config, artifact_id, scratch.path(), caller_env.as_deref())?
         }
         Source::Shared(config, _) => {
             let config = config.clone();
             let id = artifact_id.clone();
             let root = scratch.path().to_owned();
-            crate::task::blocking(move || prepare_script(&config, &id, &root)).await??
+            crate::task::blocking(move || {
+                prepare_script(&config, &id, &root, caller_env.as_deref())
+            })
+            .await??
         }
     };
     let directory = command.directory().to_owned();
@@ -550,6 +612,7 @@ fn prepare_script(
     config: &RepoConfig,
     artifact_id: &ArtifactName,
     output_root: &Path,
+    caller_env: Option<&BTreeMap<OsString, OsString>>,
 ) -> Result<runtime::Command, String> {
     let artifact = &config.artifacts[artifact_id];
     let Some(Fingerprint::Script {
@@ -569,12 +632,13 @@ fn prepare_script(
     let program = scope::executable(&config.root, &scope, artifact_id, command)
         .map_err(|error| format!("Fingerprint executable could not be spawned: {error}"))?;
     let args = scope::resolve_argv(config, &scope, artifact_id, args).map_err(|e| e.to_string())?;
-    let mut command = runtime::Command::prepare(
+    let mut command = runtime::Command::prepare_with_env(
         program,
         args.into_iter().map(Into::into).collect(),
         &config.root,
         output_root,
         *timeout_ms,
+        caller_env,
     )
     .map_err(|e| e.to_string())?;
     command.cwd = cwd;

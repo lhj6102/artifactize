@@ -97,6 +97,11 @@ async fn execute_general(command: Option<Command>, context: Context) -> Result<u
                 .map_err(|error| error.to_string())?;
             Ok(0)
         }
+        Some(Command::VerifyEngine) => {
+            let state = artifactize_core::store::state_dir(context.state_dir.as_deref())?;
+            artifactize_core::runs::serve_engine(&state).await?;
+            Ok(0)
+        }
         Some(Command::VerifyWorker { run_id }) | Some(Command::VerifyExecution { run_id }) => {
             let runs = artifactize_core::runs::Context::new(
                 context.repo.as_deref().unwrap_or(std::path::Path::new(".")),

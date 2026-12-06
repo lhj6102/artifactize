@@ -313,15 +313,22 @@ pub fn key_variable(provider: HttpProvider) -> Option<&'static str> {
 
 /// The key in `provider`'s variable. A set variable is the key in use: an invalid value is
 /// an error, never a reason to fall back to a saved key from another account.
-fn environment_key(provider: HttpProvider) -> Option<Result<ApiKey, String>> {
+fn environment_key_in(
+    provider: HttpProvider,
+    env: &crate::platform::Env,
+) -> Option<Result<ApiKey, String>> {
     let variable = key_variable(provider)?;
-    let value = crate::platform::var(variable)?;
+    let value = env.var(variable)?;
     Some(
         crate::platform::as_text(&value)
             .map_err(str::to_owned)
             .and_then(str::parse)
             .map_err(|error| format!("{variable} is set but invalid: {error}")),
     )
+}
+
+fn environment_key(provider: HttpProvider) -> Option<Result<ApiKey, String>> {
+    environment_key_in(provider, &crate::platform::Env::process())
 }
 
 enum Configuration {
@@ -403,10 +410,18 @@ pub fn key(
     provider: HttpProvider,
     location: Result<&Location, &str>,
 ) -> Result<Option<ApiKey>, String> {
+    key_in(provider, location, &crate::platform::Env::process())
+}
+
+pub(crate) fn key_in(
+    provider: HttpProvider,
+    location: Result<&Location, &str>,
+    env: &crate::platform::Env,
+) -> Result<Option<ApiKey>, String> {
     let Some(key_provider) = KeyProvider::of(provider) else {
         return Ok(None);
     };
-    if let Some(key) = environment_key(provider) {
+    if let Some(key) = environment_key_in(provider, env) {
         return key.map(Some);
     }
     Ok(read(location?)?.available().keys.remove(&key_provider))
@@ -529,6 +544,13 @@ mod tests;
 pub(crate) fn secret_values(
     location: Option<&Location>,
 ) -> Result<impl Iterator<Item = String>, String> {
+    secret_values_in(location, &crate::platform::Env::process())
+}
+
+pub(crate) fn secret_values_in(
+    location: Option<&Location>,
+    env: &crate::platform::Env,
+) -> Result<impl Iterator<Item = String> + use<>, String> {
     // Inventory is deliberately more tolerant than configuration loading: a malformed
     // provider entry or unknown field must not make intact secret fields unsafe to scrub.
     use crate::json::{Object, Optional};
@@ -565,10 +587,11 @@ pub(crate) fn secret_values(
             keys.chain(custom)
                 .flat_map(|value| [value.trim().to_owned(), value])
         });
-    let environment = HttpProvider::ALL
+    let environment: Vec<String> = HttpProvider::ALL
         .into_iter()
         .filter_map(key_variable)
-        .filter_map(crate::platform::var_text)
-        .flat_map(|value| [value.trim().to_owned(), value]);
+        .filter_map(|variable| env.var_text(variable))
+        .flat_map(|value| [value.trim().to_owned(), value])
+        .collect();
     Ok(stored.chain(environment))
 }

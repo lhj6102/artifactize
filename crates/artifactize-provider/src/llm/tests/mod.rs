@@ -209,6 +209,7 @@ fn codex_errors_classify_usage_and_overload_with_the_same_diagnostic() {
                 &"test-model".parse().unwrap(),
                 "http://localhost/".parse().unwrap(),
                 crate::auth::Location::beside(&root.path().join("state")),
+                super::Env::process(),
             )
             .unwrap(),
         )),

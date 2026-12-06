@@ -141,7 +141,13 @@ async fn admitted(
                 }
             };
             if admitted {
-                terminal_worker_exited(&view, &mut changes, &cancellation).await?;
+                let other_open = store::read_open_run_ids(state)
+                    .await
+                    .map(|ids| !ids.is_empty())
+                    .unwrap_or(false);
+                if !other_open {
+                    terminal_worker_exited(&view, &mut changes, &cancellation).await?;
+                }
                 return Ok::<_, String>(view);
             }
             if !view.run.status().is_open() {
@@ -470,7 +476,13 @@ async fn release_run(context: &runs::Context, state: &Path, id: &RunId) -> Resul
         loop {
             let view = store::read_run_snapshot(state, id).await?;
             if !view.run.status().is_open() {
-                terminal_worker_exited(&view, &mut changes, &CancellationToken::new()).await?;
+                let other_open = store::read_open_run_ids(state)
+                    .await
+                    .map(|ids| !ids.is_empty())
+                    .unwrap_or(false);
+                if !other_open {
+                    terminal_worker_exited(&view, &mut changes, &CancellationToken::new()).await?;
+                }
                 return Ok::<_, String>(());
             }
             changes.next_reconciled().await;
@@ -575,12 +587,20 @@ impl RecordOutput for Command {
                                 artifactize_core::changes::Subscription::new(&state).await;
                             let result = tokio::time::timeout(ADMISSION_BOUND, async {
                                 let view = store::read_run_snapshot(&state, &id).await?;
-                                terminal_worker_exited(
-                                    &view,
-                                    &mut changes,
-                                    &CancellationToken::new(),
-                                )
-                                .await
+                                let other_open = store::read_open_run_ids(&state)
+                                    .await
+                                    .map(|ids| !ids.is_empty())
+                                    .unwrap_or(false);
+                                if other_open {
+                                    Ok(())
+                                } else {
+                                    terminal_worker_exited(
+                                        &view,
+                                        &mut changes,
+                                        &CancellationToken::new(),
+                                    )
+                                    .await
+                                }
                             })
                             .await
                             .map_err(|_| "Fixture worker exit barrier expired.".to_owned())
@@ -684,6 +704,13 @@ pub fn finished_worker(
                         "fixture Run belongs to this repository"
                     );
                     assert!(!view.run.status().is_open(), "fixture Run must be terminal");
+                    let other_open = store::read_open_run_ids(state)
+                        .await
+                        .map(|ids| !ids.is_empty())
+                        .unwrap_or(false);
+                    if other_open {
+                        return;
+                    }
                     let control = view.run.control.unwrap();
                     let runs::Worker::Admitted { owner } = control.worker else {
                         panic!("fixture worker was admitted");

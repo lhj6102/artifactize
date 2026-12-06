@@ -34,6 +34,7 @@ use serde_json::{Map, Value, json};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+pub use crate::platform::Env;
 pub use api::{Api, EndpointApi};
 pub use error::{Code, Failure};
 pub use usage::Usage;
@@ -74,11 +75,12 @@ pub struct Client {
 struct Sources {
     providers: Option<Location>,
     codex: Option<Location>,
+    env: Env,
 }
 
 impl Sources {
     fn inventory(&self) -> Inventory {
-        Inventory::read(self.providers.as_ref())
+        Inventory::read_in(self.providers.as_ref(), &self.env)
     }
 }
 
@@ -97,6 +99,7 @@ pub struct HttpRoute {
     base: url::Url,
     key: Option<ApiKey>,
     location: Option<Location>,
+    env: Env,
 }
 
 impl HttpRoute {
@@ -111,8 +114,18 @@ impl HttpRoute {
         location: Result<&Location, &str>,
         purpose: &str,
     ) -> Result<Option<Self>, Failure> {
-        Self::resolve_route(backend, location, purpose).map_err(|mut failure| {
-            failure.message = Inventory::read(location.ok()).scrub(&failure.message);
+        Self::resolve_in(backend, location, purpose, Env::process())
+    }
+
+    /// [`Self::resolve`] using a caller-supplied environment instead of the process environment.
+    pub fn resolve_in(
+        backend: &DirectBackend,
+        location: Result<&Location, &str>,
+        purpose: &str,
+        env: Env,
+    ) -> Result<Option<Self>, Failure> {
+        Self::resolve_route(backend, location, purpose, env.clone()).map_err(|mut failure| {
+            failure.message = Inventory::read_in(location.ok(), &env).scrub(&failure.message);
             failure
         })
     }
@@ -121,6 +134,7 @@ impl HttpRoute {
         backend: &DirectBackend,
         location: Result<&Location, &str>,
         purpose: &str,
+        env: Env,
     ) -> Result<Option<Self>, Failure> {
         let provider = match backend {
             DirectBackend::Builtin { provider } => *provider,
@@ -133,6 +147,7 @@ impl HttpRoute {
                             base: url.into_url(),
                             key,
                             location: location.ok().cloned(),
+                            env,
                         }));
                     }
                     None => return Ok(None),
@@ -140,19 +155,22 @@ impl HttpRoute {
             }
         };
         let key = match providers::key_variable(provider) {
-            Some(variable) => Some(providers::key(provider, location)?.ok_or_else(|| {
-                Failure::new(
-                    Code::Authentication,
-                    format!("{variable} or a saved {provider} key is required {purpose}."),
-                )
-            })?),
+            Some(variable) => {
+                Some(providers::key_in(provider, location, &env)?.ok_or_else(|| {
+                    Failure::new(
+                        Code::Authentication,
+                        format!("{variable} or a saved {provider} key is required {purpose}."),
+                    )
+                })?)
+            }
             None => None,
         };
         Ok(Some(Self {
             api: provider.into(),
-            base: base_url(provider)?,
+            base: base_url_in(provider, &env)?,
             key,
             location: location.ok().cloned(),
+            env,
         }))
     }
 }
@@ -244,6 +262,7 @@ impl Client {
             base,
             key,
             location,
+            env,
         }: HttpRoute,
         model: &ModelId,
         codex_location: Result<Location, String>,
@@ -251,6 +270,7 @@ impl Client {
         let sources = Sources {
             providers: location,
             codex: codex_location.as_ref().ok().cloned(),
+            env: env.clone(),
         };
         let managed =
             History::watch(sources.providers.as_ref(), sources.codex.as_ref()).map_err(|_| {
@@ -267,6 +287,7 @@ impl Client {
                     model,
                     base,
                     codex_location,
+                    env,
                 )?)),
                 managed,
                 sources,
@@ -677,6 +698,10 @@ pub fn test_endpoint(provider: HttpProvider) -> Result<Option<TestEndpoint>, Str
     variable_endpoint(base_url_variable(provider))
 }
 
+fn test_endpoint_in(provider: HttpProvider, env: &Env) -> Result<Option<TestEndpoint>, String> {
+    variable_endpoint_in(base_url_variable(provider), |name| env.var(name))
+}
+
 pub fn variable_endpoint(variable: &str) -> Result<Option<TestEndpoint>, String> {
     variable_endpoint_in(variable, crate::platform::var)
 }
@@ -698,9 +723,14 @@ pub fn variable_endpoint_in(
 
 /// The first test endpoint variable that is set, valid or not.
 pub fn active_test_endpoint() -> Option<&'static str> {
+    active_test_endpoint_in(&Env::process())
+}
+
+/// [`active_test_endpoint`] read from `env` instead of this process's environment.
+pub fn active_test_endpoint_in(env: &Env) -> Option<&'static str> {
     TEST_ENDPOINTS
         .into_iter()
-        .find(|variable| crate::platform::var(variable).is_some_and(|value| !value.is_empty()))
+        .find(|variable| env.var(variable).is_some_and(|value| !value.is_empty()))
 }
 
 /// `value` as a [`TestEndpoint`], or why it is not one.
@@ -727,8 +757,8 @@ fn loopback_url(value: &str) -> Result<TestEndpoint, String> {
 
 /// The provider's API root: its loopback test endpoint, else the provider's. Claude Code
 /// has none: it reaches its service itself.
-fn base_url(provider: HttpProvider) -> Result<url::Url, String> {
-    if let Some(endpoint) = test_endpoint(provider)? {
+fn base_url_in(provider: HttpProvider, env: &Env) -> Result<url::Url, String> {
+    if let Some(endpoint) = test_endpoint_in(provider, env)? {
         return Ok(endpoint.0);
     }
     let base = match provider {

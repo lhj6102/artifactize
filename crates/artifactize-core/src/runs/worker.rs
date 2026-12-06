@@ -257,6 +257,17 @@ pub(super) async fn fail(
 }
 
 pub(super) async fn recover(state: &std::path::Path, view: &RunView) -> Result<(), String> {
+    let receipts = Receipts::open(state, &view.run.repo_path).await?;
+    let result = recover_in(&receipts, state, view).await;
+    let closed = receipts.close().await;
+    result.and(closed)
+}
+
+pub(super) async fn recover_in(
+    receipts: &Receipts,
+    state: &std::path::Path,
+    view: &RunView,
+) -> Result<(), String> {
     if let Some(super::Control {
         worker: Worker::Admitted { owner },
         ..
@@ -277,42 +288,36 @@ pub(super) async fn recover(state: &std::path::Path, view: &RunView) -> Result<(
         }
     }
     crate::tools::sessions::recover(state).map_err(|e| e.to_string())?;
-    let receipts = Receipts::open(state, &view.run.repo_path).await?;
-    let result = async {
-        receipts
-            .retire_worker(&view.run.id, FailureCode::OwnerDied)
-            .await?;
-        let mut run = view.run.clone();
-        run.state = store::RunState::Error {
-            at: crate::broker::now(),
-            error: Some("Run worker died; interrupted work is not replayed.".into()),
-        };
-        if let Some(control) = &mut run.control {
-            control.failure_code = Some(FailureCode::OwnerDied);
-        }
-        let requests: Vec<_> = view
-            .requests
-            .iter()
-            .map(|view| {
-                let mut request = store::Request::clone(view);
-                if !matches!(
-                    request.status(),
-                    RequestStatus::Green | RequestStatus::Red | RequestStatus::Error
-                ) {
-                    request.state = store::RequestState::failed(
-                        "Run worker died.".into(),
-                        Some(FailureCode::OwnerDied),
-                        crate::broker::now(),
-                    );
-                }
-                request
-            })
-            .collect();
-        receipts.finish(&run, &requests).await
+    receipts
+        .retire_worker(&view.run.id, FailureCode::OwnerDied)
+        .await?;
+    let mut run = view.run.clone();
+    run.state = store::RunState::Error {
+        at: crate::broker::now(),
+        error: Some("Run worker died; interrupted work is not replayed.".into()),
+    };
+    if let Some(control) = &mut run.control {
+        control.failure_code = Some(FailureCode::OwnerDied);
     }
-    .await;
-    let closed = receipts.close().await;
-    result.and(closed)
+    let requests: Vec<_> = view
+        .requests
+        .iter()
+        .map(|view| {
+            let mut request = store::Request::clone(view);
+            if !matches!(
+                request.status(),
+                RequestStatus::Green | RequestStatus::Red | RequestStatus::Error
+            ) {
+                request.state = store::RequestState::failed(
+                    "Run worker died.".into(),
+                    Some(FailureCode::OwnerDied),
+                    crate::broker::now(),
+                );
+            }
+            request
+        })
+        .collect();
+    receipts.finish(&run, &requests).await
 }
 
 #[cfg(test)]
