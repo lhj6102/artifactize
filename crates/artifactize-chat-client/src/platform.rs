@@ -10,6 +10,7 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
+    time::{Duration, Instant},
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 
@@ -46,9 +47,29 @@ struct OwnedState {
     _claim: native::StateClaim,
 }
 
+/// How long a claim released a moment ago may still read as held. A child that any thread of
+/// this process forks shares the process's open files, and with them the claims' locks, until
+/// it starts its program; a state released here and taken again here can wait for that.
+const RELEASE_GRACE: Duration = Duration::from_secs(1);
+
 impl Owner {
     /// Acquire ownership of a Chat state directory disjoint from the caller's profile, if known.
+    /// A state another owner holds is refused once it is still held after the release grace.
     pub fn take(state: &Path, profile: Option<&Path>) -> io::Result<Self> {
+        let refuse_at = Instant::now() + RELEASE_GRACE;
+        loop {
+            match Self::claim(state, profile) {
+                Err(error)
+                    if error.kind() == io::ErrorKind::AddrInUse && Instant::now() < refuse_at =>
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                taken => return taken,
+            }
+        }
+    }
+
+    fn claim(state: &Path, profile: Option<&Path>) -> io::Result<Self> {
         let path = paths::resolve_target(state)?;
         if let Some(profile) = profile {
             exclusive_path(&path, profile)?;
