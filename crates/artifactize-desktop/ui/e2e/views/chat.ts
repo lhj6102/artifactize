@@ -8,9 +8,9 @@ const DIALOG = '[role="dialog"].new-chat';
 const LOG = '[role="log"][aria-label="Conversation"]';
 /** What waits above the composer's text, apart from what sent messages show in the log. */
 const COMPOSER_CHIPS = `${MAIN} .composer ul[aria-label="Attachments"]`;
-/** A first question can follow ACP initialize (15 s) plus session/open (30 s),
+/** A first question or permission can follow ACP initialize (15 s) plus session/open (30 s),
  * including the admitted executable rechecks before those requests reach the agent. */
-const QUESTION_START_TIMEOUT = 60_000;
+export const ACP_START_TIMEOUT = 60_000;
 type PermissionCard = { status: string; options: string[]; diffs: string[] };
 
 /** In the page: the branch shown selected in Chat's New chat dialog, if it is open. */
@@ -238,8 +238,8 @@ export class Chat {
   }
 
   /** Wait until the permission card titled `title` satisfies `holds`. */
-  async permissionUntil(title: string, holds: (card: PermissionCard) => boolean, what: string): Promise<PermissionCard> {
-    return until(this.browser, () => this.permission(title), (card): card is PermissionCard => card !== null && holds(card), what) as Promise<PermissionCard>;
+  async permissionUntil(title: string, holds: (card: PermissionCard) => boolean, what: string, timeout?: number): Promise<PermissionCard> {
+    return until(this.browser, () => this.permission(title), (card): card is PermissionCard => card !== null && holds(card), what, timeout) as Promise<PermissionCard>;
   }
 
   /** Unfold the line of the tool `title` and read its details: the diffs, the command output and
@@ -306,7 +306,7 @@ export class Chat {
       const card = [...document.querySelectorAll(`${log} [aria-label="Agent question"]`)].at(-1);
       return !!card?.textContent?.includes(question) && card.querySelector('[role="status"]')?.textContent?.trim() === status;
     }, LOG, text, state), `the latest agent question about ${text} is ${state}`,
-    state === "Waiting for your answer" ? QUESTION_START_TIMEOUT : undefined);
+    state === "Waiting for your answer" ? ACP_START_TIMEOUT : undefined);
   }
 
   async answerQuestion(option: string): Promise<void> {
