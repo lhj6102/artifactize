@@ -19,6 +19,12 @@ const ownServer = process.env.DESKTOP_TEST_AGY_MCP;
 /** A Run the saved terminal session verified, when it did. */
 const savedRun = process.env.DESKTOP_TEST_AGY_SAVED_RUN;
 if (!signedIn || !version || !answer || !prompts || !starts || !consent) throw new Error("agy must run in its fixture environment");
+const trace = (step: string) => {
+  const file = process.env.DESKTOP_TEST_AGY_TRACE;
+  if (!file) return;
+  try { appendFileSync(file, `${Date.now()} ${process.pid} agy: ${step}\n`); }
+  catch { console.error("Could not append ACP fixture trace"); }
+};
 const args = process.argv.slice(2).join(" ");
 const lines = () => createInterface({ input: process.stdin, crlfDelay: Infinity });
 
@@ -63,6 +69,7 @@ if (args === "--version") {
   let model = AGY_MODELS[0].value;
   let sessionId = "agy-fixture";
   let cwd = process.cwd();
+  trace("entered ACP fixture");
   appendFileSync(starts, `${JSON.stringify({ cwd, consent: existsSync(consent) })}\n`);
   const config = (currentValue: string) => [{ id: "model", name: "Model", category: "model", type: "select", currentValue, options: AGY_MODELS }];
   const input = lines()[Symbol.asyncIterator]();
@@ -77,7 +84,11 @@ if (args === "--version") {
     const next = await input.next();
     if (next.done) break;
     const { id, method, params } = JSON.parse(next.value) as { id: number; method: string; params: Record<string, unknown> };
-    if (method === "session/prompt") appendFileSync(prompts, `${JSON.stringify(params.prompt)}\n`);
+    if (method === "session/load" || method === "session/resume") trace(method);
+    if (method === "session/prompt") {
+      trace(model === AGY_MODELS[1].value ? "prompt read with Pro" : "prompt read without Pro");
+      appendFileSync(prompts, `${JSON.stringify(params.prompt)}\n`);
+    }
     if (typeof params?.cwd === "string") cwd = params.cwd;
     const message = method === "session/prompt" ? agyMessage(params.prompt) : "";
     let result: object;
@@ -258,7 +269,9 @@ if (args === "--version") {
       result = { stopReason: "end_turn" };
     } else if (method === "session/prompt" && existsSync(signedIn) && params.sessionId === sessionId
       && model === AGY_MODELS[1].value && message.includes(AGY_PROMPT)) {
+      trace("before writing partial");
       chunk(AGY_PARTIAL);
+      trace("partial written");
       const deadline = Date.now() + 30000;
       while (!existsSync(answer) && Date.now() < deadline) await delay(25);
       if (!existsSync(answer)) throw new Error("the case did not release the ACP response");
