@@ -32,7 +32,7 @@ use crate::{
     process::IsolatedAuthority,
     transport::{
         WorkspaceAuthority,
-        outbound::{Authority, Outbound, STDIN_WRITE_TIMEOUT},
+        outbound::{Authority, Outbound, Rechecked, STDIN_WRITE_TIMEOUT},
     },
 };
 
@@ -77,11 +77,6 @@ impl std::fmt::Debug for RpcId {
         f.write_str("RpcId(…)")
     }
 }
-
-/// Proof that a connection revalidated its admitted authority for one frame. Only the adapter
-/// issues it, and the frame it was issued for consumes it.
-#[must_use]
-pub struct Rechecked(pub(crate) ());
 
 /// Opaque handle for the corresponding permission response. Only its already-scrubbed
 /// diagnostic label can be seen outside the protocol adapter.
