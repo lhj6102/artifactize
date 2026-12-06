@@ -49,6 +49,7 @@ import { own } from "../../crates/artifactize-desktop/ui/e2e/fixtures/owned.ts";
 import { nativePath, asNativePath } from "../../crates/artifactize-desktop/ui/e2e/portable.ts";
 import { environment, git, newFixture } from "../../crates/artifactize-desktop/ui/e2e/fixtures/repo.ts";
 import { Chat } from "../../crates/artifactize-desktop/ui/e2e/views/chat.ts";
+import { Settings } from "../../crates/artifactize-desktop/ui/e2e/views/settings.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repository = join(here, "..", "..");
@@ -564,8 +565,9 @@ function checkout(ref: string, tree: string, state: string, cli: string, env: No
   }
   for (const file of files(tree, (name) => name.endsWith(".artf"))) {
     const text = readFileSync(file, "utf8");
-    // A dependency eval only named what it waits for; a reference keeps that relation, as a
-    // pre-0.27 `{name}` that `config migrate` below turns into `@{artf name}`.
+    // Carry depends_on through the legacy TOML bridge as `{artifact}` references. The
+    // library's config/convert.rs migrates references in Runtime instructions to explicit
+    // `deps = [...]` before rendering the current .artf; the prose is not the final graph.
     const converted = text.replace(/profile = \{ kind = "dependency", depends_on = \[([^\]]*)\] \}/g, (_, names: string) => {
       const references = [...names.matchAll(/"([^"]+)"/g)].map(([, name]) => `{${name}}`).join(", ");
       return `profile = { kind = "runtime", command = "true", args = [] }\npayload.instruction = "Ready when ${references} are."`;
@@ -637,13 +639,19 @@ async function graphGrowth(candidate: Candidate, work: string): Promise<Recordin
       git(fixture, fixture.repo, "commit", "-q", "--allow-empty", "-m", step.caption);
     };
     commit(steps[0]);
-    const session = await launchCapture(scope, candidate.app, ["graph", "--repo", fixture.repo, "--state-dir", fixture.state, "--reviewer", "alice"], releaseEnvironment(fixture), WIDTH, HEIGHT, WAIT, (close) => { stop = close; });
+    // The general capture fixture supplies a placeholder key to suppress onboarding.
+    // This demo opens Current with no provider or agent ready, so use real onboarding.
+    const env = { ...releaseEnvironment(fixture), GEMINI_API_KEY: undefined, ARTIFACTIZE_GEMINI_BASE_URL: undefined };
+    const session = await launchCapture(scope, candidate.app, ["graph", "--repo", fixture.repo, "--state-dir", fixture.state, "--reviewer", "alice"], env, WIDTH, HEIGHT, WAIT, (close) => { stop = close; });
     const { browser } = session;
     stop = session.stop;
     let at = { x: 0, y: 0 };
+    const settings = new Settings(browser);
+    await settings.until((shown) => shown.tabs.some((tab) => tab.name === "Agents" && tab.selected), "Settings opened on Agents for a provider-less launch", WAIT);
+    await settings.close("Close");
     const chat = new Chat(browser);
-    // Use the real New chat dialog regardless of the model catalog; never send a turn.
     await chat.createFromDialog("repo / main");
+    if (await chat.selected() !== "Choose a model") throw new Error("the recording's Graph must be a targetless Chat");
     await chat.show("Graph");
     /** The visible Current's scan, as its status line says it. */
     const scanState = () => browser.execute((main) => {

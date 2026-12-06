@@ -49,18 +49,23 @@ pub(crate) fn merged(configured: &[Plugin], plugin: Plugin) -> Option<Vec<Plugin
     let same = |left: &Plugin, right: &Plugin| {
         serde_json::to_value(left).ok() == serde_json::to_value(right).ok()
     };
-    if configured
-        .iter()
-        .any(|existing| existing.name == plugin.name && same(existing, &plugin))
+    if let Some(first) = configured.first()
+        && first.name == plugin.name
+        && same(first, &plugin)
+        && configured[1..]
+            .iter()
+            .all(|other| other.name != plugin.name)
     {
         return None;
     }
-    let mut plugins: Vec<_> = configured
-        .iter()
-        .filter(|existing| existing.name != plugin.name)
-        .cloned()
+    let plugins = std::iter::once(plugin.clone())
+        .chain(
+            configured
+                .iter()
+                .filter(|existing| existing.name != plugin.name)
+                .cloned(),
+        )
         .collect();
-    plugins.push(plugin);
     Some(plugins)
 }
 
@@ -91,8 +96,10 @@ mod tests {
         let updated = merged(&[other.clone(), stale], ours.clone()).unwrap();
         assert_eq!(
             updated.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
-            ["other", NAME]
+            [NAME, "other"]
         );
+        let reversed = [updated[1].clone(), updated[0].clone()];
+        assert!(merged(&reversed, ours.clone()).is_some());
         assert!(merged(&updated, ours).is_none());
     }
 }

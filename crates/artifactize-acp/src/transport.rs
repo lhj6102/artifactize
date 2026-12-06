@@ -27,13 +27,13 @@ use crate::redactor::StreamRedactor;
 pub use crate::wire::{
     AUTH_LINK_MARKER, AgentCapabilities, AppliedConfig, CodexErrorDetail, CodexErrorInfo,
     Connection, DIFF_BYTES, ErrorData, FINAL_ANSWER_BYTES, IncomingPermission, IncomingQuestion,
-    LINK_BYTES, ListedSession, MAX_PENDING_PERMISSIONS, MEDIA_BYTES, McpEnv, McpServer,
-    OpenedSession, PERMISSION_DETAIL_BYTES, PROMPT_ATTACHMENTS, PROMPT_CONTEXT_BYTES,
-    PROMPT_IMAGE_TYPES, PROMPT_MEDIA_BYTES, PermissionId, PromptFrame, QuestionAnswer,
-    QuestionField, QuestionId, QuestionOption, RateLimit, Rechecked, ReplayedSession, RpcError,
-    SessionEvent, SessionPage, SessionState, StateFollow, StopReason, TOOL_OUTPUT_BYTES,
-    TURN_DISPLAY_EVENTS, TURN_PERSISTED_BYTES, bound_text, check_prompt_attachments,
-    reconcile_non_mode_options, valid_question_answers,
+    LINK_BYTES, ListedSession, MAX_PENDING_PERMISSIONS, MEDIA_BYTES, McpCapabilities, McpEnv,
+    McpRemoteTransport, McpServer, OpenedSession, PERMISSION_DETAIL_BYTES, PROMPT_ATTACHMENTS,
+    PROMPT_CONTEXT_BYTES, PROMPT_IMAGE_TYPES, PROMPT_MEDIA_BYTES, PermissionId, PromptFrame,
+    QuestionAnswer, QuestionField, QuestionId, QuestionOption, RateLimit, Rechecked,
+    ReplayedSession, RpcError, SessionEvent, SessionPage, SessionState, StateFollow, StopReason,
+    TOOL_OUTPUT_BYTES, TURN_DISPLAY_EVENTS, TURN_PERSISTED_BYTES, bound_text,
+    check_prompt_attachments, reconcile_non_mode_options, valid_question_answers,
 };
 
 /// An ACP agent launch with a checked executable and workspace consent. Both are checked again

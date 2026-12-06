@@ -101,6 +101,9 @@ pub(crate) struct AcpBinding {
     /// handoff and preamble a fresh session starts with go with its next ordinary prompt.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) handoff_owed: bool,
+    /// Non-secret snapshot of what the last ACP open offered or skipped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) mcp: Option<artifactize_chat_client::mcp::Session>,
 }
 
 /// What a session's agent last reported about it besides the conversation.

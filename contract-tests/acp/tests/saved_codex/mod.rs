@@ -465,7 +465,7 @@ pub(super) async fn exercise(root: &Path, workspace: &Path, state: &State) {
     assert!(more.next_cursor.is_none());
 
     let loaded = connection
-        .session_replay(&saved.id, workspace)
+        .session_replay(&saved.id, workspace, &[])
         .await
         .unwrap();
     assert_eq!(
@@ -535,7 +535,7 @@ pub(super) async fn exercise(root: &Path, workspace: &Path, state: &State) {
 
     let (mut connection, process) = launch.spawn(workspace, &inventory).await.unwrap();
     connection.initialize().await.unwrap();
-    let mcp = McpServer {
+    let mcp = McpServer::Stdio {
         name: "chat_fixture".into(),
         command: root.join("tools").join(executable_name("codex")),
         args: vec![],

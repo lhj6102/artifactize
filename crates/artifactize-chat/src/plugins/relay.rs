@@ -80,7 +80,7 @@ impl Relays {
                     admitted: this.admitted.clone(),
                 },
             );
-            this.servers.push(McpServer {
+            this.servers.push(McpServer::Stdio {
                 name,
                 command: command.clone(),
                 args: vec!["__plugin".into(), state.clone(), token.clone()],
@@ -148,7 +148,7 @@ pub(crate) async fn serve(
                 Err(error) => {
                     return wire::write(
                         &mut stream,
-                        &Reply::Failed(crate::inventory(&route.turn.state).scrub(&error)),
+                        &Reply::Failed(route.turn.inventory().scrub(&error)),
                     )
                     .await;
                 }
@@ -213,7 +213,7 @@ impl ServerHandler for Server {
             .map_err(|_| {
                 rmcp::ErrorData::internal_error("MCP plugin could not list its tools.", None)
             })?;
-        super::sanitize(&crate::inventory(&self.route.turn.state), result).map_err(|_| {
+        super::sanitize(&self.route.turn.inventory(), result).map_err(|_| {
             rmcp::ErrorData::internal_error("MCP plugin returned invalid tools.", None)
         })
     }
@@ -223,7 +223,7 @@ impl ServerHandler for Server {
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, rmcp::ErrorData> {
         let turn = &self.route.turn;
-        let inventory = crate::inventory(&turn.state);
+        let inventory = turn.inventory();
         let Some(cancel) = self
             .route
             .admitted

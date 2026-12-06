@@ -5,6 +5,7 @@ use std::sync::Arc;
 use tokio::sync::OnceCell;
 
 pub(crate) mod chat;
+pub(crate) mod mcp;
 mod sqlite;
 pub(crate) mod usage;
 pub use receipts::Error;
@@ -20,10 +21,10 @@ mod receipts {
     }
 }
 
-const SCHEMA_VERSION: u32 = USAGE_SCHEMA;
-/// The first schema with what agents reported they cost (CC-USAGE). Schema 3 belongs to the MCP
-/// server backend, which is numbered before this change.
+const MCP_SCHEMA_VERSION: u32 = 3;
+/// The first schema with what agents reported they cost (CC-USAGE).
 const USAGE_SCHEMA: u32 = 4;
+const SCHEMA_VERSION: u32 = USAGE_SCHEMA;
 
 /// The daemon runs all SQLite work on one dedicated thread. Its connection and any queued
 /// operation keep the state lease for their complete lifetime, even if the RPC is cancelled.
@@ -103,6 +104,9 @@ fn initialize(db: &mut Connection) -> Result<(), Error> {
             "CREATE TABLE chat_agent_catalogues(agent TEXT PRIMARY KEY, data TEXT NOT NULL);
              CREATE TABLE chat_direct_defaults(backend TEXT PRIMARY KEY, data TEXT NOT NULL);",
         )?;
+    }
+    if version < MCP_SCHEMA_VERSION {
+        tx.execute_batch("CREATE TABLE chat_mcp_settings(slot INTEGER PRIMARY KEY CHECK(slot = 1), data TEXT NOT NULL);")?;
     }
     if version < USAGE_SCHEMA {
         tx.execute_batch(usage::SCHEMA)?;

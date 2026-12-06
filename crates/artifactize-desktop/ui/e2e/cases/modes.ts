@@ -327,6 +327,7 @@ export const scenarios: Scenario[] = [
       await app.chat.answerQuestion("This checkout");
       // Sending the answers is a tool call the agent asks consent for, as in chat-agent-question.
       await app.chat.choosePermission("Ask a question", "Send answers");
+      await app.chat.says("I received the checkout choice.");
       await app.chat.finished();
       await app.chatBadge(0);
       // Notifications start off; turned on, the choice holds after Settings closes.

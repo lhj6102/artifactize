@@ -26,6 +26,7 @@ const REMOTE_TOKEN: &str = "azt_desktopsettingstoken0123456789";
 /// The file whose presence makes the fake store echo credentials, named for the probe.
 const ECHO_FLAG: &str = "DESKTOP_TEST_REMOTE_ECHO";
 const ECHO_TOKEN: &str = "azt_echoedbythestore0123456789abcd";
+const PROBE_COMPLETED: &str = "settings command probe completed";
 
 fn invoke(window: &WebviewWindow<MockRuntime>, command: &str, args: Value) -> Result<Value, Value> {
     tauri::test::get_ipc_response(
@@ -140,6 +141,12 @@ fn settings_use_the_keys_codex_sign_in_listings_and_remote_store() {
         "settings probe failed:\n{}\n{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .any(|line| line == PROBE_COMPLETED),
+        "the ignored settings probe must actually run to its final assertion"
     );
     // The Codex models were asked for with `codex login`'s own token, which was still valid:
     // nothing was refreshed or revoked.
@@ -465,4 +472,6 @@ fn settings_command_probe() {
     let out = call("remote_logout", json!({})).unwrap();
     assert_eq!(out["state"], json!("unconfigured"));
     // The owned window and app drop before the fixture root and fake provider, also on panic.
+    drop(owned);
+    println!("{PROBE_COMPLETED}");
 }

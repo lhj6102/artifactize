@@ -95,6 +95,7 @@ pub(crate) struct AcpTurnInput<'a> {
     pub plugin_turn: &'a crate::plugins::Turn,
     pub skills: &'a crate::plugins::Skills,
     pub plugins: &'a [artifactize_chat_client::settings::Plugin],
+    pub mcp: &'a crate::store::mcp::SessionMcp,
     pub receipts: &'a Receipts,
     pub owner: &'a Owner,
     pub pool: &'a Arc<Pool>,
@@ -186,7 +187,14 @@ pub(crate) async fn run_turn(input: AcpTurnInput<'_>, recorder: &mut Recorder) -
     let mut load_remote_id: Option<String> = None;
 
     if let Some(warm) = warm_candidate {
-        if let Some(prepared) = &warm.prepared {
+        if warm.mcp != *input.mcp {
+            // The reader's redaction inventory is fixed at spawn. Do not send new values
+            // over it, or change a prepared session's MCP configuration in place.
+            if warm.prepared.is_none() && common_load_ok {
+                load_remote_id = binding.as_ref().and_then(|b| b.remote_session_id.clone());
+            }
+            let _ = warm.terminate().await;
+        } else if let Some(prepared) = &warm.prepared {
             if common_load_ok && input.send == 1 && prepared.plugins == input.plugins {
                 child = Some(warm);
             } else {
@@ -279,6 +287,7 @@ pub(crate) async fn run_turn(input: AcpTurnInput<'_>, recorder: &mut Recorder) -
             }
         };
     let mut managed = crate::inventory(input.state);
+    managed.merge(input.plugin_turn.mcp_secrets.clone());
     for secret in relay.secrets() {
         managed.include(secret);
     }
@@ -332,6 +341,7 @@ pub(crate) async fn run_turn(input: AcpTurnInput<'_>, recorder: &mut Recorder) -
                     generation,
                     input.worktree,
                     (&managed, &input.plugin_turn.owner),
+                    input.mcp.clone(),
                 )
                 .await
                 {
@@ -354,6 +364,7 @@ pub(crate) async fn run_turn(input: AcpTurnInput<'_>, recorder: &mut Recorder) -
                 generation,
                 input.worktree,
                 (&managed, &input.plugin_turn.owner),
+                input.mcp.clone(),
             )
             .await
             {
@@ -525,6 +536,7 @@ pub(crate) fn save_opened_catalogue<'a>(
             .capabilities()
             .map(|caps| caps.prompt)
             .unwrap_or_default(),
+        mcp: connection.capabilities().map(|caps| caps.mcp),
     };
     let options = options.to_vec();
     let agent = launch.agent().clone();
@@ -586,7 +598,7 @@ async fn execute_on_child(
     let mut used_load = false;
     let mut load_fallback_reason: Option<String> = None;
     let was_prepared = prepared.is_some();
-    let mcp_servers = &relay.servers;
+    let (mcp_servers, mcp) = input.mcp.for_agent(&relay.servers, capabilities.mcp);
     let opened: OpenedSession = if let Some(mut opened) = prepared {
         child.connection.engage_prepared(&mut opened);
         opened
@@ -600,9 +612,9 @@ async fn execute_on_child(
             }
             res = async {
                 if capabilities.resume_session {
-                    child.connection.session_continue(remote_id, pending_fork, input.worktree, mcp_servers).await
+                    child.connection.session_continue(remote_id, pending_fork, input.worktree, &mcp_servers).await
                 } else {
-                    child.connection.session_load(remote_id, input.worktree, mcp_servers).await
+                    child.connection.session_load(remote_id, input.worktree, &mcp_servers).await
                 }
             } => res,
         };
@@ -626,7 +638,7 @@ async fn execute_on_child(
                     () = cancel.cancelled() => {
                         return Err((Failure::cancelled(), false));
                     }
-                    res = new_remote_session(&mut child.connection, input.worktree, mcp_servers) => {
+                    res = new_remote_session(&mut child.connection, input.worktree, &mcp_servers) => {
                         res.map_err(acp_failure)?
                     }
                 }
@@ -638,7 +650,7 @@ async fn execute_on_child(
             () = cancel.cancelled() => {
                 return Err((Failure::cancelled(), false));
             }
-            res = new_remote_session(&mut child.connection, input.worktree, mcp_servers) => {
+            res = new_remote_session(&mut child.connection, input.worktree, &mcp_servers) => {
                 res.map_err(acp_failure)?
             }
         }
@@ -685,6 +697,7 @@ async fn execute_on_child(
         runtime_fingerprint: input.launch.runtime_fingerprint().to_owned(),
         warm_owner: Some(current_warm_owner),
         handoff_owed,
+        mcp: Some(mcp),
     };
     // A failed CAS means the binding changed since this turn read it, a target change among
     // others: the session it opened is not this Chat's any more, so nothing is prompted on it.

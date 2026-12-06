@@ -4,7 +4,6 @@
 use std::{collections::BTreeMap, path::Path};
 
 use rusqlite::OptionalExtension;
-use tokio_rusqlite::Connection;
 
 use super::{
     DATABASE, Execution, Request, Run, RunView, Unreadable,
@@ -29,20 +28,19 @@ async fn snapshot<T: Send + 'static>(
     schema: Schema,
     read: impl FnOnce(&rusqlite::Connection, &Path) -> Result<T, Error> + Send + 'static,
 ) -> Result<T, String> {
-    let state = canonical_target(state).map_err(|e| e.to_string())?;
-    match schema {
-        Schema::Upgrade => check_files(&state)?,
-        Schema::ReadOnly => regular_files(&state)?,
-    }
-    let connection = Connection::open_with_flags(
-        state.join(DATABASE),
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .await
-    .map_err(|e| e.to_string())?;
-    let result = connection
-        .call(move |db| -> Result<T, Error> {
-            super::wait_when_busy(db)?;
+    let state = state.to_owned();
+    crate::task::blocking(move || {
+        let state = canonical_target(&state).map_err(|error| error.to_string())?;
+        match schema {
+            Schema::Upgrade => check_files(&state)?,
+            Schema::ReadOnly => regular_files(&state)?,
+        }
+        let query = || -> Result<T, Error> {
+            let mut db = rusqlite::Connection::open_with_flags(
+                state.join(DATABASE),
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )?;
+            super::wait_when_busy(&db)?;
             let transaction = db.transaction()?;
             if !schema_initialized(&transaction)? {
                 return Err(Error::Invalid("Run not found.".into()));
@@ -50,12 +48,10 @@ async fn snapshot<T: Send + 'static>(
             let value = read(&transaction, &state)?;
             transaction.commit()?;
             Ok(value)
-        })
-        .await
-        .map_err(|e| e.to_string());
-    // A query result arrives before the DB worker drops its connection. Join the
-    // close on every return path so callers can immediately release the state files.
-    super::connection::finish(connection, result).await
+        };
+        query().map_err(|error| error.to_string())
+    })
+    .await?
 }
 
 /// The Run with its definitions, but none of its requests.

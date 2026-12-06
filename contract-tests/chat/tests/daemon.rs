@@ -3832,6 +3832,7 @@ async fn cd_local_endpoint_is_owner_only_and_rejects_another_os_peer() {
 #[tokio::test]
 async fn cc_remote_same_and_cc_cli_reach_the_populated_remote_daemon() {
     use artifactize_chat_client::{Attachment, Client, SessionId, Target};
+    use support::SshStage;
     if std::env::var_os(support::SSH_CASE).is_none() {
         support::in_ssh_environment("cc_remote_same_and_cc_cli_reach_the_populated_remote_daemon")
             .await;
@@ -3897,6 +3898,7 @@ async fn cc_remote_same_and_cc_cli_reach_the_populated_remote_daemon() {
         remote.call(Request::Read { id: decoy.clone() }).await,
         Err(artifactize_chat_client::Error::Refused(_))
     ));
+    SshStage::MatchedSessions.report();
     // No Chat account or credential was provisioned. Changing only the SSH account routes
     // the same ordinary Chat request to that account's already-populated endpoint.
     let alternate = Client::remote(support::SSH_ALT_HOST.parse().unwrap());
@@ -3917,6 +3919,7 @@ async fn cc_remote_same_and_cc_cli_reach_the_populated_remote_daemon() {
         remote.call(Request::Read { id: other }).await,
         Err(artifactize_chat_client::Error::Refused(_))
     ));
+    SshStage::IsolatedAccount.report();
     let projects = || Request::Projects { launch: None };
     assert_eq!(
         as_value!(remote.call(projects()).await.unwrap()),
@@ -3933,6 +3936,7 @@ async fn cc_remote_same_and_cc_cli_reach_the_populated_remote_daemon() {
         "CC-REMOTE-SAME: full replay"
     );
 
+    SshStage::AttachedViews.report();
     for should_stop in [false, true] {
         let send = Request::Send {
             id: id.clone(),
@@ -3995,6 +3999,12 @@ async fn cc_remote_same_and_cc_cli_reach_the_populated_remote_daemon() {
             as_value!(remote.call(read()).await.unwrap()),
             as_value!(local.call(read()).await.unwrap())
         );
+        (if should_stop {
+            SshStage::StoppedPermission
+        } else {
+            SshStage::SettledPermission
+        })
+        .report();
     }
     assert!(matches!(
         remote
@@ -4010,6 +4020,7 @@ async fn cc_remote_same_and_cc_cli_reach_the_populated_remote_daemon() {
         ));
     }
     drop((local_stream, remote_stream));
+    SshStage::RemovedSession.report();
 
     let run = support::cli_stdout(
         support::ssh_cli()
@@ -4037,6 +4048,7 @@ async fn cc_remote_same_and_cc_cli_reach_the_populated_remote_daemon() {
     assert!(run.contains(id));
     let list = support::cli_stdout(support::ssh_cli().arg("ls").output().await.unwrap());
     assert!(list.contains(id) && !list.contains(decoy.as_str()));
+    SshStage::RanCli.report();
     support::assert_cli_attach_and_send(support::ssh_cli, id, "first remote CLI prompt").await;
     support::settled(&remote, &session.id, 2).await;
     let logs = support::cli_stdout(
@@ -4051,6 +4063,8 @@ async fn cc_remote_same_and_cc_cli_reach_the_populated_remote_daemon() {
             && logs.contains("live cli fixture")
             && !logs.contains("caller account only")
     );
+
+    SshStage::MatchedCliLogs.report();
 
     async fn until_waiting(stream: &mut Attachment) -> (Vec<Value>, (bool, bool), String) {
         let mut items = Vec::new();
@@ -4275,7 +4289,16 @@ async fn cd_lifecycle_starts_on_demand_without_daemon_management_commands() {
         !lease.with_extension("log").exists(),
         "CD-LIFECYCLE: no startup before a client requests a conversation operation"
     );
-    support::cli_stdout(cli().arg("ls").output().await.unwrap());
+    let listed = cli().arg("ls").output().await.unwrap();
+    assert!(
+        listed.status.success(),
+        "first Chat list did not start its daemon: {}
+fixture daemon log: {}",
+        String::from_utf8_lossy(&listed.stderr),
+        std::fs::read_to_string(lease.with_extension("log"))
+            .unwrap_or_else(|error| format!("could not read daemon log: {error}"))
+    );
+    support::cli_stdout(listed);
     let live = artifactize_chat_client::Client::local_with_daemon(
         state.clone(),
         root.path().join("cannot-start-another"),

@@ -14,6 +14,7 @@ use tokio::{
     time::{self, Instant},
 };
 
+pub mod mcp;
 mod model;
 #[cfg(test)]
 mod tests;
@@ -275,6 +276,9 @@ impl Client {
                 }
                 Request::Usage | Request::SessionUsage { .. } => {
                     "Update the Chat daemon on the host to show what Chat cost."
+                }
+                request if request.required_revision() == wire::MCP_REVISION => {
+                    "Update or restart the Chat daemon on the host to manage MCP servers."
                 }
                 _ => "Update the Chat daemon on the host to answer agent questions.",
             };

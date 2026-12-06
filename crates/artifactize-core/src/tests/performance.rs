@@ -965,39 +965,9 @@ async fn apply_finished_run(
 async fn live_at_boundary() -> u64 {
     // The retention runtime has one blocking worker. A sample queued there runs
     // after prior blocking jobs have returned and released their task bookkeeping.
-    tokio::task::spawn_blocking(settled_live).await.unwrap()
-}
-
-/// The live bytes once the process is quiet. A SQLite connection answers its close from its
-/// own worker thread, which then still has to exit and free its thread and channel state; a
-/// busy machine can sample in between. Until the thread count and the live bytes hold still,
-/// what is about to be freed is not yet retained. Memory an action keeps stays counted.
-fn settled_live() -> u64 {
-    const STEADY: usize = 5;
-    const PAUSE: Duration = Duration::from_millis(2);
-    const PATIENCE: Duration = Duration::from_secs(5);
-    let deadline = std::time::Instant::now() + PATIENCE;
-    let mut last = (process_threads(), LIVE.load(Relaxed));
-    let mut steady = 0;
-    while steady < STEADY && std::time::Instant::now() < deadline {
-        std::thread::sleep(PAUSE);
-        let next = (process_threads(), LIVE.load(Relaxed));
-        if next == last {
-            steady += 1;
-        } else {
-            (last, steady) = (next, 0);
-        }
-    }
-    last.1
-}
-
-/// The process's threads where the platform lists them; elsewhere the live bytes alone settle.
-fn process_threads() -> usize {
-    #[cfg(target_os = "linux")]
-    if let Ok(tasks) = fs::read_dir("/proc/self/task") {
-        return tasks.count();
-    }
-    0
+    tokio::task::spawn_blocking(|| LIVE.load(Relaxed))
+        .await
+        .unwrap()
 }
 
 async fn record_retained(

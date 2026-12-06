@@ -171,20 +171,78 @@ pub const AUTH_LINK_MARKER: &str = "Open the following link to authenticate the 
 
 static NEXT_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
 
-/// MCP server descriptor sent in `session/new` and `session/load`.
-#[derive(Debug, Clone, Serialize)]
-pub struct McpServer {
-    pub name: String,
-    #[serde(serialize_with = "crate::platform::path_serde::native::serialize_path")]
-    pub command: std::path::PathBuf,
-    pub args: Vec<String>,
-    pub env: Vec<McpEnv>,
+/// Standard ACP MCP descriptor. Stdio has no `type` discriminator on the wire.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum McpServer {
+    Stdio {
+        name: String,
+        #[serde(serialize_with = "crate::platform::path_serde::native::serialize_path")]
+        command: std::path::PathBuf,
+        args: Vec<String>,
+        env: Vec<McpEnv>,
+    },
+    Remote {
+        name: String,
+        #[serde(rename = "type")]
+        transport: McpRemoteTransport,
+        url: url::Url,
+        headers: Vec<McpEnv>,
+    },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+impl McpServer {
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Stdio { name, .. } | Self::Remote { name, .. } => name,
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpEnv {
     pub name: String,
     pub value: String,
+}
+
+impl std::fmt::Debug for McpEnv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpEnv")
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum McpRemoteTransport {
+    Http,
+    Sse,
+}
+
+/// ACP requires stdio; HTTP and SSE are independent opt-ins.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpCapabilities {
+    #[serde(default)]
+    pub http: bool,
+    #[serde(default)]
+    pub sse: bool,
+}
+
+impl McpCapabilities {
+    pub fn supports(self, server: &McpServer) -> bool {
+        match server {
+            McpServer::Stdio { .. } => true,
+            McpServer::Remote {
+                transport: McpRemoteTransport::Http,
+                ..
+            } => self.http,
+            McpServer::Remote {
+                transport: McpRemoteTransport::Sse,
+                ..
+            } => self.sse,
+        }
+    }
 }
 
 /// Typed agent capabilities extracted from `initialize`.
@@ -204,6 +262,7 @@ pub struct AgentCapabilities {
     pub auth_methods: Vec<crate::AuthMethod>,
     /// What the agent accepts in a prompt besides text and links.
     pub prompt: PromptCapabilities,
+    pub mcp: McpCapabilities,
 }
 
 /// Typed result of `initialize`.
@@ -857,6 +916,10 @@ impl Connection {
                 .system_prompt
                 .is_some(),
             auth_methods: auth_methods(result.auth_methods, &self.redactor),
+            mcp: match result.agent_capabilities.mcp_capabilities {
+                Some(RawMcpCapabilities::Offered(offered)) => offered,
+                _ => McpCapabilities::default(),
+            },
             prompt: match result.agent_capabilities.prompt_capabilities {
                 Some(RawPromptCapabilities::Offered(offered)) => offered,
                 _ => PromptCapabilities::default(),
@@ -2050,6 +2113,10 @@ impl IsolatedConnection {
         self.connection.authenticate(method).await
     }
 
+    pub(crate) fn mcp_capabilities(&self) -> Option<McpCapabilities> {
+        self.connection.capabilities().map(|caps| caps.mcp)
+    }
+
     /// The sign-in methods the agent advertised when it was initialized.
     pub(crate) fn auth_methods(&self) -> Vec<crate::AuthMethod> {
         self.connection
@@ -2902,8 +2969,18 @@ struct RawCapabilities {
     auth: RawAuthCapabilities,
     #[serde(default)]
     prompt_capabilities: Option<RawPromptCapabilities>,
+    #[serde(default)]
+    mcp_capabilities: Option<RawMcpCapabilities>,
     #[serde(default, rename = "_meta")]
     meta: RawAgentMeta,
+}
+
+/// A malformed `mcpCapabilities` does not opt in to an optional transport.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawMcpCapabilities {
+    Offered(McpCapabilities),
+    Other(serde::de::IgnoredAny),
 }
 
 /// A malformed `promptCapabilities` offers nothing beyond text and links.

@@ -582,6 +582,7 @@ async fn a_persons_name_wins_over_the_agents_title_until_it_is_cleared() {
         runtime_fingerprint: String::new(),
         warm_owner: None,
         handoff_owed: false,
+        mcp: None,
     };
     assert!(
         chat.receipts

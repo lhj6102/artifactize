@@ -432,6 +432,29 @@ impl Daemon {
             Request::CachedAgentCatalogues => {
                 Reply::AgentCatalogues(cast(chat.agent_catalogues().await?)?)
             }
+            Request::McpSettings { plugin, project } => {
+                Reply::McpSettings(chat.receipts().mcp_settings(plugin, project).await?)
+            }
+            Request::McpAdd { server } => {
+                Reply::McpServer(chat.receipts().save_mcp(None, server).await?)
+            }
+            Request::McpEdit { name, server } => {
+                Reply::McpServer(chat.receipts().save_mcp(Some(name), server).await?)
+            }
+            Request::McpRemove { name } => Reply::Flag(chat.receipts().remove_mcp(name).await?),
+            Request::McpSetEnabled { name, enabled } => {
+                Reply::McpServer(chat.receipts().enable_mcp(name, enabled).await?)
+            }
+            Request::McpSetPluginEnabled {
+                name,
+                project,
+                enabled,
+            } => {
+                chat.receipts()
+                    .enable_mcp_plugin(name, project, enabled)
+                    .await?;
+                Reply::Accepted
+            }
             Request::Probe { agent, refresh } => Reply::AgentAvailability(cast(
                 chat.probe_agent(&cast(agent)?, None, refresh).await,
             )?),
@@ -679,6 +702,9 @@ fn sessions(saved: Vec<chat::Session>) -> Result<Vec<client::Session>, String> {
     saved.into_iter().map(session).collect()
 }
 fn session(saved: chat::Session) -> Result<client::Session, String> {
+    let mcp = saved.acp_binding.as_ref()
+        .filter(|binding| binding.worktree == saved.worktree && matches!(&saved.target, Some(chat::ChatTarget::Acp { agent, .. }) if agent == &binding.agent_id))
+        .and_then(|binding| binding.mcp.clone());
     Ok(client::Session {
         id: saved.id.as_str().parse()?,
         branch: cast(saved.branch())?,
@@ -697,6 +723,7 @@ fn session(saved: chat::Session) -> Result<client::Session, String> {
         running: saved.running,
         waiting_permission: saved.waiting_permission,
         unavailable: saved.unavailable,
+        mcp,
     })
 }
 fn view(saved: chat::View) -> Result<client::View, String> {
