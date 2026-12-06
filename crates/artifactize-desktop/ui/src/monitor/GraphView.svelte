@@ -104,9 +104,12 @@
   /** The zoom from which an Artifact's name reads: bringing a found one into view zooms in to
    * it, never out. */
   const READABLE = 0.75;
-  /** A graph of more drawings than this keeps as elements only those in view: the window stays
-   * quick to pan and zoom. */
-  const DRAWN = 500;
+  /** A graph with more than this many drawn nodes keeps as DOM elements only those in view so
+   * zooming and opening Detail stay responsive instead of mounting hundreds of elements at once. */
+  const DRAWN = 80;
+  /** A graph with more than this many edges offloads edge drawing to the canvas layer instead of
+   * mounting hundreds of SVG Bezier paths in the DOM. */
+  const DRAWN_EDGES = 150;
   /** How the whole graph fits, its first view and Fit View: never enlarged beyond its nodes'
    * own size, only the person's own zooming goes further. */
   const FIT: Fit = { minZoom: MIN_ZOOM, maxZoom: 1, padding: 0.1 };
@@ -141,8 +144,8 @@
   );
   /** The whole graph, as Fit View fits it. */
   const bounds = $derived(laid.bounds);
-  /** More Artifacts than the window keeps as elements: the canvas draws what they do not. */
-  const large = $derived(drawn.length > DRAWN);
+  /** More Artifacts or edges than the window keeps as elements: the canvas draws what they do not. */
+  const large = $derived(drawn.length > DRAWN || lines.length > DRAWN_EDGES);
   /** The Artifacts in view are painted as blocks while the zoom alone makes their names too
    * small to read (D-GRAPH-2), never for how many are in view. A zoom of 0 shows nothing yet: the
    * canvas has no size its first fit could use. */
