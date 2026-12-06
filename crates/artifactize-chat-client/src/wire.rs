@@ -6,9 +6,12 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// The newest client/daemon protocol revision this side speaks. Bump it for a change a peer of
 /// the revision before would misread or silently drop, and keep speaking the older ones it can.
-pub const REVISION: u16 = MCP_REVISION;
+pub const REVISION: u16 = PROJECTS_REVISION;
 /// The first revision supporting managed MCP servers.
 pub(crate) const MCP_REVISION: u16 = 6;
+/// The first revision that opens a folder as a project: an older daemon has no such request.
+/// Revisions 7 and 8 are taken by changes made beside this one.
+pub(crate) const PROJECTS_REVISION: u16 = 9;
 /// The oldest revision this side still speaks.
 pub const MINIMUM_REVISION: u16 = 1;
 /// The first revision supporting inline questions.
@@ -52,6 +55,12 @@ pub enum Request {
     Projects {
         #[serde(with = "crate::platform::path_serde::option")]
         launch: Option<PathBuf>,
+    },
+    /// Keep a folder as a project, listed from then on with its checkout's branches even before
+    /// it has a session. A folder inside a Git checkout opens that checkout.
+    OpenProject {
+        #[serde(with = "crate::platform::path_serde")]
+        folder: PathBuf,
     },
     Sessions {
         #[serde(with = "crate::platform::path_serde::option")]
@@ -284,6 +293,7 @@ impl Request {
             | Self::McpRemove { .. }
             | Self::McpSetEnabled { .. }
             | Self::McpSetPluginEnabled { .. } => MCP_REVISION,
+            Self::OpenProject { .. } => PROJECTS_REVISION,
             _ => 1,
         }
     }
@@ -297,6 +307,7 @@ impl Request {
             Self::Create { workspace, .. }
             | Self::CreateDefault { workspace, .. }
             | Self::AgentSessions { workspace }
+            | Self::OpenProject { folder: workspace }
             | Self::OpenAgentSession { workspace, .. }
             | Self::Move { workspace, .. }
             | Self::DefaultTarget { workspace, .. }
@@ -316,6 +327,7 @@ pub enum Reply {
     Flag(bool),
     String(String),
     Projects(BranchListing),
+    Project(Branch),
     Sessions(Vec<Session>),
     AgentSessions(AgentSessions),
     Session(Box<Session>),

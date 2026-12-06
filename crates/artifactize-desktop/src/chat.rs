@@ -12,6 +12,7 @@ use crate::{
     ids::{RunKey, SessionKey},
 };
 
+pub(crate) mod first_run;
 pub(crate) mod mcp;
 pub(crate) mod mention;
 pub(crate) mod notice;

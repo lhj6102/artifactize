@@ -225,6 +225,7 @@
     ...MODES.map((item) => ({ id: `app.mode.${item.mode}`, group: "App", label: `Show ${item.label}`, keys: item.keys, run: () => show(item.mode) })),
     { id: "app.pane", group: "App", label: "Show or hide the Pane", keys: "Ctrl+B", run: () => void togglePane() },
     { id: "chat.new", group: "App", label: "New chat", run: () => { show("chat"); app.newChat(); } },
+    { id: "chat.open-folder", group: "App", label: "Open folder…", run: () => { show("chat"); app.chat.openFolder(); } },
     { id: "app.search", group: "App", label: "Search the branches", keys: "/ · Ctrl+F", run: () => void search() },
     { id: "app.filter", group: "App", label: "Filter the reviews", run: () => void filter() },
     { id: "app.open-id", group: "App", label: "Open a request by ID", keys: "Ctrl+O", run: () => (app.asking = true) },

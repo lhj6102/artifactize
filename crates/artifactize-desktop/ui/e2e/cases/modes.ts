@@ -4,10 +4,10 @@ import { renameSync } from "node:fs";
 import { AGY_SAVED_REPLY, AGY_SAVED_TITLE, AGY_VERIFY_ANSWER, AGY_VERIFY_PROMPT } from "../fixtures/agy-protocol.ts";
 import { antigravity } from "../fixtures/antigravity.ts";
 import { claudeCode } from "../fixtures/claude.ts";
-import { CHAT_ANSWER, CHAT_GATE, CHAT_MODEL, DEFAULT_MODEL, GRAPH_ANSWER, GRAPH_GATE, GRAPH_PROMPT, NEXT_DELTA, CONTINUE_ANSWER, CONTINUE_PROMPT, installChatProvider, PARTIAL_ANSWER, QUIT_PROMPT, STOP_PROMPT, STOP_STREAM_CLOSED, WORK_PROMPT } from "../fixtures/chat.ts";
+import { CHAT_ANSWER, CHAT_GATE, CHAT_MODEL, DECLARE_ANSWER, DEFAULT_MODEL, GRAPH_ANSWER, GRAPH_GATE, GRAPH_PROMPT, NEXT_DELTA, CONTINUE_ANSWER, CONTINUE_PROMPT, installChatProvider, PARTIAL_ANSWER, QUIT_PROMPT, STOP_PROMPT, STOP_STREAM_CLOSED, WORK_PROMPT } from "../fixtures/chat.ts";
 import { runtimeProfile } from "../fixtures/declarations.ts";
-import { addRepository, artifactize, cli, createRelease, environment, request, requests } from "../fixtures/repo.ts";
-import { exists, nativePath, readText, writeText } from "../portable.ts";
+import { addRepository, artifactize, cli, createEmpty, createRelease, declareRelease, environment, git, initRepo, request, requests, verifyWaiting } from "../fixtures/repo.ts";
+import { exists, makeDirectory, nativePath, readText, writeText } from "../portable.ts";
 import { portablePath } from "../platform.ts";
 import { scenario, type Scenario } from "../scenario.ts";
 import type { App } from "../views/app.ts";
@@ -418,6 +418,55 @@ export const scenarios: Scenario[] = [
       await app.chat.finished();
       const ends = await app.chat.turnEnds();
       assert.ok(ends.some((end) => /^(Stopped|Interrupted)/.test(end)), `quitting stopped the running turn instead of resuming it: ${JSON.stringify(ends)}`);
+    },
+  }),
+  scenario<{ notes: string }>({
+    id: "chat-first-run",
+    title: "a new machine's Chat shows Get started; Open folder… makes a Git checkout with no Run a project and New chat opens on it, whose empty session offers to draft declarations and to verify, and the draft starter sends its prompt; a plain folder opened from the Pane is still a project after a restart, and a first Run started elsewhere takes the checklist away",
+    journeys: ["J-CHAT-FIRST-RUN", "J-PROJECT-OPEN", "J-CHAT-STARTERS"],
+    prepare: async (owned) => {
+      // No Run, no launch folder: Chat knows no project. The fixture's API keys count as an
+      // agent set up (J-ONBOARD), and its chat provider answers.
+      const fixture = createEmpty(owned);
+      initRepo(fixture);
+      writeText(nativePath(fixture.repo, "README.md"), "# A project without declarations\n");
+      git(fixture, fixture.repo, "add", ".");
+      git(fixture, fixture.repo, "commit", "-qm", "Start");
+      const notes = makeDirectory(nativePath(fixture.root, "notes"));
+      await installChatProvider(owned, fixture);
+      return { fixture, data: { notes: portablePath(notes) } };
+    },
+    run: async (app, { fixture, data: { notes } }) => {
+      await app.mode("Chat");
+      const steps = await app.chat.firstRunUntil(["Connect an agent"], "Get started: an agent set up, no project, no Run");
+      assert.deepEqual(steps.map((step) => [step.name, step.action, step.usable]), [
+        ["1. Connect an agent", null, false],
+        ["2. Open a project", "Open folder…", true],
+        ["3. Verify for the first time", "New chat", false],
+      ]);
+      // Open folder… from the checklist: the checkout is a project, and New chat opens on it.
+      await app.chat.openFolder(portablePath(fixture.repo), "checklist");
+      await app.chat.createFromDialog("repo / master");
+      assert.ok((await app.chat.projects()).some((project) => project.name === "repo"), "the Pane lists the opened checkout");
+      // Its empty session offers, for a checkout without declarations or Runs, to draft them and to verify.
+      await app.until(async () => (await app.chat.starters()).map((card) => card.name).join() === "Draft Artifact declarations,Verify this branch", "the empty session offers to draft declarations and to verify");
+      await app.chat.model(CHAT_MODEL, DEFAULT_MODEL);
+      await app.chat.start("Draft Artifact declarations", DECLARE_ANSWER);
+      // Open folder… after the Pane's projects: a folder outside Git is a project of its own.
+      await app.chat.openFolder(notes, "pane");
+      assert.equal(await app.chat.newChatBranch(), "notes");
+      await app.chat.cancelNewChat();
+      await app.until(async () => (await app.chat.projects()).some((project) => project.name === "notes"), "the Pane lists the opened folder");
+    },
+    restarted: async (app, { fixture }) => {
+      await app.mode("Chat");
+      // Both projects are kept; the folder has no session and no Run.
+      await app.until(async () => (await app.chat.projects()).map((project) => project.name).sort().join() === "notes,repo", "the Pane lists both opened projects again");
+      await app.chat.firstRunUntil(["Connect an agent", "Open a project"], "Get started: a project known, the first verify still to do");
+      // A first Run started from the CLI ticks the last step, and the checklist is gone.
+      declareRelease(fixture);
+      await verifyWaiting(fixture);
+      assert.equal(await app.chat.startLine(), "Choose a session in the Pane, or start one with New chat.");
     },
   }),
 ];

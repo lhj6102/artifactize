@@ -1814,6 +1814,111 @@ it("shows what a message carried under it and an agent's images, files and links
   expect(calls.some(({ cmd }) => cmd === "chat_open_link")).toBe(false);
 });
 
+it("walks a new machine through Get started: an agent set up, a folder opened as a project, then a first verify (J-CHAT-FIRST-RUN, J-PROJECT-OPEN)", async () => {
+  const opened = { key: branchKey("main"), project: "notes", name: "main", workspace: "/work/notes" };
+  let projects: typeof opened[] = [];
+  const { calls } = backendWith((cmd, args) => {
+    switch (cmd) {
+      case "chat_list":
+        return [];
+      case "chat_branches":
+        return projects;
+      case "agents_set_up":
+        return true;
+      case "chat_first_run":
+        return { verified: false };
+      case "chat_open_project":
+        if ((args as { folder: string }).folder !== opened.workspace) return Promise.reject({ kind: "action", message: "/work/missing is not a folder this computer can open." });
+        projects = [opened];
+        return opened;
+      default:
+        return undefined;
+    }
+  });
+  const { app } = show();
+  const checklist = await screen.findByRole("region", { name: "Get started" });
+  const steps = within(checklist).getAllByRole("listitem");
+  expect(steps.map((step) => step.textContent?.replace(/\s+/g, " ").trim())).toEqual([
+    expect.stringMatching(/^1\. Connect an agent/),
+    expect.stringMatching(/^2\. Open a project.*Open folder…$/),
+    expect.stringMatching(/^3\. Verify for the first time.*New chat$/),
+  ]);
+  // The agent is set up: its step is done and offers nothing; the first verify waits for a project.
+  expect(within(steps[0]).queryByRole("button")).toBeNull();
+  expect(within(steps[0]).getByLabelText("Done")).toBeTruthy();
+  expect(within(steps[2]).getByRole<HTMLButtonElement>("button", { name: "New chat" }).disabled).toBe(true);
+
+  await fireEvent.click(within(steps[1]).getByRole("button", { name: "Open folder…" }));
+  const dialog = await screen.findByRole("dialog", { name: "Open folder" });
+  const field = within(dialog).getByRole<HTMLInputElement>("textbox", { name: "Folder" });
+  const open = within(dialog).getByRole<HTMLButtonElement>("button", { name: "Open" });
+  expect(open.disabled).toBe(true);
+  // A folder the library refuses says why, and the dialog stays.
+  await fireEvent.input(field, { target: { value: "/work/missing" } });
+  await fireEvent.click(open);
+  expect((await within(dialog).findByRole("alert")).textContent).toBe("/work/missing is not a folder this computer can open.");
+  await fireEvent.input(field, { target: { value: opened.workspace } });
+  await fireEvent.submit(field.form!);
+  // Opened: the project is in the Pane and New chat opens on its branch.
+  const created = await screen.findByRole("dialog", { name: "New chat" });
+  await waitFor(() => expect(within(created).getByRole<HTMLSelectElement>("combobox", { name: "Branch" }).value).toBe(opened.workspace));
+  expect(screen.queryByRole("dialog", { name: "Open folder" })).toBeNull();
+  expect(await screen.findByRole("button", { name: "notes" })).toBeTruthy();
+  expect(calls.filter(({ cmd }) => cmd === "chat_open_project").map(({ args }) => args.folder)).toEqual(["/work/missing", opened.workspace]);
+  app.chat.creating = false;
+  await waitFor(() => {
+    const now = within(screen.getByRole("region", { name: "Get started" })).getAllByRole("listitem");
+    expect(within(now[1]).queryByRole("button")).toBeNull();
+    expect(within(now[2]).getByRole<HTMLButtonElement>("button", { name: "New chat" }).disabled).toBe(false);
+  });
+});
+
+it("shows no checklist once an agent is set up, a project is known and a Run was started (J-CHAT-FIRST-RUN)", async () => {
+  backendWith((cmd) => (cmd === "agents_set_up" ? true : cmd === "chat_first_run" ? { verified: true } : undefined));
+  show();
+  await screen.findByText("Choose a session in the Pane, or start one with New chat.");
+  await waitFor(() => expect(screen.queryByRole("region", { name: "Get started" })).toBeNull());
+});
+
+it("offers an empty session the starters of its checkout, each sending its one prompt and leaving the draft (J-CHAT-STARTERS)", async () => {
+  const fix = "Run run-9 of this branch ended RED. Read it (artifactize:run/run-9), fix what it found, and verify again.";
+  const { calls, state } = backendWith((cmd) => (cmd === "chat_starters" ? [
+    { kind: "fix", title: "Fix the latest failing Run", detail: "run-9 ended RED.", prompt: fix, run: "run-9" },
+    { kind: "verify", title: "Verify this branch", detail: "Run its evals and say what fails or waits for a person.", prompt: "Verify this branch.", run: null },
+  ] : undefined));
+  show();
+  await fireEvent.click(await screen.findByRole("button", { name: /Fix checkout rounding/ }));
+  const starters = await screen.findByRole("group", { name: "Start with" });
+  const cards = await within(starters).findAllByRole("button");
+  // Each card is named by its name, and described by its line.
+  expect(cards.map((card) => [card.getAttribute("aria-labelledby"), card.getAttribute("aria-describedby")].map((id) => document.getElementById(id!)?.textContent))).toEqual([
+    ["Fix the latest failing Run", "run-9 ended RED."],
+    ["Verify this branch", "Run its evals and say what fails or waits for a person."],
+  ]);
+  expect(within(starters).getByRole("button", { name: "Verify this branch" })).toBe(cards[1]);
+  expect(calls.find(({ cmd }) => cmd === "chat_starters")?.args.worktree).toBe(session.worktree);
+  const composer = screen.getByLabelText<HTMLTextAreaElement>("Message");
+  await fireEvent.input(composer, { target: { value: "and the tax line" } });
+  await fireEvent.click(cards[0]);
+  await waitFor(() => expect(calls.filter(({ cmd }) => cmd === "chat_send").map(({ args }) => args.text)).toEqual([fix]));
+  // The prompt is the session's first message; the starters are gone and the draft stays.
+  expect(state.turns.map((turn) => turn.user)).toEqual([fix]);
+  await waitFor(() => expect(screen.queryByRole("group", { name: "Start with" })).toBeNull());
+  expect(screen.getByLabelText<HTMLTextAreaElement>("Message").value).toBe("and the tax line");
+});
+
+it("makes the starters unavailable while the session has no target", async () => {
+  const { state } = backendWith((cmd) => (cmd === "chat_starters" ? [
+    { kind: "declare", title: "Draft Artifact declarations", detail: "This project has no .artifactize/ folder yet.", prompt: "Draft them.", run: null },
+  ] : undefined));
+  state.session = { ...session, target: null };
+  show();
+  await fireEvent.click(await screen.findByRole("button", { name: /Fix checkout rounding/ }));
+  const card = await within(await screen.findByRole("group", { name: "Start with" })).findByRole<HTMLButtonElement>("button", { name: "Draft Artifact declarations" });
+  expect(card.disabled).toBe(true);
+  expect(card.title).toBe("Choose a model to send");
+});
+
 it("says in the conversation which MCP servers a session started without and that it has no Run references, and opens MCP settings", async () => {
   const { state } = backend();
   state.session = {

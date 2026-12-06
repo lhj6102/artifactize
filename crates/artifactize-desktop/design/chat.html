@@ -367,6 +367,74 @@
   <li><span class="n">34</span><div><b>Move chat</b><span>One field, <b>Checkout</b>, a choice of the live checkouts as New chat lists them, the session's own first; one quiet line says what moves; Move, the primary, is disabled on the session's own checkout. A refusal says why under the field and moves nothing.</span></div></li>
 </ol>
 
+<figure class="figure">
+<div class="stage" style="--w: 1280; --h: 320">
+<div class="stage-inner">
+<div class="m-window" style="grid-template-rows: minmax(0, 1fr)">
+  <div class="m-screen" style="position: relative">
+    <section class="m-pane"><div class="m-pane-top"><span class="m-new"><span class="m-icon i-new-chat"></span>New chat</span><span class="m-tool" aria-label="Search chats" title="Search chats"><span class="m-icon i-find"></span></span></div>
+      <div class="m-chatlist"><p class="m-group-label">Projects</p><div class="m-chat-project"><span class="m-icon i-folder-open"></span><span class="m-item-name">shop</span></div><div class="m-chat-project m-open-folder hover"><span class="m-icon i-folder"></span><span class="m-item-name">Open folder…</span></div></div></section>
+    <div class="m-divider"></div>
+    <section class="m-main"><div class="m-stage-head"><span class="m-stage-left"></span><span class="m-stage-mid"></span><span class="m-stage-tools"></span></div>
+      <div class="m-firstrun">
+        <p class="m-label">Get started</p>
+        <div class="m-step done"><span class="m-icon i-green"></span><span class="m-step-text"><span class="m-step-name">1. Connect an agent</span><span class="m-step-detail">Sign in to an agent's CLI, or set up an API provider.</span></span></div>
+        <div class="m-step done"><span class="m-icon i-green"></span><span class="m-step-text"><span class="m-step-name">2. Open a project</span><span class="m-step-detail">Any folder; one in a Git checkout brings its branches.</span></span></div>
+        <div class="m-step"><span class="m-icon i-queued"></span><span class="m-step-text"><span class="m-step-name">3. Verify for the first time</span><span class="m-step-detail">Start a chat on a branch and ask its agent to verify it.</span></span><span class="m-button small">New chat</span></div>
+      </div>
+    </section>
+    <div class="m-dialog" style="top: 24px; left: 78%; width: 420px">
+      <h2>Open folder</h2>
+      <div class="m-field"><span class="m-name">Folder</span><div class="m-input text focused"><span>/home/ana/shop</span><span class="m-caret"></span></div></div>
+      <p class="m-quiet">It stays among Chat's projects, so a chat can work in it before its first Run; a folder in a Git checkout opens that checkout and its branches.</p>
+      <div class="m-dialog-actions"><span class="m-button">Cancel</span><span class="m-button primary">Open</span></div>
+    </div>
+  </div>
+</div>
+<span class="callout" style="left: 220px; top: 98px">35</span>
+<span class="callout" style="left: 700px; top: 40px">36</span>
+<span class="callout" style="left: 820px; top: 132px">37</span>
+<span class="callout" style="left: 1240px; top: 40px">38</span>
+</div>
+<figcaption>Stage 1280 × 320. A new machine's Chat with no session shown: an agent connected and a folder opened, the first verify still to do; beside it the Open folder dialog, as Open folder… opened it before.</figcaption>
+</figure>
+
+<ol class="notes">
+  <li><span class="n">35</span><div><b>Open folder…</b><span>The row after the projects, as theirs: the folder icon in their icon column and its words in <code>--ink-2</code>.</span></div></li>
+  <li><span class="n">36</span><div><b>Get started</b><span>The first-run checklist where the main area says how to start, in the plan's look: three steps in order, each its name over one quiet line.</span></div></li>
+  <li><span class="n">37</span><div><b>Step to do</b><span>Its one action at its right, a small button; a step done keeps its place, its mark the done icon and its name quieter.</span></div></li>
+  <li><span class="n">38</span><div><b>Open folder</b><span>One field, the folder's full path; one quiet line says what opening does; Open, the primary, once something is typed.</span></div></li>
+</ol>
+
+<figure class="figure">
+<div class="stage" style="--w: 760; --h: 300">
+<div class="stage-inner">
+<div class="m-window" style="grid-template-rows: minmax(0, 1fr); background: var(--surface-app)">
+  <div class="m-chat" style="position: relative; border-top: 0">
+    <div class="m-convo"></div>
+    <div class="m-composer">
+      <div class="m-starters">
+        <div class="m-starter hover"><span class="m-icon i-red tone-red"></span><span class="m-step-text"><span class="m-step-name">Fix the latest failing Run</span><span class="m-step-detail">run-4FT2KQ ended RED.</span></span></div>
+        <div class="m-starter"><span class="m-icon i-verify"></span><span class="m-step-text"><span class="m-step-name">Verify this branch</span><span class="m-step-detail">Run its evals and say what fails or waits for a person.</span></span></div>
+      </div>
+      <div class="m-composer-box">
+        <div class="m-composer-text"><span style="color: var(--ink-2)">Ask the agent to work on this branch…</span></div>
+        <div class="m-composer-row"><span class="m-picker">Claude <span class="m-picker-effort">· Opus 5.5 · high</span><span class="m-icon i-unfold"></span></span><span class="m-spacer"></span><span class="m-icon-button primary disabled" aria-label="Send"><span class="m-icon i-send"></span></span></div>
+      </div>
+    </div>
+  </div>
+</div>
+<span class="callout" style="left: 200px; top: 150px">39</span>
+<span class="callout" style="left: 560px; top: 150px">40</span>
+</div>
+<figcaption>Stage 760 × 300. A new session on a branch whose newest Run ended RED: its starters above the composer, the pointer on the first.</figcaption>
+</figure>
+
+<ol class="notes">
+  <li><span class="n">39</span><div><b>Starter</b><span>A quiet card on the panel surface: an icon of what it asks, its name, and one line about the checkout; the whole card is its button, its edge stepping up under the pointer.</span></div></li>
+  <li><span class="n">40</span><div><b>By the checkout</b><span>Fix while the newest ended Run is RED or ERROR, Draft Artifact declarations while there is no <code>.artifactize/</code>, Verify this branch always; they are gone once a message is sent.</span></div></li>
+</ol>
+
 <h2>Rules</h2>
 <dl class="rules">
   <dt id="D-CHAT-1">D-CHAT-1</dt>
@@ -409,6 +477,12 @@
   <dd>A session's actions (J-CHAT-SESSIONS) open from the more icon alone, <i>Chat actions</i> its accessible name and tooltip, in <code>--ink-2</code> (<code>--ink</code> under the pointer and while its menu is open): on a session's row, its last 36px cell, the row's whole height its button, standing in the age's place while the pointer or the keyboard is on the row or its menu is open, the row lit whole as under the pointer (D-CHAT-1); among the stage tools, a stage tool (D-MAIN-1) right after the group separator and before Move (D-CHAT-12). A click opens the menu under it, its right edge on the icon's, 4px below, raised (D-SYS-2) as the app's menus are: <code>--surface-raised</code>, a 1px <code>--line-panel</code> border, <code>--radius-chip</code>, the dialog's shadow, 4px padding, at least 200px wide; its rows <code>--row</code> high in the menu's ink at the row's weight with <code>--radius-control</code>, the row under the pointer or the keyboard on the <code>--selection</code> background, an unavailable row in <code>--ink-3</code> with why as its tooltip: <b>Rename…</b>, <b>Pin</b> or <b>Unpin</b>, <b>Archive</b> or <b>Unarchive</b>, a 1px <code>--line-group</code> separator, then <b>Remove…</b>. A pinned session's row carries the pin icon before its age (D-CHAT-1). An archived session shown has, above its composer, the line of D-CHAT-12's unavailable session: <i>This chat is archived.</i> in <code>--ink-2</code> at <code>--text-small</code>, then <b>Unarchive</b> as a small quiet button; its composer reads as off. <span class="avoid">a menu that opens on hover; actions drawn on every row while nothing is on it; Pin and Archive as two toggles of one row; a badge, dot or colour for a pinned or archived session; an archived session's composer that takes text; Remove in red or as the menu's first row.</span></dd>
   <dt id="D-CHAT-20">D-CHAT-20</dt>
   <dd><b>Rename chat</b> and <b>Remove chat</b> are dialogs as the overlays draw one (D-OVL-1), 420px wide. Rename chat has one field, <b>Name</b>, a text field on <code>--surface-input</code> inside <code>--line-input</code> holding the name the session is shown by, selected, its placeholder <i>The chat's own title</i> in <code>--ink-2</code> once emptied; then Cancel and the primary Rename. Remove chat names the session, as its row does, in <code>--ink</code>, then one <code>--ink-2</code> sentence at <code>--text-small</code>: <i>Its conversation is removed from Artifactize for good; the agent keeps its own record, which ACP cannot delete.</i>; then Cancel and the primary Remove. What the library refuses says why in <code>--red</code> at <code>--text-small</code> under the field or the sentence, the dialog staying open. <span class="avoid">a second sentence or a checkbox to confirm; Remove as a destructive red button; renaming in place in the Pane's row.</span></dd>
+  <dt id="D-CHAT-23">D-CHAT-23</dt>
+  <dd><b>Open folder…</b> (J-PROJECT-OPEN) is one row after the Pane's projects, a project row's height, the folder icon in <code>--ink-2</code> in the folders' icon column and its words in <code>--ink-2</code>; under the pointer it highlights as a row does (D-CHAT-1). It opens <b>Open folder</b>, a dialog as the overlays draw one (D-OVL-1), 420px wide: one field, <b>Folder</b>, a text field on <code>--surface-input</code> inside <code>--line-input</code>, its placeholder <i>The folder's full path</i> in <code>--ink-2</code>; what the library refuses in <code>--red</code> at <code>--text-small</code> under it; one <code>--ink-2</code> line at <code>--text-small</code> saying what opening does; then Cancel and the primary Open, unavailable while the field is empty. <span class="avoid">a native folder picker as the only way in; Open folder in the top row beside New chat; a second confirmation.</span></dd>
+  <dt id="D-CHAT-24">D-CHAT-24</dt>
+  <dd>The first-run checklist (J-CHAT-FIRST-RUN) stands where the main area says how to start, at its top left under the stage header, no wider than the reading measure, in the plan's look (D-CHAT-13): <code>--surface-panel</code> inside <code>--line-group</code> with <code>--radius-control</code>, at <code>--text-small</code>, <i>Get started</i> as its label. Each step is one row: its mark in <code>--ink-3</code> (the queued icon to do, the done icon once done), its numbered name in <code>--ink</code> over one <code>--ink-2</code> line, and at its right, while it is to do, its one action as a small button (D-SYS-7); a step done keeps its place, its name in <code>--ink-2</code>. <span class="avoid">a wizard or a modal over the window; a progress bar; colour on a done step; the checklist once every step is done.</span></dd>
+  <dt id="D-CHAT-25">D-CHAT-25</dt>
+  <dd>An empty session's starters (J-CHAT-STARTERS) stand in Conversation just above the composer's box, in the composer's width, as a row of cards that wraps, each at least 180px wide with 8px between them: <code>--surface-panel</code> inside <code>--line-panel</code> with <code>--radius-control</code>, the whole card its button, an icon of what it asks in <code>--ink-3</code> (the fix's in its verdict's tone), its name in <code>--ink</code> over one <code>--ink-2</code> line at <code>--text-small</code>. Under the pointer its edge steps up to <code>--line-input</code>, as a button's does; unavailable, its name steps down to <code>--ink-3</code> and its tooltip says why. <span class="avoid">prompts as chips inside the composer; a starter that fills the composer instead of sending; starters on a session with a message.</span></dd>
   <dt id="D-CHAT-30">D-CHAT-30</dt>
   <dd>A session that started without some of the MCP servers Settings gives (J-CHAT-MCP) says so once, at the top of its conversation column, above its first message, in the quiet anatomy of a notice block (D-CHAT-13): one line at <code>--text-small</code> in <code>--ink-2</code>, <i>No Run references in this session: the Artifactize MCP server was off when it started.</i>, while the built-in server was off for it, so a missing Run reference is not taken for a failed verify; one line, <i>Started without</i> and each server left out by name with why in brackets (<i>the agent does not take HTTP servers</i>, <i>a Chat plugin has its name</i>), when the session's agent was not given some; then <i>MCP settings</i>, a quiet small button that opens Settings on MCP (D-SET-14). A session that started with every server and its Run references shows nothing. <span class="avoid">a banner, card or coloured line for it; the notice repeated per turn; a warning tone; the notice above the composer, where what the next message does is said.</span></dd>
 </dl>
