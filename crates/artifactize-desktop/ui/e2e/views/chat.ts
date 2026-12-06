@@ -187,7 +187,9 @@ export class Chat {
 
   /** Click `button` of the open Commit with evidence; the dialog closes as the message goes. */
   async commitWith(button: string): Promise<void> {
-    await this.browser.$(COMMIT).$(".dialog-actions").$(`button=${button}`).click();
+    const chosen = this.browser.$(COMMIT).$(".dialog-actions").$(`button=${button}`);
+    await chosen.waitForEnabled({ timeoutMsg: `${button} can send with the session's chosen model` });
+    await chosen.click();
     await this.browser.$(COMMIT).waitForDisplayed({ reverse: true, timeoutMsg: `Commit with evidence closed once ${button} was chosen` });
   }
 

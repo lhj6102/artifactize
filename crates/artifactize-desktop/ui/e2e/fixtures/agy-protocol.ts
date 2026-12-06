@@ -89,3 +89,14 @@ export const AGY_COMMIT_ASKED = "Commit the changes in this checkout with Git";
 export const AGY_PULL_REQUEST_ASKED = "Open a pull request for this branch";
 export const AGY_COMMIT_TITLE = "git commit";
 export const AGY_PULL_REQUEST_TITLE = "gh pr create";
+
+/** A cold ACP prompt can include earlier turns before its current message. Route only the
+ * current message; an attached resource or a prior request must not count as fresh input. */
+export function agyMessage(prompt: unknown): string {
+  const parts: { type?: unknown; text?: unknown }[] = Array.isArray(prompt) ? prompt : [];
+  const text = parts.find((part) => part?.type === "text")?.text;
+  if (typeof text !== "string") return "";
+  const boundary = "\n\nCurrent user message:\n";
+  const at = text.lastIndexOf(boundary);
+  return at < 0 ? text : text.slice(at + boundary.length);
+}

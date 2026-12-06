@@ -2239,6 +2239,35 @@ it("asks an agent to commit with the branch's latest Run as evidence, warning wh
   await waitFor(() => expect(calls.filter(({ cmd }) => cmd === "chat_send").at(-1)?.args.text).toBe(pullRequest));
 });
 
+it("keeps Commit with evidence open while the chosen target is being saved", async () => {
+  const target: ChatTarget = { engine: "acp", agent: "antigravity", config: [] };
+  const offer: ChatCommitOffer = { run: null, warning: null, commit: "Commit the changes.", pullRequest: null };
+  let save!: (value: ChatSession) => void;
+  const { calls, state } = backendWith((cmd) => {
+    if (cmd === "chat_commit_offer") return offer;
+    if (cmd === "chat_set_target") return new Promise<ChatSession>((resolve) => { save = resolve; });
+  });
+  state.session = { ...session, target };
+  const { app } = show();
+  await fireEvent.click(await screen.findByRole("button", { name: /Fix checkout rounding/ }));
+  const main = screen.getByLabelText("Chat's main area");
+  await fireEvent.click(await within(main).findByRole("button", { name: "Chat actions" }));
+  await fireEvent.click(await screen.findByRole("menuitem", { name: "Commit with evidence…" }));
+  const dialog = await screen.findByRole("dialog", { name: "Commit with evidence" });
+  const selection = app.chat.setTarget(session.id, target);
+  await waitFor(() => expect(save).toBeTypeOf("function"));
+  const button = within(dialog).getByRole<HTMLButtonElement>("button", { name: "Commit" });
+  await waitFor(() => expect(button.disabled).toBe(true));
+  await fireEvent.submit(button.form!);
+  expect(screen.getByRole("dialog", { name: "Commit with evidence" })).toBe(dialog);
+  expect(calls.some(({ cmd }) => cmd === "chat_send")).toBe(false);
+  save(state.session);
+  await selection;
+  await waitFor(() => expect(button.disabled).toBe(false));
+  await fireEvent.click(button);
+  await waitFor(() => expect(calls.filter(({ cmd }) => cmd === "chat_send").map(({ args }) => args.text)).toEqual([offer.commit]));
+});
+
 it("offers Commit with evidence only for an agent's session, and not while its turn runs", async () => {
   const { state } = backend();
   show();

@@ -440,8 +440,11 @@ pub(crate) async fn run_update(
         }
         Ok(())
     };
+    // The launcher uses the platform's canonical spelling, which may remove the Windows
+    // verbatim prefix retained by Program. Compare in the launcher's spelling on both sides.
+    let installed = platform::canonicalize(program.canonical_path())?;
     check(program.path()).map_err(io::Error::other)?;
-    check(program.canonical_path()).map_err(io::Error::other)?;
+    check(&installed).map_err(io::Error::other)?;
     platform::launch_source::check_aliases(program.path(), check).map_err(io::Error::other)?;
     let mut env = env.into_owned();
     // Package managers and other tools the updater looks up must not come from a project either.
@@ -466,7 +469,7 @@ pub(crate) async fn run_update(
         false,
     )
     .map_err(io::Error::other)?;
-    if verified.fingerprint.resolved_executable != program.canonical_path() {
+    if verified.fingerprint.resolved_executable != installed {
         return Err(io::Error::other(
             "The installed ACP updater changed during admission.",
         ));

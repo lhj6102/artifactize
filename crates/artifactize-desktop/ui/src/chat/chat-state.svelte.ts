@@ -211,6 +211,7 @@ export class ChatModeState {
 
   /** Counts reads of the shown session: only the newest answer is shown. */
   #reads = 0;
+  #reading = Promise.resolve();
   #opening = 0;
   #views = 0;
   #lists = 0;
@@ -564,7 +565,7 @@ export class ChatModeState {
     const { id, worktree, offer } = committing;
     const prompt = kind === "commit" ? offer.commit : offer.pullRequest;
     const view = this.view;
-    if (prompt === null || view?.session.id !== id || view.activity !== "idle") return;
+    if (prompt === null || view?.session.id !== id || view.activity !== "idle" || this.sending.has(id) || this.choosing.has(id) || this.stopping.has(id)) return;
     this.committing = null;
     const attached: Attached[] = offer.run
       ? [{ attachment: { kind: "mention", mention: { kind: "run", id: offer.run.id } }, name: offer.run.id }]
@@ -606,7 +607,21 @@ export class ChatModeState {
   }
 
   /** Read the shown session again: its turns stream, permissions update, and Run cards change. */
-  async read(acknowledge = true): Promise<void> {
+  read(acknowledge = true): Promise<void> {
+    return (this.#reading = this.#read(acknowledge));
+  }
+
+  /** A signal waits for the Chat read it asked for, or the newer read that replaced it. */
+  async readForAttention(): Promise<void> {
+    await this.read();
+    let reading: Promise<void>;
+    do {
+      reading = this.#reading;
+      await reading;
+    } while (reading !== this.#reading);
+  }
+
+  async #read(acknowledge: boolean): Promise<void> {
     const id = this.selected;
     if (id === null) return;
     const mine = ++this.#reads;
