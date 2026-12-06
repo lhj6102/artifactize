@@ -1,5 +1,6 @@
 //! Runtime verdicts come only from ordinary command exit codes.
-//! Commands are trusted, not sandboxed; detached descendants can escape group cleanup.
+//! Commands are trusted, not sandboxed. Live cleanup owns the launched scope; recovery
+//! after a crash can only stop processes the platform can still identify.
 
 mod environment;
 

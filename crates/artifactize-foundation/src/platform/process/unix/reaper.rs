@@ -8,12 +8,21 @@ use std::{
 };
 use tokio::io::unix::AsyncFd;
 
-use super::{ProcessOutcome, ResolvedCommand};
+use super::ProcessOutcome;
 
 pub(super) struct Reaper(AsyncFd<OwnedFd>);
 
+#[derive(Clone, Copy)]
+pub(super) enum Placement {
+    NewSession,
+    OwnerSession,
+}
+
 impl Reaper {
-    pub(super) fn spawn(mut command: ResolvedCommand) -> io::Result<(tokio::process::Child, Self)> {
+    pub(super) fn attach(
+        command: &mut tokio::process::Command,
+        placement: Placement,
+    ) -> io::Result<Self> {
         let (status, report) = socket_pair()?;
         let status = AsyncFd::new(status)?;
         // The child remaps stdio before pre_exec, even if an inherited stream was closed.
@@ -22,15 +31,11 @@ impl Reaper {
         } else {
             report
         };
-        command.command.process_group(0).kill_on_drop(false);
+        command.kill_on_drop(false);
         // SAFETY: the setup and reaper use only Linux syscalls, async-signal-safe libc
         // functions and stack data. The workload alone returns to std's normal exec path.
-        unsafe {
-            command
-                .command
-                .pre_exec(move || fork_workload(report.as_raw_fd()))
-        };
-        Ok((command.spawn()?, Self(status)))
+        unsafe { command.pre_exec(move || fork_workload(report.as_raw_fd(), placement)) };
+        Ok(Self(status))
     }
 
     pub(super) async fn wait(&self) -> io::Result<ProcessOutcome> {
@@ -100,7 +105,7 @@ fn socket_pair() -> io::Result<(OwnedFd, OwnedFd)> {
     }
 }
 
-fn fork_workload(report: RawFd) -> io::Result<()> {
+fn fork_workload(report: RawFd, placement: Placement) -> io::Result<()> {
     // A plain clone with an inherited stack is fork without pthread_atfork callbacks.
     // The workload does not inherit the subreaper setting and can use waitpid normally.
     // SAFETY: a single-threaded pre-exec child calls this with a live socket descriptor;
@@ -127,11 +132,17 @@ fn fork_workload(report: RawFd) -> io::Result<()> {
     match pid {
         ..0 => Err(io::Error::last_os_error()),
         0 => {
-            // SAFETY: only the workload's group changes, not its inherited session.
-            if unsafe { libc::setpgid(0, 0) } == 0 {
-                Ok(())
-            } else {
+            // SAFETY: these calls alter only the newly forked workload's session/group.
+            let result = unsafe {
+                match placement {
+                    Placement::NewSession => libc::setsid(),
+                    Placement::OwnerSession => libc::setpgid(0, 0),
+                }
+            };
+            if result < 0 {
                 Err(io::Error::last_os_error())
+            } else {
+                Ok(())
             }
         }
         pid => reap(pid, report),
@@ -148,6 +159,8 @@ fn reap(leader: libc::pid_t, report: RawFd) -> ! {
         libc::sigfillset(blocked.as_mut_ptr());
         libc::sigprocmask(libc::SIG_SETMASK, blocked.as_ptr(), std::ptr::null_mut());
     }
+    // SAFETY: the reaper does not execute the command and does not need its working directory.
+    unsafe { libc::chdir(c"/".as_ptr()) };
     // Release std's exec-error pipe, the workload's stdio, and all unrelated descriptors.
     // The forked workload still owns its copies and reports exec errors normally.
     if super::descriptors::close_except(report).is_err() {

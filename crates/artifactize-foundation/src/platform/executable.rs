@@ -174,7 +174,7 @@ impl Lease {
         }
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
     pub(super) fn has_resources(&self) -> bool {
         self.kind.is_some()
     }
