@@ -42,12 +42,13 @@ export class SideChat {
   view = $state.raw<ChatView | null>(null);
   /** What is typed for the side chat shown. */
   readonly composer = new Composer();
-  /** The message sent and not yet read back, shown at once (J-CHAT-SEND). */
-  #echo = $state.raw<{ id: string | null; at: number; turn: ChatTurn } | null>(null);
+  /** The message sent and not yet read back, shown at once (J-CHAT-SEND): an override of the
+   * side chat shown, which showing another resets. A library turn at its position wins. */
+  #echo = $derived<{ id: string | null; pending: { at: number; turn: ChatTurn } | null }>({ id: this.id, pending: null });
   readonly turns = $derived.by(() => {
     const saved = this.view?.session.id === this.id ? (this.view?.turns ?? []) : [];
     const echo = this.#echo;
-    return echo && echo.id === this.id && echo.at === saved.length ? [...saved, echo.turn] : saved;
+    return echo.pending && echo.id === this.id && echo.pending.at === saved.length ? [...saved, echo.pending.turn] : saved;
   });
   sending = $state(false);
   stopping = $state(false);
@@ -77,7 +78,7 @@ export class SideChat {
   fresh(run: string | null = null): void {
     this.id = null;
     this.view = null;
-    this.#echo = null;
+    this.#echo = { id: null, pending: null };
     this.composer.type("");
     this.composer.attached = run === null ? [] : [{ attachment: { kind: "mention", mention: { kind: "run", id: run } }, name: run }];
     this.composer.problem = null;
@@ -98,7 +99,7 @@ export class SideChat {
     this.main = null;
     this.id = null;
     this.view = null;
-    this.#echo = null;
+    this.#echo = { id: null, pending: null };
     this.error = null;
     void this.ipc.chatSideOpen(null).catch(() => {});
   }
@@ -128,7 +129,8 @@ export class SideChat {
       const view = await call(this.ipc.chatSideOpen(id));
       if (mine !== this.#reads || this.id !== id) return;
       this.view = view;
-      if (view && this.#echo?.id === id && view.turns.length > this.#echo.at) this.#echo = null;
+      const echo = this.#echo;
+      if (view && echo.id === id && echo.pending && view.turns.length > echo.pending.at) this.#echo = { id, pending: null };
       if (view?.activity === "idle") this.stopping = false;
     } catch (failure) {
       if (mine === this.#reads) this.error = message(failure);
@@ -146,7 +148,8 @@ export class SideChat {
     this.error = null;
     const finish = this.composer.begin();
     const shownId = this.id;
-    this.#echo = { id: shownId, at: this.view?.session.id === shownId ? (this.view?.turns.length ?? 0) : 0, turn: { user: text, attachments: attached.map(preview), blocks: [], state: { kind: "running" } } };
+    const pending = { at: this.view?.session.id === shownId ? (this.view?.turns.length ?? 0) : 0, turn: { user: text, attachments: attached.map(preview), blocks: [], state: { kind: "running" } } as ChatTurn };
+    this.#echo = { id: shownId, pending };
     try {
       let id = shownId;
       if (id === null) {
@@ -154,13 +157,13 @@ export class SideChat {
         if (this.main !== main) return null;
         id = side.id;
         this.id = id;
-        this.#echo = this.#echo && { ...this.#echo, id };
+        this.#echo = { id, pending };
         this.sides = [side, ...this.sides];
       }
       const outcome = await call(this.ipc.chatSend(id, text, attached.map(({ attachment }) => attachment), null));
       if (outcome.kind === "trustRequired") {
         finish(false);
-        this.#echo = null;
+        this.#echo = { id: this.id, pending: null };
         return outcome.requirement;
       }
       finish(true);
@@ -168,7 +171,7 @@ export class SideChat {
       return null;
     } catch (failure) {
       finish(false);
-      this.#echo = null;
+      this.#echo = { id: this.id, pending: null };
       this.error = message(failure);
       return null;
     } finally {
