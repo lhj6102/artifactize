@@ -16,7 +16,7 @@ use jobs::{Action, Jobs};
 pub(crate) use jobs::{Caller, Lease};
 pub use verdict::Verdict;
 
-use crate::ids::{JobId, RequestKey};
+use crate::ids::{JobId, RequestKey, RunKey};
 use crate::{
     App, Failure,
     detail::{Field, ResultEntry},
@@ -28,7 +28,7 @@ use artifactize_core::{
     monitor,
     review::{self, HumanClaim, Job, Outcome},
     tools::human::CommandLine,
-    types::RequestId,
+    types::{RequestId, RunId},
 };
 use serde::Serialize;
 use specta::Type;
@@ -67,14 +67,23 @@ struct ReadReview {
     generation: u32,
     exact: RequestView,
     owner: RequestView,
+    waiting_runs: Vec<RunId>,
 }
 
 impl ReadReview {
-    fn new(generation: u32, review::Review { exact, owner }: review::Review) -> Self {
+    fn new(
+        generation: u32,
+        review::Review {
+            exact,
+            owner,
+            waiting_runs,
+        }: review::Review,
+    ) -> Self {
         Self {
             generation,
             exact,
             owner,
+            waiting_runs,
         }
     }
 }
@@ -245,9 +254,9 @@ impl Reviews {
         &self,
         generation: u32,
         read: u32,
-        views: impl IntoIterator<Item = RequestView>,
+        views: impl IntoIterator<Item = (RequestView, Vec<RunId>)>,
     ) {
-        for view in views {
+        for (view, waiting_runs) in views {
             let id = view.request.id.clone();
             self.keep(
                 read,
@@ -256,6 +265,7 @@ impl Reviews {
                     generation,
                     exact: view.clone(),
                     owner: view,
+                    waiting_runs,
                 },
             );
         }
@@ -331,6 +341,8 @@ pub struct HumanView {
     /// Draft and Tool log events use this original request ID, including for followers.
     pub owner: RequestKey,
     pub target: search::ReviewTarget,
+    /// Distinct Runs currently waiting on this Human execution, newest first.
+    pub waiting_runs: Vec<RunKey>,
     pub notes: Option<String>,
     pub title: String,
     /// The Artifact the reviewed eval belongs to: its tools come first.
@@ -412,30 +424,34 @@ fn completed(request: &Request) -> Option<Vec<ResultEntry>> {
 }
 
 fn view(
-    view: &RequestView,
+    read_review: &ReadReview,
     reviewer: &str,
     commands: Option<&Resolved>,
-    generation: u32,
     read: u32,
     now: OffsetDateTime,
 ) -> HumanView {
-    let request = &view.request;
+    let owner = &read_review.owner;
+    let exact = &read_review.exact;
+    let waiting_runs = &read_review.waiting_runs;
+    let generation = read_review.generation;
+    let request = &owner.request;
     let settled = !request.status().is_human_wait();
-    let claim = view.claim.as_ref().map(|claim| Claimant {
+    let claim = owner.claim.as_ref().map(|claim| Claimant {
         reviewer: claim.reviewer.to_string(),
         mine: claim.reviewer.as_str() == reviewer,
     });
     HumanView {
-        id: request.id.clone().into(),
+        id: exact.request.id.clone().into(),
         owner: request.id.clone().into(),
-        target: review::Target::from(request.as_ref()).into(),
+        target: review::Target::from(exact.request.as_ref()).into(),
+        waiting_runs: waiting_runs.iter().cloned().map(Into::into).collect(),
         notes: request.review_notes.clone(),
-        title: format!("{} · {}", request.eval_id, request.title),
+        title: format!("{} · {}", exact.request.eval_id, exact.request.title),
         artifact: request.target.to_string(),
-        meta: review::meta(view, reviewer, now),
-        shared: review::shared(view),
+        meta: review::meta(owner, reviewer, now),
+        shared: review::shared(exact),
         instruction: crate::detail::instruction(&review::instruction(request)),
-        technical: review::technical(view, reviewer)
+        technical: review::technical_with_waiting(exact, reviewer, waiting_runs)
             .into_iter()
             .map(|(key, value)| Field {
                 key: key.into(),
@@ -443,7 +459,7 @@ fn view(
             })
             .collect(),
         mark: monitor::Status::from(request.status()).into(),
-        stage: match review::stage(view, reviewer) {
+        stage: match review::stage(owner, reviewer) {
             review::Stage::Completed => Stage::Completed,
             review::Stage::Review => Stage::Review,
             review::Stage::Claim => Stage::Claim,
@@ -569,29 +585,13 @@ fn show(app: &App, read: u32, request: &ReadReview) -> HumanView {
                 .cloned()
         })
         .flatten();
-    let mut shown = view(
-        &request.owner,
+    view(
+        request,
         app.launch.reviewer.as_str(),
         commands.as_ref(),
-        request.generation,
         read,
         OffsetDateTime::now_utc(),
-    );
-    shown.id = request.exact.request.id.clone().into();
-    shown.title = format!(
-        "{} · {}",
-        request.exact.request.eval_id, request.exact.request.title
-    );
-    shown.technical = review::technical(&request.exact, app.launch.reviewer.as_str())
-        .into_iter()
-        .map(|(key, value)| Field {
-            key: key.into(),
-            value,
-        })
-        .collect();
-    shown.target = review::Target::from(request.exact.request.as_ref()).into();
-    shown.shared = review::shared(&request.exact);
-    shown
+    )
 }
 
 /// Open request `id` in the shared Human Detail. `reload: false` redraws the last read view

@@ -1,6 +1,10 @@
 //! Scheduling policy within a pass: block, admit and start requests with the available capacity.
 use super::*;
 
+/// Maximum immediate retries when a `WAITING_HUMAN` target closes or repairs between claim and
+/// `follow_human`, before yielding to the next scheduler pass.
+const MAX_HUMAN_FOLLOW_RETRIES: usize = 4;
+
 pub(super) struct Pass<'a, 'cfg> {
     pub declarations: &'a BTreeMap<&'cfg crate::config::EvalId, &'cfg crate::config::Eval>,
     pub deferred: &'a BTreeSet<crate::config::EvalId>,
@@ -313,190 +317,221 @@ impl<'a> Scheduler<'a, '_> {
                     .and_then(|name| Some((name.clone(), self.limits.limit(backend)?))),
                 _ => None,
             };
-            let (mut claim, mut lease) = claim(
-                self.coordinator.as_ref(),
-                self.receipts,
-                self.remote.as_deref(),
-                self.run.force,
-                &execution,
-                request,
-                allow_start && limited.is_none(),
-                None,
-            )
-            .await?;
-            if let (Claim::BudgetExhausted, Some((backend, limit)), true) =
-                (&claim, &limited, allow_start)
-            {
-                let (next_claim, next_lease) = if full.contains(backend) {
-                    (Claim::Full, None)
-                } else {
-                    let result = self::claim(
-                        self.coordinator.as_ref(),
-                        self.receipts,
-                        self.remote.as_deref(),
-                        self.run.force,
-                        &execution,
-                        request,
-                        true,
-                        Some(Capacity {
-                            limit: *limit,
-                            stopped: stops.check(backend),
-                        }),
-                    )
-                    .await?;
-                    // The backend may have stopped while this review waited for a slot.
-                    backend_stopped = stops.of(request);
-                    result
-                };
-                claim = next_claim;
-                lease = next_lease;
-            }
-            match claim {
-                Claim::Mutex { eval_id, run_id } => {
-                    admissions[index] = Admission::Mutex;
-                    let reason =
-                        format!("Waiting for mutex tags held by eval {eval_id} in Run {run_id}.");
-                    if request.blocked_reason.as_ref() != Some(&reason) {
-                        request.state = crate::store::RequestState::pending(
-                            crate::types::RequestStatus::Queued,
-                            None,
-                        )
-                        .expect("mutex waiter is queued");
-                        request.blocked_reason = Some(reason);
-                        self.receipts.save_request(request).await?;
-                    }
-                    continue;
-                }
-                Claim::Full => {
-                    let (backend, limit) = limited.as_ref().expect("a limited backend");
-                    full.insert(backend.clone());
-                    let newly_waiting = !matches!(admissions[index], Admission::Capacity);
-                    admissions[index] = Admission::Capacity;
-                    if newly_waiting {
-                        request.state = crate::store::RequestState::Queued {
-                            at: request.completed_at(),
-                            reason: Some(crate::store::QueueReason::Slot {
-                                backend: backend.clone(),
-                            }),
-                        };
-                        request.blocked_reason = Some(format!(
-                            "Waiting for a free {backend} slot: all {limit} are in use on this machine (limits.json)."
-                        ));
-                        self.receipts.save_request(request).await?;
-                    }
-                    continue;
-                }
-                Claim::Reuse(execution) => {
-                    admissions[index] = Admission::Idle;
-                    evidence.insert(
-                        request.eval_id.clone(),
-                        execution
-                            .verdict()
-                            .map_or(Evidence::OperationalError, Evidence::Current),
-                    );
-                    cache::reuse(request, &execution, now());
-                    self.receipts.reuse_execution(request).await?;
-                    evaluation =
-                        evaluated.evaluation(self.graph, evidence, self.run.modes.gating());
-                    continue;
-                }
-                // Nothing to reuse: the evidence stays stale, so dependents wait as
-                // behind any missing evidence, and the Run ends INCOMPLETE.
-                _ if reuse_only => {
-                    admissions[index] = Admission::Idle;
-                    request.state = crate::store::RequestState::pending(
-                        crate::types::RequestStatus::Stale,
-                        request.completed_at(),
-                    )
-                    .expect("pending request state");
-                    request.blocked_reason = Some(not_reused_reason(kind));
-                    self.receipts.save_request(request).await?;
-                    evidence.insert(request.eval_id.clone(), Evidence::Stale);
-                    evaluation =
-                        evaluated.evaluation(self.graph, evidence, self.run.modes.gating());
-                    continue;
-                }
-                Claim::WaitHuman(id) => {
-                    admissions[index] = Admission::Idle;
-                    request.execution_id = Some(id);
-                    request.state = if deferred_human {
-                        crate::store::RequestState::Deferred
+            let mut follow_attempts = 0;
+            let lease = loop {
+                let (mut claim, mut lease) = claim(
+                    self.coordinator.as_ref(),
+                    self.receipts,
+                    self.remote.as_deref(),
+                    self.run.force,
+                    &execution,
+                    request,
+                    allow_start && limited.is_none(),
+                    None,
+                )
+                .await?;
+                if let (Claim::BudgetExhausted, Some((backend, limit)), true) =
+                    (&claim, &limited, allow_start)
+                {
+                    let (next_claim, next_lease) = if full.contains(backend) {
+                        (Claim::Full, None)
                     } else {
-                        crate::store::RequestState::WaitingHuman
+                        let result = self::claim(
+                            self.coordinator.as_ref(),
+                            self.receipts,
+                            self.remote.as_deref(),
+                            self.run.force,
+                            &execution,
+                            request,
+                            true,
+                            Some(Capacity {
+                                limit: *limit,
+                                stopped: stops.check(backend),
+                            }),
+                        )
+                        .await?;
+                        // The backend may have stopped while this review waited for a slot.
+                        backend_stopped = stops.of(request);
+                        result
                     };
-                    request.blocked_reason =
-                        Some("Waiting for the active Human execution of this reuse key.".into());
-                    *request = self.receipts.follow_human(request).await?;
-                    if !request.status().is_human_wait() {
-                        evidence.insert(request.eval_id.clone(), settled(request));
+                    claim = next_claim;
+                    lease = next_lease;
+                }
+                match claim {
+                    Claim::Mutex { eval_id, run_id } => {
+                        admissions[index] = Admission::Mutex;
+                        let reason = format!(
+                            "Waiting for mutex tags held by eval {eval_id} in Run {run_id}."
+                        );
+                        if request.blocked_reason.as_ref() != Some(&reason) {
+                            request.state = crate::store::RequestState::pending(
+                                crate::types::RequestStatus::Queued,
+                                None,
+                            )
+                            .expect("mutex waiter is queued");
+                            request.blocked_reason = Some(reason);
+                            self.receipts.save_request(request).await?;
+                        }
+                        break None;
+                    }
+                    Claim::Full => {
+                        let (backend, limit) = limited.as_ref().expect("a limited backend");
+                        full.insert(backend.clone());
+                        let newly_waiting = !matches!(admissions[index], Admission::Capacity);
+                        admissions[index] = Admission::Capacity;
+                        if newly_waiting {
+                            request.state = crate::store::RequestState::Queued {
+                                at: request.completed_at(),
+                                reason: Some(crate::store::QueueReason::Slot {
+                                    backend: backend.clone(),
+                                }),
+                            };
+                            request.blocked_reason = Some(format!(
+                                "Waiting for a free {backend} slot: all {limit} are in use on this machine (limits.json)."
+                            ));
+                            self.receipts.save_request(request).await?;
+                        }
+                        break None;
+                    }
+                    Claim::Reuse(execution) => {
+                        admissions[index] = Admission::Idle;
+                        evidence.insert(
+                            request.eval_id.clone(),
+                            execution
+                                .verdict()
+                                .map_or(Evidence::OperationalError, Evidence::Current),
+                        );
+                        cache::reuse(request, &execution, now());
+                        self.receipts.reuse_execution(request).await?;
                         evaluation =
                             evaluated.evaluation(self.graph, evidence, self.run.modes.gating());
+                        break None;
                     }
-                    continue;
-                }
-                Claim::Wait(id) => {
-                    admissions[index] = Admission::Joining;
-                    if request.execution_id.as_ref() != Some(&id) {
-                        request.execution_id = Some(id.clone());
+                    // Nothing to reuse: the evidence stays stale, so dependents wait as
+                    // behind any missing evidence, and the Run ends INCOMPLETE.
+                    _ if reuse_only => {
+                        admissions[index] = Admission::Idle;
                         request.state = crate::store::RequestState::pending(
-                            crate::types::RequestStatus::Queued,
+                            crate::types::RequestStatus::Stale,
                             request.completed_at(),
                         )
                         .expect("pending request state");
-                        request.blocked_reason = Some(format!(
-                            "Waiting for execution {id} with the same reuse key and profile."
-                        ));
+                        request.blocked_reason = Some(not_reused_reason(kind));
                         self.receipts.save_request(request).await?;
+                        evidence.insert(request.eval_id.clone(), Evidence::Stale);
+                        evaluation =
+                            evaluated.evaluation(self.graph, evidence, self.run.modes.gating());
+                        break None;
                     }
-                    continue;
-                }
-                Claim::BudgetExhausted if backend_stopped.is_some() || unregistered.is_some() => {
-                    use crate::types::FailureCode;
-                    admissions[index] = Admission::Idle;
-                    // A request waiting for a slot stops waiting.
-                    request.blocked_reason = None;
-                    let (error, code) = if let Some(cause) = backend_stopped {
-                        (
-                            format!(
-                                "Not started: this Run stopped admitting {} reviews after {} in {}: {}",
-                                cause.backend, cause.error_code, cause.eval_id, cause.error
-                            ),
-                            FailureCode::BackendStopped,
-                        )
-                    } else {
-                        (
-                            unregistered.expect("an unregistered backend could not start"),
-                            FailureCode::Authentication,
-                        )
-                    };
-                    request.state = crate::store::RequestState::failed(error, Some(code), now());
-                    stops.record(request);
-                    self.receipts.save_request(request).await?;
-                    evidence.insert(request.eval_id.clone(), Evidence::OperationalError);
-                    evaluation =
-                        evaluated.evaluation(self.graph, evidence, self.run.modes.gating());
-                    continue;
-                }
-                Claim::BudgetExhausted => {
-                    admissions[index] = Admission::Idle;
-                    let reason = budget_reason(self.run);
-                    // Keep looking for reuse, but an unchanged budget decision cannot
-                    // create a self-notification → write → notification hot loop.
-                    if request.status() != crate::types::RequestStatus::BudgetExhausted
-                        || request.blocked_reason.as_deref() != Some(reason.as_str())
+                    Claim::WaitHuman(id) => {
+                        admissions[index] = Admission::Idle;
+                        request.execution_id = Some(id);
+                        request.state = if deferred_human {
+                            crate::store::RequestState::Deferred
+                        } else {
+                            crate::store::RequestState::WaitingHuman
+                        };
+                        request.blocked_reason = Some(
+                            "Waiting for the active Human execution of this reuse key.".into(),
+                        );
+                        *request = self.receipts.follow_human(request).await?;
+                        match request.status() {
+                            status if status.is_human_wait() => break None,
+                            crate::types::RequestStatus::Green
+                            | crate::types::RequestStatus::Red
+                            | crate::types::RequestStatus::Error => {
+                                evidence.insert(request.eval_id.clone(), settled(request));
+                                evaluation = evaluated.evaluation(
+                                    self.graph,
+                                    evidence,
+                                    self.run.modes.gating(),
+                                );
+                                break None;
+                            }
+                            _ => {
+                                // Target Human execution closed or was repaired concurrently;
+                                // retry admission so this request starts or joins a live review.
+                                follow_attempts += 1;
+                                if follow_attempts < MAX_HUMAN_FOLLOW_RETRIES
+                                    && !self.cancellation.is_cancelled()
+                                {
+                                    continue;
+                                }
+                                admissions[index] = Admission::Joining;
+                                break None;
+                            }
+                        }
+                    }
+                    Claim::Wait(id) => {
+                        admissions[index] = Admission::Joining;
+                        if request.execution_id.as_ref() != Some(&id) {
+                            request.execution_id = Some(id.clone());
+                            request.state = crate::store::RequestState::pending(
+                                crate::types::RequestStatus::Queued,
+                                request.completed_at(),
+                            )
+                            .expect("pending request state");
+                            request.blocked_reason = Some(format!(
+                                "Waiting for execution {id} with the same reuse key and profile."
+                            ));
+                            self.receipts.save_request(request).await?;
+                        }
+                        break None;
+                    }
+                    Claim::BudgetExhausted
+                        if backend_stopped.is_some() || unregistered.is_some() =>
                     {
-                        request.state = crate::store::RequestState::pending(
-                            crate::types::RequestStatus::BudgetExhausted,
-                            request.completed_at(),
-                        )
-                        .expect("pending request state");
-                        request.blocked_reason = Some(reason);
+                        use crate::types::FailureCode;
+                        admissions[index] = Admission::Idle;
+                        // A request waiting for a slot stops waiting.
+                        request.blocked_reason = None;
+                        let (error, code) = if let Some(cause) = backend_stopped {
+                            (
+                                format!(
+                                    "Not started: this Run stopped admitting {} reviews after {} in {}: {}",
+                                    cause.backend, cause.error_code, cause.eval_id, cause.error
+                                ),
+                                FailureCode::BackendStopped,
+                            )
+                        } else {
+                            (
+                                unregistered.expect("an unregistered backend could not start"),
+                                FailureCode::Authentication,
+                            )
+                        };
+                        request.state =
+                            crate::store::RequestState::failed(error, Some(code), now());
+                        stops.record(request);
                         self.receipts.save_request(request).await?;
+                        evidence.insert(request.eval_id.clone(), Evidence::OperationalError);
+                        evaluation =
+                            evaluated.evaluation(self.graph, evidence, self.run.modes.gating());
+                        break None;
                     }
-                    continue;
+                    Claim::BudgetExhausted => {
+                        admissions[index] = Admission::Idle;
+                        let reason = budget_reason(self.run);
+                        // Keep looking for reuse, but an unchanged budget decision cannot
+                        // create a self-notification → write → notification hot loop.
+                        if request.status() != crate::types::RequestStatus::BudgetExhausted
+                            || request.blocked_reason.as_deref() != Some(reason.as_str())
+                        {
+                            request.state = crate::store::RequestState::pending(
+                                crate::types::RequestStatus::BudgetExhausted,
+                                request.completed_at(),
+                            )
+                            .expect("pending request state");
+                            request.blocked_reason = Some(reason);
+                            self.receipts.save_request(request).await?;
+                        }
+                        break None;
+                    }
+                    Claim::Owned => break Some(lease),
                 }
-                Claim::Owned => {}
-            }
+            };
+            let Some(lease) = lease else {
+                continue;
+            };
             admissions[index] = Admission::Idle;
             // Followers join a claimed execution by its id.
             request.execution_id = execution

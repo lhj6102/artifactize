@@ -9,7 +9,7 @@ pub mod definitions;
 mod executions;
 pub(crate) mod history;
 mod human;
-pub use human::HumanClaim;
+pub use human::{HumanClaim, repair_orphaned_human_signoffs};
 mod catalog;
 pub(crate) mod connection;
 pub mod prune;
@@ -67,10 +67,12 @@ pub use requests::{
     Batch, Mark, RequestView, Shown, Start, read_optional_request, read_original, read_original_as,
     read_request, read_request_as, read_request_batch, read_request_by_id, read_request_id,
     read_requests, read_requests_in, read_review_owner, read_run_requests, read_run_requests_by_id,
-    read_session_request, read_waiting, read_waiting_originals,
+    read_session_request, read_waiting, read_waiting_originals, read_waiting_runs,
+    read_waiting_runs_by_execution,
 };
 pub(crate) use requests::{
-    read_request_by_session, read_request_list, read_request_repo_by_id, read_review_batch,
+    read_canonical_waiting_request, read_request_by_session, read_request_list,
+    read_request_repo_by_id, read_review_batch,
 };
 
 /// How long one database operation waits for the state other processes are writing before it

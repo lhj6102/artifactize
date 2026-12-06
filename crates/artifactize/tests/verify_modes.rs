@@ -685,16 +685,24 @@ async fn c2_a_run_that_an_earlier_version_ended_signoffs_pending_reads_as_yellow
 }
 
 #[tokio::test]
-async fn c2_cancelling_a_run_ends_its_deferred_signoff_and_the_requests_joined_to_it() {
+async fn c2_cancelling_a_run_ends_its_deferred_signoff_without_failing_joined_followers() {
     let fixture = Fixture::new();
     fixture.declare("up", vec![human_eval(&[])]);
     fixture.declare("slow", vec![fixture.runtime("check", &[])]);
     let run = fixture.submit(&[], None);
-    fixture
+    let initial = fixture
         .until(&run, |view| {
             status(view, "up/sign") == RequestStatus::Deferred && fixture.ready("slow", "check")
         })
         .await;
+    let first_execution = initial
+        .requests
+        .iter()
+        .find(|q| q.eval_id.as_str() == "up/sign")
+        .unwrap()
+        .execution_id
+        .clone()
+        .unwrap();
     // Another Run joins the same sign-off while the first one still runs.
     let output = support::os::run(
         fixture
@@ -706,13 +714,20 @@ async fn c2_cancelling_a_run_ends_its_deferred_signoff_and_the_requests_joined_t
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let follower: RunId = serde_json::from_slice::<Value>(&output.stdout).unwrap()["run"]
+    let follower_run: RunId = serde_json::from_slice::<Value>(&output.stdout).unwrap()["run"]
         .as_str()
         .unwrap()
         .parse()
         .unwrap();
-    let follower = fixture.settled(&follower).await;
+    let follower = fixture.settled(&follower_run).await;
     assert_eq!(status(&follower, "up/sign"), RequestStatus::Deferred);
+    let follower_request_id = follower
+        .requests
+        .iter()
+        .find(|q| q.eval_id.as_str() == "up/sign")
+        .unwrap()
+        .id
+        .clone();
 
     let output = support::os::run(fixture.command().args(["run", "cancel", run.as_str()]));
     assert!(
@@ -723,22 +738,47 @@ async fn c2_cancelling_a_run_ends_its_deferred_signoff_and_the_requests_joined_t
     let cancelled = fixture.settled(&run).await;
     assert_eq!(cancelled.run.status(), RunStatus::Error);
     assert_eq!(status(&cancelled, "up/sign"), RequestStatus::Error);
-    let follower = fixture
-        .until(&follower.run.id, |view| {
-            status(view, "up/sign") == RequestStatus::Error
-        })
-        .await;
-    assert_eq!(
-        status(&follower, "up/sign"),
-        RequestStatus::Error,
-        "a request joined to the cancelled sign-off ends with it"
+
+    // Run 2's joined follower does not inherit Run 1's cancellation error: it moves to a fresh
+    // live Human execution and remains claimable and submittable.
+    let surviving = store::read_request(&fixture.state, &follower_request_id)
+        .await
+        .unwrap();
+    assert_eq!(surviving.request.status(), RequestStatus::Deferred);
+    assert_ne!(
+        surviving.request.execution_id.as_ref(),
+        Some(&first_execution),
+        "follower moves off the cancelled owner's execution onto a live one"
     );
+    let waiting = store::read_waiting(&fixture.state, None).await.unwrap();
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(waiting[0].request.id, follower_request_id);
+
+    let reviewer: artifactize_core::types::ReviewerId = "alice".parse().unwrap();
+    artifactize_core::human::claim_request(&fixture.state, &follower_request_id, &reviewer)
+        .await
+        .unwrap();
+    let answer =
+        artifactize_core::human::Submission::new(artifactize_core::runtime::Verdict::Green, vec![])
+            .unwrap();
+    artifactize_core::human::submit_and_publish(
+        &fixture.state,
+        &follower_request_id,
+        &reviewer,
+        &answer,
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let settled = store::read_request(&fixture.state, &follower_request_id)
+        .await
+        .unwrap();
+    assert_eq!(settled.request.status(), RequestStatus::Green);
     assert!(
         store::read_waiting(&fixture.state, None)
             .await
             .unwrap()
-            .is_empty(),
-        "no sign-off is offered that can no longer be claimed"
+            .is_empty()
     );
 }
 

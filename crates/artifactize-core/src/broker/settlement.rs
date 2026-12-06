@@ -99,6 +99,7 @@ pub(super) fn settled(request: &Request) -> Evidence {
     match request.status() {
         crate::types::RequestStatus::Green => Evidence::Current(Verdict::Green),
         crate::types::RequestStatus::Red => Evidence::Current(Verdict::Red),
+        crate::types::RequestStatus::Stale => Evidence::Stale,
         _ if superseded(request) => Evidence::Deferred,
         _ => Evidence::OperationalError,
     }
