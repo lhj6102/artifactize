@@ -222,16 +222,21 @@ impl Receipts {
     ) -> Result<(), String> {
         let execution = execution.clone();
         let request = request.clone();
-        self.connection
-            .call(move |db| -> Result<(), Error> {
+        let wrote_history = self
+            .connection
+            .call(move |db| -> Result<bool, Error> {
                 let transaction =
                     db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                settle(&transaction, &execution, &request)?;
+                let wrote_history = settle(&transaction, &execution, &request)?;
                 transaction.commit()?;
-                Ok(())
+                Ok(wrote_history)
             })
             .await
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        if wrote_history {
+            self.note_history_grown();
+        }
+        Ok(())
     }
 }
 
@@ -242,7 +247,7 @@ pub(super) fn settle(
     db: &rusqlite::Connection,
     execution: &Execution,
     request: &Request,
-) -> Result<(), Error> {
+) -> Result<bool, Error> {
     assert!(
         request.status() == execution.status().into()
             && request.execution_id.as_ref() == Some(&execution.id)
@@ -253,6 +258,7 @@ pub(super) fn settle(
     );
     let data = serde_json::to_string(execution)?;
     let record = history::columns(execution, data.len())?;
+    let wrote_history = record.is_some();
     let last_used = record.as_ref().and(execution.completed_at());
     let (completed_at, bytes) = record.unzip();
     let claimed = execution.key.is_some() && !request.force;
@@ -293,5 +299,6 @@ pub(super) fn settle(
             ],
         )?;
     }
-    update_request(db, request)
+    update_request(db, request)?;
+    Ok(wrote_history)
 }

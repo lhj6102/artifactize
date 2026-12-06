@@ -110,6 +110,8 @@ pub fn schema_error(version: u32) -> String {
 #[derive(Clone)]
 pub struct Receipts {
     pub(in crate::store) connection: NotifyingConnection,
+    /// Tracks whether this handle wrote a reusable key-history row since the last collection.
+    history_grown: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -299,7 +301,20 @@ impl Receipts {
                 Err(error) => return connection.finish(Err(error.to_string())).await,
             }
         }
-        Ok(Self { connection })
+        Ok(Self {
+            connection,
+            history_grown: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        })
+    }
+
+    pub(in crate::store) fn note_history_grown(&self) {
+        self.history_grown
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn take_history_grown(&self) -> bool {
+        self.history_grown
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
     }
 
     /// This state's stable id ([`read_state_id`]).

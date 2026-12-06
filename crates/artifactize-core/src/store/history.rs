@@ -338,33 +338,53 @@ struct Record {
 
 fn read_history_records(db: &mut rusqlite::Connection) -> Result<Vec<Record>, Error> {
     let transaction = db.transaction()?;
+    // Gather active keys and held execution IDs upfront rather than running per-row EXISTS
+    // subqueries across tens of thousands of cached history rows.
+    let active_keys: std::collections::HashSet<String> = {
+        let mut statement = transaction.prepare(
+            "SELECT DISTINCT key FROM executions WHERE status IN ('RUNNING','WAITING_HUMAN') AND key IS NOT NULL",
+        )?;
+        statement
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<std::collections::HashSet<_>, _>>()?
+    };
+    let held_executions: std::collections::HashSet<String> = {
+        let mut statement = transaction.prepare(
+            "SELECT DISTINCT execution_id FROM requests WHERE status IN ('QUEUED','RUNNING','WAITING_HUMAN') AND execution_id IS NOT NULL",
+        )?;
+        statement
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<std::collections::HashSet<_>, _>>()?
+    };
     // Latest first: the first record seen of an eval in a checkout is the one it reuses.
     let records = transaction
         .prepare(&format!(
-            "SELECT e.id,json_extract(e.data,'$.provenance.repoPath'),json_extract(e.data,'$.provenance.evalId'),
-             coalesce(json_extract(e.data,'$.profile.kind')='human',0),e.bytes,e.last_used,
-             EXISTS(SELECT 1 FROM executions a WHERE a.key=e.key AND a.status IN ('RUNNING','WAITING_HUMAN'))
-             OR EXISTS(SELECT 1 FROM requests q WHERE q.execution_id=e.id AND q.status IN ('QUEUED','RUNNING','WAITING_HUMAN'))
+            "SELECT e.id,e.key,json_extract(e.data,'$.provenance.repoPath'),json_extract(e.data,'$.provenance.evalId'),
+             coalesce(json_extract(e.data,'$.profile.kind')='human',0),e.bytes,e.last_used
              FROM executions e WHERE {RECORD} ORDER BY {LATEST}"
         ))?
         .query_map([], |row| {
-            let last_used_raw: String = row.get(5)?;
-            let last_used: crate::types::Timestamp = row.get(5)?;
+            let id: crate::types::ExecutionId = row.get(0)?;
+            let key: Option<String> = row.get(1)?;
+            let last_used_raw: String = row.get(6)?;
+            let last_used: crate::types::Timestamp = row.get(6)?;
+            let held = key.as_deref().is_some_and(|key| active_keys.contains(key))
+                || held_executions.contains(id.as_str());
             Ok(Record {
-                id: row.get(0)?,
+                id,
                 // Saved paths are `/` text with a reversible spelling of non-Unicode names; one
                 // that does not decode names no checkout.
                 checkout: row
-                    .get::<_, Option<String>>(1)?
+                    .get::<_, Option<String>>(2)?
                     .and_then(|text| artifactize_tools::files::path_from_text(&text).ok()),
                 eval: row
-                    .get::<_, Option<String>>(2)?
+                    .get::<_, Option<String>>(3)?
                     .and_then(|eval| eval.parse().ok()),
-                human: row.get(3)?,
-                bytes: u64::try_from(row.get::<_, i64>(4)?).ok(),
+                human: row.get(4)?,
+                bytes: u64::try_from(row.get::<_, i64>(5)?).ok(),
                 last_used,
                 last_used_raw,
-                held: row.get(6)?,
+                held,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
