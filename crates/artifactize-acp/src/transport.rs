@@ -355,7 +355,6 @@ impl VerifiedAcpLaunch {
         session: Option<(native::Invocation, platform::FileIdentity)>,
         register: impl FnOnce(process::ChildIdentity) -> std::io::Result<R>,
     ) -> Result<(CliIo, DirectProcess, StreamRedactor), Problem> {
-        let trace = platform::e2e_trace::Phase::begin("workspace spawn");
         let spec = &self.spec;
         let mut inventory = inventory.clone();
         let launch = self.clone();
@@ -375,7 +374,6 @@ impl VerifiedAcpLaunch {
         })
         .await
         .map_err(|error| Problem::Failed(error.to_string()))??;
-        trace.mark("native plan ready");
         let workspace = platform::file_identity(&directory)
             .map_err(|error| Problem::Failed(error.to_string()))?;
         if session
@@ -406,7 +404,6 @@ impl VerifiedAcpLaunch {
         };
         let (mut child, (live, registration)) = launch
             .spawn_native_registered(Console::Inherit, async |admission| {
-                trace.mark("inert child reached gate");
                 let registration = register(admission.identity)?;
                 let live = LiveChild::identify(admission)?;
                 for stage in &stages {
@@ -429,7 +426,6 @@ impl VerifiedAcpLaunch {
                         "ACP Workspace Trust changed before admission",
                     ));
                 }
-                trace.mark("gate checks passed");
                 Ok((live, registration))
             })
             .await
@@ -438,11 +434,9 @@ impl VerifiedAcpLaunch {
                     redactor.redact_all(&format!("Cannot start {}: {error}.", spec.name)),
                 )
             })?;
-        trace.mark("native spawn returned");
         live.validate(&mut child).await.map_err(|error| {
             Problem::Failed(redactor.redact_all(&format!("Cannot start {}: {error}.", spec.name)))
         })?;
-        trace.done();
         let stdout = child.stdout().take().expect("ACP stdout is piped");
         let stdin = child.stdin().take().expect("ACP stdin is piped");
         let mut stderr = child.stderr().take().expect("ACP stderr is piped");

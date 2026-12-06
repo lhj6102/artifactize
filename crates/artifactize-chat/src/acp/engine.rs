@@ -107,7 +107,6 @@ pub(crate) struct AcpTurnInput<'a> {
 /// Execute one ACP Chat turn with full Trust, Pool, MCP relays, Permission CAS,
 /// and secret redaction guarantees.
 pub(crate) async fn run_turn(input: AcpTurnInput<'_>, recorder: &mut Recorder) -> AcpTurnOutcome {
-    let trace = artifactize_acp::platform::e2e_trace::Phase::begin("daemon turn");
     let current_warm_owner = match WarmOwner::current() {
         Ok(owner) => owner,
         Err(error) => {
@@ -404,12 +403,6 @@ pub(crate) async fn run_turn(input: AcpTurnInput<'_>, recorder: &mut Recorder) -
     )
     .await;
 
-    trace.mark(if turn_res.is_ok() {
-        "turn finished"
-    } else {
-        "turn failed"
-    });
-    trace.done();
     match turn_res {
         Ok(completed) => {
             if completed.can_park_warm {
@@ -574,7 +567,6 @@ async fn execute_on_child(
     redactor: StreamRedactor,
     recorder: &mut Recorder,
 ) -> Result<CompletedTurn, (Failure, bool)> {
-    let trace = artifactize_acp::platform::e2e_trace::Phase::begin("execute turn");
     let cancel = input.turn_cancel;
     if cancel.is_cancelled() {
         return Err((Failure::cancelled(), false));
@@ -594,7 +586,6 @@ async fn execute_on_child(
         child.connection.capabilities().cloned().unwrap_or_default()
     };
 
-    trace.mark("initialize replied");
     // An agent gets only the kinds of attachment it advertised; nothing is opened for one it
     // refuses.
     let attachments: Vec<_> = input.attachments.iter().cloned().map(edge_block).collect();
@@ -748,7 +739,6 @@ async fn execute_on_child(
         }
     }
 
-    trace.mark("opening and binding finished");
     // 3. Apply configOptions in dependency order (model -> mode -> thought_level -> rest).
     // Aborts on mode mismatch before `session/prompt` (never silently downgrades approval level).
     let applied = tokio::select! {
@@ -760,7 +750,6 @@ async fn execute_on_child(
             res.map_err(|p| (Failure::from(p), false))?
         }
     };
-    trace.mark("config applied");
     let mut state = TurnAccumulator::new(input.launch.name().to_owned());
     for notice in &applied.notices {
         state.record_config_fallback(recorder, &redactor, notice);
@@ -901,7 +890,6 @@ async fn execute_on_child(
             }
         }
     };
-    trace.mark("prompt sent");
     remaining_budget = remaining_budget.saturating_sub(prompt_started.elapsed());
 
     // 6. Main event loop: streams updates, handles VerifyBridge tool calls, handles SQLite
@@ -1018,9 +1006,6 @@ async fn execute_on_child(
                 }
             }
             Ok(Continue(PromptFrame::Update(event))) => {
-                if matches!(event, SessionEvent::AgentMessageChunk { .. }) {
-                    trace.mark("text chunk consumed");
-                }
                 // The turn runs under the mode the user chose, or not at all.
                 let changed = match &event {
                     SessionEvent::ConfigOptionsUpdated { options } => {

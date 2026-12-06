@@ -8,9 +8,6 @@ repository.workspace = true
 homepage.workspace = true
 publish = false
 
-[features]
-e2e-trace = []
-
 [dependencies]
 artifactize-foundation.workspace = true
 artifactize-provider.workspace = true

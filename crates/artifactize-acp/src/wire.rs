@@ -1919,7 +1919,6 @@ impl Connection {
     }
 
     async fn send_request(&mut self, request: Request, params: Value) -> Result<u64, Problem> {
-        let trace = platform::e2e_trace::Phase::begin(request.method());
         self.next_request_id += 1;
         let id = self.next_request_id;
         self.outbound
@@ -1952,8 +1951,6 @@ impl Connection {
                 },
             )
             .await?;
-        trace.mark("frame written");
-        trace.done();
         Ok(id)
     }
 

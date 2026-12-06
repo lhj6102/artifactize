@@ -18,7 +18,6 @@ name = "daemon_probe"
 harness = false
 
 [features]
-e2e-trace = ["artifactize-acp/e2e-trace"]
 windows-contract-ssh-profile = ["artifactize-chat-client/windows-contract-ssh-profile"]
 
 [dependencies]

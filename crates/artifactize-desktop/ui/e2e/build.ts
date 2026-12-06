@@ -113,7 +113,7 @@ export function prepare(parent?: NativePath): Promise<Candidate> {
     // Cargo renders every compiler diagnostic as text on standard error, which runStep leaves
     // on this process's standard error, so a failed build prints why it failed before it throws.
     const output = await runStep("cargo", ["build", "--locked", "-p", "artifactize", "-p", "artifactize-chat", "-p", "artifactize-desktop",
-      "--features", "artifactize-desktop/e2e,artifactize-chat/e2e-trace", "--bins", "--message-format=json-render-diagnostics"], { env, cwd: workspace, capture: true });
+      "--features", "artifactize-desktop/e2e", "--bins", "--message-format=json-render-diagnostics"], { env, cwd: workspace, capture: true });
     // Cargo's own report names the executables it built.
     const built = new Map<string, NativePath>();
     for (const line of output.split("\n").filter(Boolean)) {
