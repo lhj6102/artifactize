@@ -1,6 +1,7 @@
 <script lang="ts">
-  // A session's actions (J-CHAT-SESSIONS): Rename…, Pin or Unpin, Archive or Unarchive, and
-  // Remove…, from the more icon on its row in the Pane or among its stage tools. A menu of the
+  // A session's actions (J-CHAT-SESSIONS): for an agent's session Commit with evidence…
+  // (J-CHAT-COMMIT), then Rename…, Pin or Unpin, Archive or Unarchive, and Remove…, from the
+  // more icon on its row in the Pane or among its stage tools. A menu of the
   // app's own (the raised menu surface and rows of app.css), opened by a click or the keyboard,
   // its rows chosen with the arrows and Enter, closed with Esc or a click outside it. What each
   // action does is the library's; the dialogs it opens are Chat's.
@@ -20,6 +21,9 @@
   const label = "Chat actions";
   /** Why archiving or removing waits: the agent's session would end under the running turn. */
   const stopFirst = $derived(running ? "Stop the running turn first" : undefined);
+  /** Commit with evidence asks the session's ACP agent, whose own permission cards guard Git. */
+  const agent = $derived(session.target?.engine === "acp" && !archived);
+  const cannotCommit = $derived(stopFirst ?? session.unavailable ?? undefined);
 </script>
 
 <DropdownMenu.Root bind:open>
@@ -30,6 +34,10 @@
   </DropdownMenu.Trigger>
   <DropdownMenu.Portal>
     <DropdownMenu.Content class="menu session-menu" align="end" sideOffset={4} aria-label={label}>
+      {#if agent}
+        <DropdownMenu.Item class="menu-item" disabled={cannotCommit !== undefined} title={cannotCommit} onSelect={() => void c.openCommit(session)}>Commit with evidence…</DropdownMenu.Item>
+        <DropdownMenu.Separator class="menu-separator" />
+      {/if}
       <DropdownMenu.Item class="menu-item" onSelect={() => c.openRename(session)}>Rename…</DropdownMenu.Item>
       {#if !archived}
         <DropdownMenu.Item class="menu-item" disabled={busy} onSelect={() => void c.shelve(session.id, session.shelf === "pinned" ? "listed" : "pinned")}>

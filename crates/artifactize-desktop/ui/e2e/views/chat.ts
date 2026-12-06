@@ -25,6 +25,9 @@ const CHANGES = `${MAIN} section.panel[aria-label="Changes"]`;
  * turn runs. */
 type SideShown = { log: string; attached: string[]; running: boolean };
 const SIDE = `${MAIN} section.panel[aria-label="Side chat"]`;
+/** Commit with evidence (J-CHAT-COMMIT): the Run's facts by term, the warning and the buttons. */
+type CommitShown = { facts: [string, string][]; warning: string | null; buttons: string[] };
+const COMMIT = '[role="dialog"].commit-chat';
 /** A plan card (J-CHAT-PLAN): its status, the plan's list items and inline code as read, its
  * steps, the Artifacts it may touch and its actions. */
 type PlanCard = { status: string; plan: string[]; code: string[]; steps: string[]; touches: string[]; actions: string[] };
@@ -165,6 +168,29 @@ export class Chat {
   async unarchive(): Promise<void> {
     await this.browser.$(`${MAIN} .composer`).$("button=Unarchive").click();
     await holds(this.browser, async () => !(await this.archivedShown()), "the shown session takes messages again");
+  }
+
+  /** Commit with evidence from the shown session's actions (J-CHAT-COMMIT): what its dialog
+   * shows once the library read the branch's latest Run, each fact by its term, the warning
+   * if there is one, and its buttons. */
+  async openCommit(): Promise<CommitShown> {
+    await this.act(null, "Commit with evidence…");
+    await this.browser.$(COMMIT).waitForDisplayed({ timeoutMsg: "Commit with evidence opened" });
+    return this.browser.execute((dialog) => {
+      const shown = document.querySelector<HTMLElement>(dialog)!;
+      const terms = [...shown.querySelectorAll<HTMLElement>('dl[aria-label="Evidence"] dt')];
+      return {
+        facts: terms.map((term): [string, string] => [term.innerText.trim(), (term.nextElementSibling as HTMLElement | null)?.innerText.replace(/\s+/g, " ").trim() ?? ""]),
+        warning: shown.querySelector<HTMLElement>('[role="alert"]')?.innerText.trim() ?? null,
+        buttons: [...shown.querySelectorAll<HTMLElement>(".dialog-actions button")].map((button) => button.innerText.trim()),
+      };
+    }, COMMIT);
+  }
+
+  /** Click `button` of the open Commit with evidence; the dialog closes as the message goes. */
+  async commitWith(button: string): Promise<void> {
+    await this.browser.$(COMMIT).$(".dialog-actions").$(`button=${button}`).click();
+    await this.browser.$(COMMIT).waitForDisplayed({ reverse: true, timeoutMsg: `Commit with evidence closed once ${button} was chosen` });
   }
 
   /** Remove the session titled `title` from its row's actions; what Remove chat says. */

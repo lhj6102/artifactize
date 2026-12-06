@@ -4,7 +4,7 @@ import { appendFileSync, existsSync, readFileSync, rmSync, writeFileSync } from 
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 import { join } from "node:path";
-import { AGY_CHANGELOG_ANSWER, AGY_CHANGELOG_FILE, AGY_CHANGELOG_PROMPT, AGY_CHANGELOG_TEXT, AGY_CHANGES_ANSWER, AGY_CHANGES_FILE, AGY_CHANGES_NEW, AGY_CHANGES_OLD, AGY_CHANGES_PROMPT, AGY_COMMAND, AGY_COMMAND_ANSWER, AGY_COMMAND_EXIT, AGY_COMMAND_FILE, AGY_COMMAND_FORMAT, AGY_COMMAND_OUTPUT, AGY_COMMAND_TITLE, AGY_IMAGE, AGY_LINK, AGY_MENTION_ANSWER, AGY_MENTION_PROMPT, AGY_MODELS, AGY_PARTIAL, AGY_PERMISSION_FILES, AGY_PERMISSION_OPTIONS, AGY_PERMISSION_PROMPT, AGY_PERMISSION_TITLE, AGY_PLAN, AGY_PLAN_OPTIONS, AGY_PLAN_PROMPT, AGY_PLAN_REVISE, AGY_PLAN_STEP, AGY_PLAN_TITLE, AGY_PROMPT, AGY_SAVED_PROMPT, AGY_SAVED_REPLY, AGY_SAVED_TITLE, AGY_SIDE_ANSWER, AGY_SIDE_PROMPT, AGY_SIDE_SUMMARY, AGY_SIDE_UNSEEDED, AGY_STOP_FINAL, AGY_STOP_PROMPT, AGY_STOP_TOOL, AGY_USAGE, AGY_VERIFY_ANSWER, AGY_VERIFY_PROMPT, AGY_VERIFY_TITLE, agyChose, SIGN_IN_CODE, SIGN_IN_URL } from "./agy-protocol.ts";
+import { AGY_CHANGELOG_ANSWER, AGY_CHANGELOG_FILE, AGY_CHANGELOG_PROMPT, AGY_CHANGELOG_TEXT, AGY_CHANGES_ANSWER, AGY_CHANGES_FILE, AGY_CHANGES_NEW, AGY_CHANGES_OLD, AGY_CHANGES_PROMPT, AGY_COMMAND, AGY_COMMAND_ANSWER, AGY_COMMAND_EXIT, AGY_COMMAND_FILE, AGY_COMMAND_FORMAT, AGY_COMMAND_OUTPUT, AGY_COMMAND_TITLE, AGY_IMAGE, AGY_LINK, AGY_MENTION_ANSWER, AGY_MENTION_PROMPT, AGY_MODELS, AGY_PARTIAL, AGY_PERMISSION_FILES, AGY_PERMISSION_OPTIONS, AGY_PERMISSION_PROMPT, AGY_PERMISSION_TITLE, AGY_PLAN, AGY_PLAN_OPTIONS, AGY_PLAN_PROMPT, AGY_PLAN_REVISE, AGY_PLAN_STEP, AGY_PLAN_TITLE, AGY_PROMPT, AGY_SAVED_PROMPT, AGY_SAVED_REPLY, AGY_SAVED_TITLE, AGY_SIDE_ANSWER, AGY_SIDE_PROMPT, AGY_SIDE_SUMMARY, AGY_SIDE_UNSEEDED, AGY_STOP_FINAL, AGY_STOP_PROMPT, AGY_STOP_TOOL, AGY_USAGE, AGY_VERIFY_ANSWER, AGY_VERIFY_PROMPT, AGY_VERIFY_TITLE, agyChose, SIGN_IN_CODE, SIGN_IN_URL, AGY_COMMIT_ASKED, AGY_COMMIT_TITLE, AGY_PULL_REQUEST_ASKED, AGY_PULL_REQUEST_TITLE } from "./agy-protocol.ts";
 
 const signedIn = process.env.DESKTOP_TEST_AGY_SIGNED_IN;
 const version = process.env.DESKTOP_TEST_AGY_VERSION;
@@ -77,6 +77,8 @@ if (args === "--version") {
   const chunk = (text: string, sessionUpdate = "agent_message_chunk") => update({ sessionUpdate, content: { type: "text", text } });
   /** How many times the stand-in asked to leave plan mode: each ask has its own call and ID. */
   let planAsks = 0;
+  /** How many times it asked to run a Git command for Commit with evidence. */
+  let gitAsks = 0;
   for (;;) {
     const next = await input.next();
     if (next.done) break;
@@ -155,6 +157,32 @@ if (args === "--version") {
         chosen = outcome?.outcome === "selected" && typeof outcome.optionId === "string" ? outcome.optionId : `${outcome?.outcome ?? "no outcome"}`;
       }
       update({ sessionUpdate: "tool_call_update", toolCallId: call, status: "completed" });
+      chunk(agyChose(chosen));
+      result = { stopReason: "end_turn" };
+    } else if (method === "session/prompt" && existsSync(signedIn) && params.sessionId === sessionId && embeds(params.prompt)
+      && (said(params.prompt, AGY_COMMIT_ASKED) || said(params.prompt, AGY_PULL_REQUEST_ASKED))) {
+      // Commit with evidence: the Git command it would run, asked on its own permission card
+      // as an agent's command is; it answers with the option chosen and runs nothing.
+      gitAsks += 1;
+      const call = `git-${gitAsks}`;
+      const title = said(params.prompt, AGY_PULL_REQUEST_ASKED) ? AGY_PULL_REQUEST_TITLE : AGY_COMMIT_TITLE;
+      update({ sessionUpdate: "tool_call", toolCallId: call, title, kind: "execute", status: "pending" });
+      const ask = 9200 + gitAsks;
+      console.log(JSON.stringify({ jsonrpc: "2.0", id: ask, method: "session/request_permission", params: {
+        sessionId,
+        toolCall: { toolCallId: call, title, kind: "execute", status: "pending" },
+        options: AGY_PERMISSION_OPTIONS,
+      } }));
+      let chosen: string | undefined;
+      while (chosen === undefined) {
+        const reply = await input.next();
+        if (reply.done) throw new Error("the client closed the session before answering the Git command");
+        const message = JSON.parse(reply.value) as { id?: number; result?: { outcome?: { outcome?: string; optionId?: string } } };
+        if (message.id !== ask) continue;
+        const outcome = message.result?.outcome;
+        chosen = outcome?.outcome === "selected" && typeof outcome.optionId === "string" ? outcome.optionId : `${outcome?.outcome ?? "no outcome"}`;
+      }
+      update({ sessionUpdate: "tool_call_update", toolCallId: call, status: chosen === "allow-once" ? "completed" : "cancelled" });
       chunk(agyChose(chosen));
       result = { stopReason: "end_turn" };
     } else if (method === "session/prompt" && existsSync(signedIn) && params.sessionId === sessionId
