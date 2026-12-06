@@ -354,6 +354,26 @@ it("opens Settings on Agents at start for a person with no agent or API provider
   }
 });
 
+it("keeps the Settings onboarding opened over a graph launch, which opens Chat beneath it", async () => {
+  try {
+    setUp = false;
+    const main = branch("main", []);
+    // The launch's branch is read only once onboarding has opened Settings: the order in which
+    // a slow first snapshot meets onboarding.
+    let read = false;
+    backend({ ...monitor(), mode: "graph" }, () => browseView(read ? 2 : 1, { branches: [main], launch: main.key, refreshed: read }));
+    render(App);
+    await screen.findByRole("dialog", { name: "Settings" });
+    read = true;
+    await emit("state-changed", { resync: false });
+    await waitFor(() => expect(workspace("Chat").hidden).toBe(false));
+    await screen.findByText("Workspace not checked");
+    expect(screen.getByRole("dialog", { name: "Settings" })).toBeTruthy();
+  } finally {
+    setUp = null;
+  }
+});
+
 it("lists the composer's shortcuts in Conversation Help instead of branch navigation", async () => {
   backend(monitor(), () => browseView(1));
   render(App);

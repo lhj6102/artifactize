@@ -172,7 +172,7 @@
     if (mode === "graph") {
       const target = next.launch ?? app.launch.graphBranch;
       if (launched) select(launched);
-      if (target) void app.showBranchGraph(target);
+      if (target) void app.showBranchGraph(target, true);
       return;
     }
     if (launched) select(launched);

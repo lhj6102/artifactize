@@ -653,6 +653,8 @@ async function graphGrowth(candidate: Candidate, work: string): Promise<Recordin
     stop = session.stop;
     let at = { x: 0, y: 0 };
     const settings = new Settings(browser);
+    // Onboarding opens Settings on Agents over the launch's graph whichever of the two comes
+    // first: the launch's own graph never closes it (J-ONBOARD), so it is there to close.
     await settings.until((shown) => shown.tabs.some((tab) => tab.name === "Agents" && tab.selected), "Settings opened on Agents for a provider-less launch", WAIT);
     await settings.close("Close");
     const chat = new Chat(browser);
