@@ -9,9 +9,6 @@ use time::{Date, OffsetDateTime};
 
 use crate::{monitor::live::Label, types::RunId};
 
-/// Runs listed per read of the state, newest first, until the window's start.
-const PAGE: u32 = 200;
-
 /// The tokens a Run's summary says it spent: its total when the agents reported one, else what
 /// they read and wrote. `None` when they reported neither.
 pub fn spent_tokens(spent: &BTreeMap<String, u64>) -> Option<u64> {
@@ -143,7 +140,8 @@ fn by_project<'a>(runs: impl IntoIterator<Item = &'a RunSpent>) -> Vec<EvalProje
 }
 
 /// Reads what Agent evals spent. A Run that has ended never spends again, so what one spent is
-/// kept after it is read once; a Run still open is read again each time.
+/// kept after it is read once (both in memory and in `state.sqlite`'s `run_eval_usage` cache);
+/// a Run still open is read again each time.
 #[derive(Default)]
 pub struct EvalUsageReader {
     ended: Mutex<BTreeMap<RunId, Option<RunSpent>>>,
@@ -162,53 +160,16 @@ impl EvalUsageReader {
         let start = today
             .checked_sub(time::Duration::days(i64::from(days.max(1)) - 1))
             .unwrap_or(Date::MIN);
-        let mut spent = Vec::new();
-        let mut offset = 0;
-        'pages: loop {
-            let page = crate::store::read_scoped_runs(state, None, PAGE, offset).await?;
-            for run in &page {
-                if crate::platform::local_day(run.created_at.time()) < start {
-                    break 'pages;
-                }
-                let known = self.known(&run.id);
-                let one = match known {
-                    Some(one) => one,
-                    None => {
-                        let Ok(view) =
-                            crate::store::read_run_snapshot(state, run.id.as_str()).await
-                        else {
-                            continue;
-                        };
-                        let one = RunSpent::of(&view, now);
-                        if !view.run.status().is_open() {
-                            self.keep(run.id.clone(), one.clone());
-                        }
-                        one
-                    }
-                };
-                spent.extend(one.filter(|run| (start..=today).contains(&run.day)));
+        let known = self.ended.lock().expect("ended Runs' spending").clone();
+        let (spent, newly_known) =
+            crate::store::usage_cache::read_eval_usage_window(state, start, today, &known).await?;
+        if !newly_known.is_empty() {
+            let mut ended = self.ended.lock().expect("ended Runs' spending");
+            for (run_id, value) in newly_known {
+                ended.insert(run_id, value);
             }
-            if page.len() < PAGE as usize {
-                break;
-            }
-            offset += PAGE;
         }
         Ok(sum(&spent, today))
-    }
-
-    fn known(&self, run: &RunId) -> Option<Option<RunSpent>> {
-        self.ended
-            .lock()
-            .expect("ended Runs' spending")
-            .get(run)
-            .cloned()
-    }
-
-    fn keep(&self, run: RunId, spent: Option<RunSpent>) {
-        self.ended
-            .lock()
-            .expect("ended Runs' spending")
-            .insert(run, spent);
     }
 }
 

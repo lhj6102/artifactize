@@ -23,6 +23,7 @@ mod runs;
 mod snapshots;
 mod touched;
 mod unreadable;
+pub(crate) mod usage_cache;
 mod validation;
 pub use unreadable::{Unreadable, read_unreadable};
 mod lifecycle;
