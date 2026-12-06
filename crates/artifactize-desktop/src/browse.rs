@@ -538,12 +538,12 @@ impl Browse {
     }
 
     /// The waiting reviews' requests as the snapshot read them, and that read's number.
-    fn waiting_views(&self) -> (u32, Vec<RequestView>) {
+    fn waiting_views(&self) -> (u32, Vec<(RequestView, Vec<artifactize_core::types::RunId>)>) {
         let shown = self.shown();
         let views = shown
             .waiting
             .iter()
-            .map(|waiting| waiting.view.clone())
+            .map(|waiting| (waiting.view.clone(), waiting.entry.waiting_runs.clone()))
             .collect();
         (shown.waiting_read, views)
     }

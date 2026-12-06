@@ -578,6 +578,203 @@ async fn followers_keep_the_original_claim_remote_session_and_run_specific_evide
     assert_eq!(waiting.len(), 1);
     assert_eq!(waiting[0].request.id, follower.id);
 }
+
+#[tokio::test]
+async fn fail_run_and_block_request_close_owned_human_execution_and_move_followers_without_error() {
+    let root = crate::test_os::tempdir();
+    let state = root.path().join("state");
+    let repo = root.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    let receipts = OwnedReceipts::open(&state, &repo).await.unwrap();
+    let owner_pid = std::process::id();
+    let key: crate::types::ReuseKey =
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            .parse()
+            .unwrap();
+    let human_def = json!({
+        "repo": repo,
+        "eval": {
+            "id": "app/sign",
+            "target": "app",
+            "title": "Sign off",
+            "profile": {"kind": "human"},
+            "payload": {"instruction": "Check."}
+        },
+        "artifacts": {}
+    });
+    let mut owner_req = crate::monitor::tests::request(
+        "app/sign",
+        "DEFERRED",
+        json!({
+            "id": "run-1-app-sign",
+            "runId": "run-1",
+            "cwd": repo,
+            "profile": {"kind": "human"},
+            "requestedProfile": {"kind": "human"},
+            "key": key,
+            "humanDefinition": human_def
+        }),
+    )
+    .request
+    .as_ref()
+    .clone();
+    let mut follower_req = crate::monitor::tests::request(
+        "app/sign",
+        "DEFERRED",
+        json!({
+            "id": "run-2-app-sign",
+            "runId": "run-2",
+            "cwd": repo,
+            "profile": {"kind": "human"},
+            "requestedProfile": {"kind": "human"},
+            "key": key
+        }),
+    )
+    .request
+    .as_ref()
+    .clone();
+    let execution: store::Execution = serde_json::from_value(json!({
+        "id": "exec-human-1",
+        "key": key,
+        "evalDefHash": owner_req.eval_def_hash,
+        "status": "WAITING_HUMAN",
+        "ownerPid": owner_pid,
+        "ownerStartTime": 1,
+        "profile": {"kind": "human"},
+        "provenance": {
+            "repoPath": repo,
+            "runId": "run-1",
+            "requestId": owner_req.id,
+            "evalId": "app/sign",
+            "evalDefHash": owner_req.eval_def_hash
+        },
+        "startedAt": "2026-01-01T00:00:00Z"
+    }))
+    .unwrap();
+    owner_req.execution_id = Some(execution.id.clone());
+    owner_req.provenance = Some(execution.provenance.clone());
+    follower_req.execution_id = Some(execution.id.clone());
+
+    let mut run1 = run("run-1", &repo, &state, Value::Null);
+    run1.state = store::RunState::Running;
+    receipts
+        .create_run(&run1, &[owner_req.clone()])
+        .await
+        .unwrap();
+    receipts
+        .create_run(
+            &run("run-2", &repo, &state, Value::Null),
+            &[follower_req.clone()],
+        )
+        .await
+        .unwrap();
+    // Claim and park exec-human-1 as WAITING_HUMAN with follower_req joined to it.
+    let db = Connection::open(state.join(DATABASE)).unwrap();
+    db.execute(
+        "INSERT INTO executions(id,key,eval_def_hash,status,owner_pid,owner_start_time,profile_identity,data) VALUES (?1,?2,?3,'WAITING_HUMAN',?4,1,?5,?6)",
+        rusqlite::params![
+            execution.id,
+            key,
+            execution.eval_def_hash,
+            owner_pid,
+            serde_json::to_string(&execution.profile).unwrap(),
+            serde_json::to_string(&execution).unwrap()
+        ],
+    )
+    .unwrap();
+    receipts.save_request(&owner_req).await.unwrap();
+    receipts.save_request(&follower_req).await.unwrap();
+
+    // Failing Run 1 must close exec-human-1 as ERROR and move Run 2's follower onto a new live
+    // WAITING_HUMAN execution without inheriting the error.
+    receipts
+        .fail_run(
+            &"run-1".parse().unwrap(),
+            crate::types::FailureCode::PreparationFailed,
+            "database is locked".into(),
+        )
+        .await
+        .unwrap();
+    let old_status: String = db
+        .query_row(
+            "SELECT status FROM executions WHERE id='exec-human-1'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(old_status, "ERROR");
+    let moved = store::read_request(&state, &follower_req.id).await.unwrap();
+    assert_eq!(
+        moved.request.status(),
+        crate::types::RequestStatus::Deferred
+    );
+    assert!(moved.request.error().is_none());
+    let new_exec = moved.execution.as_ref().expect("moved to live execution");
+    assert_ne!(new_exec.id, execution.id);
+    assert_eq!(
+        new_exec.status(),
+        crate::types::ExecutionStatus::WaitingHuman
+    );
+    assert_eq!(new_exec.provenance.request_id, follower_req.id);
+    assert!(moved.request.human_definition.is_some());
+
+    // Blocking Run 2's request (while Run 3 follows it) must likewise close Run 2's execution
+    // and move Run 3 onto a fresh live execution.
+    let mut follower3 = crate::monitor::tests::request(
+        "app/sign",
+        "DEFERRED",
+        json!({
+            "id": "run-3-app-sign",
+            "runId": "run-3",
+            "cwd": repo,
+            "profile": {"kind": "human"},
+            "requestedProfile": {"kind": "human"},
+            "key": key
+        }),
+    )
+    .request
+    .as_ref()
+    .clone();
+    follower3.execution_id = Some(new_exec.id.clone());
+    receipts
+        .create_run(
+            &run("run-3", &repo, &state, Value::Null),
+            &[follower3.clone()],
+        )
+        .await
+        .unwrap();
+    receipts.save_request(&follower3).await.unwrap();
+
+    let mut blocked = (*moved.request).clone();
+    blocked.state =
+        store::RequestState::pending(crate::types::RequestStatus::Blocked, None).unwrap();
+    receipts.block_request(&blocked).await.unwrap();
+    let second_status: String = db
+        .query_row(
+            "SELECT status FROM executions WHERE id=?",
+            [&new_exec.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(second_status, "ERROR");
+    let moved3 = store::read_request(&state, &follower3.id).await.unwrap();
+    assert_eq!(
+        moved3.request.status(),
+        crate::types::RequestStatus::Deferred
+    );
+    assert!(moved3.request.error().is_none());
+    let third_exec = moved3
+        .execution
+        .as_ref()
+        .expect("run-3 promoted to live execution");
+    assert_ne!(third_exec.id, new_exec.id);
+    assert_eq!(
+        third_exec.status(),
+        crate::types::ExecutionStatus::WaitingHuman
+    );
+    assert_eq!(third_exec.provenance.request_id, follower3.id);
+    assert!(moved3.request.human_definition.is_some());
+}
 #[tokio::test]
 async fn uninitialized_database_is_empty_until_the_writer_publishes_the_schema() {
     let root = crate::test_os::tempdir();

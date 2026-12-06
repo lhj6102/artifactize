@@ -49,6 +49,7 @@ export function humanView(stage: HumanView["stage"], overrides: Partial<HumanVie
     id: "run-a-2",
     owner: overrides.id ?? "run-a-2",
     target: { run: "run-a", node: "e:release/signoff" },
+    waitingRuns: stage === "completed" ? [] : ["run-a"],
     notes: null,
     title: "release/signoff · A person approves the release",
     artifact: "release",

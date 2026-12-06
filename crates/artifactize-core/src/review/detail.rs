@@ -85,6 +85,15 @@ fn schema(schema: Option<&crate::config::Field<Map<String, Value>>>) -> String {
 
 /// The folded Technical section: identifiers, the repository and the raw owner schemas.
 pub fn technical(view: &RequestView, reviewer: &str) -> Vec<(&'static str, String)> {
+    technical_with_waiting(view, reviewer, &[])
+}
+
+/// The folded Technical section, including all Runs currently waiting on this Human execution.
+pub fn technical_with_waiting(
+    view: &RequestView,
+    reviewer: &str,
+    waiting_runs: &[crate::types::RunId],
+) -> Vec<(&'static str, String)> {
     let request = &view.request;
     let definition = request.human_definition.as_ref();
     let declaration = definition.and_then(|definition| definition.eval.declaration());
@@ -109,6 +118,18 @@ pub fn technical(view: &RequestView, reviewer: &str) -> Vec<(&'static str, Strin
     let mut fields = vec![
         ("Request", request.id.to_string()),
         ("Run", request.run_id.to_string()),
+    ];
+    if !waiting_runs.is_empty() {
+        fields.push((
+            "Waiting runs",
+            waiting_runs
+                .iter()
+                .map(crate::types::RunId::as_str)
+                .collect::<Vec<_>>()
+                .join(", "),
+        ));
+    }
+    fields.extend([
         (
             "Repository",
             definition
@@ -118,7 +139,7 @@ pub fn technical(view: &RequestView, reviewer: &str) -> Vec<(&'static str, Strin
         ),
         ("Status", status),
         ("Claim", claim),
-    ];
+    ]);
     if let Some(shared) = shared(view) {
         fields.push(("Shared", shared));
     }

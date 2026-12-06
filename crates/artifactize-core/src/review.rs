@@ -8,7 +8,7 @@ pub mod search;
 
 /// The Tool log every review interface shows; see [`log::Sink`].
 pub use crate::{human::Submission, store::HumanClaim, tools::human::log};
-pub use detail::{Stage, meta, outcome_text, shared, stage, technical};
+pub use detail::{Stage, meta, outcome_text, shared, stage, technical, technical_with_waiting};
 pub use draft::{
     Draft, DraftEdit, EMPTY_ISSUE, ISSUE_CHANGED, Point, Readiness, append_point, edit_draft,
     read_draft, remove_point,

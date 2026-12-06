@@ -32,7 +32,7 @@ pub struct Capacity {
 }
 
 /// End a RUNNING execution whose owner process is gone, which frees its key and its slot.
-pub(super) fn owner_died(
+pub(in crate::store) fn owner_died(
     db: &rusqlite::Connection,
     id: &crate::types::ExecutionId,
     at: crate::types::Timestamp,
@@ -135,11 +135,15 @@ fn retire_unreadable(
 /// The complete declared effective profile an in-flight execution is joined on, as its
 /// stored JSON. Only [`ProfileIdentity::of`] makes one, so every join compares one spelling.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct ProfileIdentity(String);
+pub(in crate::store) struct ProfileIdentity(String);
 
 impl ProfileIdentity {
-    fn of(profile: &crate::config::StoredProfile) -> Result<Self, Error> {
+    pub(in crate::store) fn of(profile: &crate::config::StoredProfile) -> Result<Self, Error> {
         Ok(Self(serde_json::to_string(profile)?))
+    }
+
+    pub(in crate::store) fn from_stored(raw: String) -> Self {
+        Self(raw)
     }
 }
 
@@ -158,38 +162,65 @@ pub(super) fn sharing_identity(
     Ok((key.clone(), ProfileIdentity::of(profile)?))
 }
 
+pub(super) enum ActiveOwner {
+    Running {
+        id: crate::types::ExecutionId,
+        owner: process::ChildIdentity,
+    },
+    WaitingHuman {
+        id: crate::types::ExecutionId,
+        live: bool,
+    },
+}
+
 pub(super) fn active_owner(
     db: &rusqlite::Connection,
     key: &ReuseKey,
     profile: Option<&ProfileIdentity>,
-) -> Result<
-    Option<(
-        crate::types::ExecutionId,
-        process::ChildIdentity,
-        ExecutionStatus,
-    )>,
-    Error,
-> {
+) -> Result<Option<ActiveOwner>, Error> {
     let row = db
         .query_row(
-            "SELECT id,owner_pid,owner_start_time,status,data FROM executions WHERE key=?1 AND (?2 IS NULL OR profile_identity=?2) AND status IN ('RUNNING','WAITING_HUMAN')",
+            "SELECT id,owner_pid,owner_start_time,status,CASE WHEN status='WAITING_HUMAN' AND json_valid(data) THEN json_extract(data,'$.provenance.requestId') END,json_valid(data) FROM executions WHERE key=?1 AND (?2 IS NULL OR profile_identity=?2) AND status IN ('RUNNING','WAITING_HUMAN')",
             params![key, profile],
             |row| {
                 Ok((
                     row.get::<_, crate::types::ExecutionId>(0)?,
-                    process::ChildIdentity {
-                        pid: row.get::<_, std::num::NonZeroU32>(1)?.into(),
-                        start_time: row.get::<_, i64>(2)? as u64,
-                    },
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
                     row.get::<_, ExecutionStatus>(3)?,
-                    row.get::<_, String>(4)?,
+                    row.get::<_, Option<crate::types::RequestId>>(4)?,
+                    row.get::<_, bool>(5)?,
                 ))
             },
         )
         .optional()?;
-    Ok(row.and_then(|(id, owner, status, data)| {
-        store::unreadable::evidence::<Execution>("execution", &data).map(|_| (id, owner, status))
-    }))
+    let Some((id, pid, start_time, status, owner_request, valid_json)) = row else {
+        return Ok(None);
+    };
+    if !valid_json {
+        return Ok(None);
+    }
+    match status {
+        ExecutionStatus::WaitingHuman => {
+            let live = match owner_request {
+                Some(owner_request) => store::human::owner_is_waiting(db, &owner_request)?,
+                None => false,
+            };
+            Ok(Some(ActiveOwner::WaitingHuman { id, live }))
+        }
+        _ => {
+            let Some(pid) = u32::try_from(pid).ok().and_then(std::num::NonZeroU32::new) else {
+                return Ok(None);
+            };
+            Ok(Some(ActiveOwner::Running {
+                id,
+                owner: process::ChildIdentity {
+                    pid: pid.into(),
+                    start_time: start_time as u64,
+                },
+            }))
+        }
+    }
 }
 
 pub(super) fn available_to_waiter(
@@ -214,13 +245,14 @@ pub(super) fn available_to_waiter(
                     return Ok(Some(Claim::Reuse(Box::new(execution))));
                 }
                 ExecutionStatus::Error
-                    if !matches!(
-                        execution.error_code(),
-                        Some(
-                            crate::types::FailureCode::Cancelled
-                                | crate::types::FailureCode::OwnerDied
-                        )
-                    ) =>
+                    if execution.profile.kind() != crate::config::ProfileKind::Human
+                        && !matches!(
+                            execution.error_code(),
+                            Some(
+                                crate::types::FailureCode::Cancelled
+                                    | crate::types::FailureCode::OwnerDied
+                            )
+                        ) =>
                 {
                     return Ok(Some(Claim::Reuse(Box::new(execution))));
                 }
@@ -232,7 +264,11 @@ pub(super) fn available_to_waiter(
                 {
                     return Ok(Some(Claim::Wait(execution.id)));
                 }
-                ExecutionStatus::WaitingHuman => return Ok(Some(Claim::WaitHuman(execution.id))),
+                ExecutionStatus::WaitingHuman
+                    if store::human::owner_is_waiting(db, &execution.provenance.request_id)? =>
+                {
+                    return Ok(Some(Claim::WaitHuman(execution.id)));
+                }
                 _ => {}
             }
         }
@@ -248,12 +284,18 @@ pub(super) fn available(
     if let Some(execution) = lookup(db, key)? {
         return Ok(Some(Claim::Reuse(Box::new(execution))));
     }
-    if let Some((id, owner, status)) = active_owner(db, key, profile)? {
-        if status == ExecutionStatus::WaitingHuman {
-            return Ok(Some(Claim::WaitHuman(id)));
-        }
-        if process::is_alive(Some(owner)).map_err(|e| Error::Invalid(e.to_string()))? {
-            return Ok(Some(Claim::Wait(id)));
+    if let Some(active) = active_owner(db, key, profile)? {
+        match active {
+            ActiveOwner::WaitingHuman { id, live: true } => {
+                return Ok(Some(Claim::WaitHuman(id)));
+            }
+            ActiveOwner::WaitingHuman { live: false, .. } => {}
+            ActiveOwner::Running { id, owner }
+                if process::is_alive(Some(owner)).map_err(|e| Error::Invalid(e.to_string()))? =>
+            {
+                return Ok(Some(Claim::Wait(id)));
+            }
+            ActiveOwner::Running { .. } => {}
         }
     }
     Ok(None)
@@ -328,16 +370,33 @@ impl Receipts {
                 }
                 let transaction =
                     db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                let repaired = store::human::repair_key_human_executions(
+                    &transaction,
+                    key,
+                    profile,
+                    waiting_for.as_ref(),
+                    execution.started_at,
+                )?;
                 if let Some(key) = key
-                    && let Some(claim) =
-                        available_to_waiter(&transaction, key, waiting_for.as_ref(), profile.expect("keyed identity"))?
+                    && let Some(claim) = available_to_waiter(
+                        &transaction,
+                        key,
+                        waiting_for.as_ref(),
+                        profile.expect("keyed identity"),
+                    )?
                 {
+                    if repaired {
+                        transaction.commit()?;
+                    }
                     return Ok(claim);
                 }
                 // The read fast path may have observed RUNNING before publication and
                 // then a dead publisher. Confirm availability in a fresh write snapshot
                 // even when this waiter has no budget to start another execution.
                 if !allow_start {
+                    if repaired {
+                        transaction.commit()?;
+                    }
                     return Ok(Claim::BudgetExhausted);
                 }
                 retire_unreadable(&transaction, key, capacity.as_ref().map(|(_, backend)| *backend))?;
@@ -349,6 +408,9 @@ impl Receipts {
                 }
                 if let Some((capacity, backend)) = capacity {
                     if (capacity.stopped)() {
+                        if repaired {
+                            transaction.commit()?;
+                        }
                         return Ok(Claim::BudgetExhausted);
                     }
                     if held_slots(&transaction, backend, execution.started_at)? >= capacity.limit {
@@ -357,7 +419,8 @@ impl Receipts {
                     }
                 }
                 if let Some(key) = key
-                    && let Some((id, _, _)) = active_owner(&transaction, key, profile)?
+                    && let Some(ActiveOwner::Running { id, .. }) =
+                        active_owner(&transaction, key, profile)?
                 {
                     owner_died(&transaction, &id, execution.started_at)?;
                 }
@@ -376,11 +439,12 @@ impl Receipts {
                     ],
                 )?;
                 let claim = match key {
-                    Some(key) if inserted == 0 => Claim::Wait(
-                        active_owner(&transaction, key, profile)?
-                            .expect("conflicting active key")
-                            .0,
-                    ),
+                    Some(key) if inserted == 0 => match active_owner(&transaction, key, profile)?
+                        .expect("conflicting active key")
+                    {
+                        ActiveOwner::Running { id, .. } => Claim::Wait(id),
+                        ActiveOwner::WaitingHuman { id, .. } => Claim::WaitHuman(id),
+                    },
                     _ => Claim::Owned,
                 };
                 transaction.commit()?;

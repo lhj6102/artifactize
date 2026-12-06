@@ -180,6 +180,8 @@ pub struct Entry {
     pub kind: ProfileKind,
     pub status: RequestStatus,
     pub tags: Vec<String>,
+    /// Distinct Runs waiting on this Human execution, newest first (empty for settled or non-Human requests).
+    pub waiting_runs: Vec<crate::types::RunId>,
 }
 
 impl Entry {
@@ -196,6 +198,11 @@ impl Entry {
             })
             .cloned()
             .unwrap_or_default();
+        let waiting_runs = if request.status().is_human_wait() {
+            vec![request.run_id.clone()]
+        } else {
+            Vec::new()
+        };
         Self {
             repository: repo.to_owned(),
             label: None,
@@ -211,6 +218,7 @@ impl Entry {
             kind: request.profile.kind(),
             status: request.status(),
             tags,
+            waiting_runs,
         }
     }
 }
@@ -676,7 +684,7 @@ pub async fn open(
     }
     let outside_reason = if query.live && !crate::platform::paths::target_is_dir(&repo) {
         Some("This review's repository folder no longer exists.".into())
-    } else if Box::pin(follows_waiting(state, &view, query.live)).await {
+    } else if Box::pin(follows_waiting(state, &view, query.live)).await? {
         Some("This review shares the original request's sign-off.".into())
     } else if query.matches(&entry) {
         None
@@ -715,6 +723,7 @@ pub async fn search(
     start: u64,
 ) -> Result<Found, String> {
     if start == 0 {
+        store::repair_orphaned_human_signoffs(state).await?;
         store::retire_removed_signoffs(state).await?;
     }
     page(state, query, reviewer, start, query.shown()).await
@@ -745,6 +754,29 @@ async fn page(
         },
     )
     .await?;
+    let waiting_executions: Vec<_> = found
+        .requests
+        .iter()
+        .filter(|(view, _)| view.request.status().is_human_wait())
+        .filter_map(|(view, _)| view.request.execution_id.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if !waiting_executions.is_empty() {
+        let mut by_execution =
+            store::read_waiting_runs_by_execution(state, &waiting_executions, query.live).await?;
+        for (view, entry) in &mut found.requests {
+            if !view.request.status().is_human_wait() {
+                continue;
+            }
+            if let Some(execution_id) = &view.request.execution_id
+                && let Some(runs) = by_execution.remove(execution_id)
+                && !runs.is_empty()
+            {
+                entry.waiting_runs = runs;
+            }
+        }
+    }
     Ok(found)
 }
 
@@ -799,7 +831,7 @@ async fn read_matching(
                 && !*exists
                     .entry(repo.clone())
                     .or_insert_with(|| crate::platform::paths::target_is_dir(&repo)))
-                || Box::pin(follows_waiting(state, &view, query.live)).await
+                || Box::pin(follows_waiting(state, &view, query.live)).await?
             {
                 continue;
             }
@@ -843,28 +875,38 @@ async fn labels(state: &Path, ids: Vec<crate::types::RunId>) -> Result<Labels, S
     .map_err(|error| error.to_string())
 }
 
-/// A waiting follower whose original still waits: the original's own row lists it.
-async fn follows_waiting(state: &Path, view: &RequestView, live: bool) -> bool {
+/// A waiting follower whose shared execution is already represented by its waiting original
+/// (or, when the original is gone/not waiting or the execution record is missing, by one
+/// deterministic canonical waiting request of that execution).
+async fn follows_waiting(state: &Path, view: &RequestView, live: bool) -> Result<bool, String> {
     if !view.request.status().is_human_wait() {
-        return false;
+        return Ok(false);
     }
-    let Some(source) = view
+    let Some(execution_id) = view
         .execution
         .as_ref()
-        .map(|execution| &execution.provenance.request_id)
-        .filter(|source| **source != view.request.id)
+        .map(|execution| &execution.id)
+        .or(view.request.execution_id.as_ref())
     else {
-        return false;
+        return Ok(false);
     };
-    // Only the original's status matters, never what its Run's definitions hold.
-    if !store::read_request_by_id(state, source, store::Shown::Requests)
-        .await
-        .is_ok_and(|original| original.request.status().is_human_wait())
-    {
-        return false;
+    if let Some(execution) = view.execution.as_ref() {
+        let source = &execution.provenance.request_id;
+        if source == &view.request.id {
+            return Ok(false);
+        }
+        // Only the original's status matters, never what its Run's definitions hold.
+        let original = store::read_optional_request(state, source, store::Shown::Requests).await?;
+        let original_listed = original
+            .is_some_and(|original| original.request.status().is_human_wait())
+            && (!live
+                || store::read_request_repo_by_id(state, source.clone())
+                    .await
+                    .is_ok_and(|repo| crate::platform::paths::target_is_dir(&repo)));
+        if original_listed {
+            return Ok(true);
+        }
     }
-    !live
-        || store::read_request_repo_by_id(state, source.clone())
-            .await
-            .is_ok_and(|repo| crate::platform::paths::target_is_dir(&repo))
+    let canonical = store::read_canonical_waiting_request(state, execution_id, live).await?;
+    Ok(canonical.is_some_and(|canonical| canonical != view.request.id))
 }
