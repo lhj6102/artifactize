@@ -1,13 +1,13 @@
 // Mode references as a person follows them across Verify, Review and Chat.
 import assert from "node:assert/strict";
 import { renameSync } from "node:fs";
-import { AGY_SAVED_REPLY, AGY_SAVED_TITLE, AGY_VERIFY_ANSWER, AGY_VERIFY_PROMPT } from "../fixtures/agy-protocol.ts";
+import { AGY_CHANGELOG_ANSWER, AGY_CHANGELOG_FILE, AGY_CHANGELOG_PROMPT, AGY_CHANGES_ANSWER, AGY_CHANGES_FILE, AGY_CHANGES_PROMPT, AGY_COMMAND_FILE, AGY_MODELS, AGY_SAVED_REPLY, AGY_SAVED_TITLE, AGY_VERIFY_ANSWER, AGY_VERIFY_PROMPT } from "../fixtures/agy-protocol.ts";
 import { antigravity } from "../fixtures/antigravity.ts";
 import { claudeCode } from "../fixtures/claude.ts";
-import { CHAT_ANSWER, CHAT_GATE, CHAT_MODEL, DEFAULT_MODEL, GRAPH_ANSWER, GRAPH_GATE, GRAPH_PROMPT, NEXT_DELTA, CONTINUE_ANSWER, CONTINUE_PROMPT, installChatProvider, PARTIAL_ANSWER, QUIT_PROMPT, STOP_PROMPT, STOP_STREAM_CLOSED, WORK_PROMPT } from "../fixtures/chat.ts";
+import { CHAT_ANSWER, CHAT_GATE, CHAT_MODEL, DECLARE_ANSWER, DEFAULT_MODEL, GRAPH_ANSWER, GRAPH_GATE, GRAPH_PROMPT, NEXT_DELTA, CONTINUE_ANSWER, CONTINUE_PROMPT, installChatProvider, PARTIAL_ANSWER, QUIT_PROMPT, STOP_PROMPT, STOP_STREAM_CLOSED, WORK_PROMPT } from "../fixtures/chat.ts";
 import { runtimeProfile } from "../fixtures/declarations.ts";
-import { addRepository, artifactize, cli, createRelease, environment, request, requests } from "../fixtures/repo.ts";
-import { exists, nativePath, readText, writeText } from "../portable.ts";
+import { addRepository, artifactize, cli, createEmpty, createRelease, declareRelease, environment, git, initRepo, request, requests, verifyWaiting } from "../fixtures/repo.ts";
+import { exists, makeDirectory, nativePath, readText, writeText } from "../portable.ts";
 import { portablePath } from "../platform.ts";
 import { scenario, type Scenario } from "../scenario.ts";
 import type { App } from "../views/app.ts";
@@ -389,6 +389,58 @@ export const scenarios: Scenario[] = [
     },
   }),
   scenario({
+    id: "chat-changes",
+    title: "A turn whose agent reported editing a file and ran a command ends with one line saying what it changed; the line opens Changes on that turn, with what verify would run again on the checkout, the command's change included; a later turn's Changes shows its own file or the whole session's, and a comment on a line goes into the composer unsent",
+    journeys: ["J-CHAT-CHANGES"],
+    prepare: async (owned) => {
+      const fixture = await createRelease(owned);
+      const native = antigravity(fixture, environment(fixture));
+      renameSync(native.data.staged, native.data.installed);
+      writeText(native.data.version, "1.5.22");
+      writeText(native.env.DESKTOP_TEST_AGY_SIGNED_IN, "signed in");
+      return { fixture, args: ["--repo", fixture.repo], env: native.env, data: null };
+    },
+    run: async (app) => {
+      await app.mode("Chat");
+      await app.chat.create();
+      await app.chat.model(AGY_MODELS[0].name);
+      await app.chat.send(AGY_CHANGES_PROMPT, false);
+      await app.chat.trustWorkspace();
+      await app.chat.says(AGY_CHANGES_ANSWER);
+      await app.chat.finished();
+      // The reported edit is one line replaced; the command's change is not an edit it reported.
+      assert.deepEqual(await app.chat.changedLines(1), ["Changed 1 file +1 −1"]);
+      await app.chat.openChanges(0);
+      const turn = await app.chat.changesUntil((shown) => shown.files.length > 0 && shown.wouldRun !== null, "Changes shows the turn's file and what would run");
+      assert.equal(turn.scope, "This turn");
+      assert.equal(turn.total, "1 file +1 −1");
+      assert.deepEqual(turn.files, [`${AGY_CHANGES_FILE} +1 −1`], "the edit by its path from the checkout's root");
+      assert.match(turn.note, /^Only the edits the agent reported are shown here/);
+      // What would run is the checkout's: the reported edit's sign-off and the command's docs.
+      assert.ok(turn.wouldRun?.includes("release/signoff"), `the edited notes' sign-off would run again: ${turn.wouldRun?.join(", ")}`);
+      assert.ok(turn.wouldRun?.includes("docs/lint"), `the docs the command changed (${AGY_COMMAND_FILE}) would run again: ${turn.wouldRun?.join(", ")}`);
+      await app.chat.closeChanges();
+      // A later turn's line shows its own file; the session shows both.
+      await app.chat.send(AGY_CHANGELOG_PROMPT);
+      await app.chat.says(AGY_CHANGELOG_ANSWER);
+      await app.chat.finished();
+      assert.deepEqual(await app.chat.changedLines(2), ["Changed 1 file +1 −1", "Changed 1 file +2 −0"]);
+      await app.chat.openChanges(1);
+      const later = await app.chat.changesUntil((shown) => shown.files.length > 0, "Changes shows the later turn's file");
+      assert.deepEqual(later.files, [`${AGY_CHANGELOG_FILE} +2 −0`]);
+      await app.chat.changesScope("This session");
+      const whole = await app.chat.changesUntil((shown) => shown.scope === "This session" && shown.files.length === 2, "Changes shows the session's files");
+      assert.equal(whole.total, "2 files +3 −1");
+      assert.deepEqual(whole.files, [`${AGY_CHANGES_FILE} +1 −1`, `${AGY_CHANGELOG_FILE} +2 −0`]);
+      // A comment on a line becomes the next message, waiting in the composer.
+      const comment = "Say which Friday.";
+      await app.chat.commentOnLine(AGY_CHANGES_FILE, "- Ready to ship on Friday.", comment);
+      assert.equal((await app.chat.composeState()).draft, `In ${AGY_CHANGES_FILE}, about this added line:\n> - Ready to ship on Friday.\n${comment}`);
+      assert.deepEqual(await app.chat.changedLines(2), ["Changed 1 file +1 −1", "Changed 1 file +2 −0"], "the comment was not sent");
+      await app.chat.closeChanges();
+    },
+  }),
+  scenario({
     id: "chat-quit-while-working",
     title: "the palette's Quit while a Chat turn runs and no claim is held asks first, naming the turn: Stay keeps the turn running, Quit stops it and the app exits",
     journeys: ["J-QUIT"],
@@ -419,6 +471,55 @@ export const scenarios: Scenario[] = [
       await app.chat.finished();
       const ends = await app.chat.turnEnds();
       assert.ok(ends.some((end) => /^(Stopped|Interrupted)/.test(end)), `quitting stopped the running turn instead of resuming it: ${JSON.stringify(ends)}`);
+    },
+  }),
+  scenario<{ notes: string }>({
+    id: "chat-first-run",
+    title: "a new machine's Chat shows Get started; Open folder… makes a Git checkout with no Run a project and New chat opens on it, whose empty session offers to draft declarations and to verify, and the draft starter sends its prompt; a plain folder opened from the Pane is still a project after a restart, and a first Run started elsewhere takes the checklist away",
+    journeys: ["J-CHAT-FIRST-RUN", "J-PROJECT-OPEN", "J-CHAT-STARTERS"],
+    prepare: async (owned) => {
+      // No Run, no launch folder: Chat knows no project. The fixture's API keys count as an
+      // agent set up (J-ONBOARD), and its chat provider answers.
+      const fixture = createEmpty(owned);
+      initRepo(fixture);
+      writeText(nativePath(fixture.repo, "README.md"), "# A project without declarations\n");
+      git(fixture, fixture.repo, "add", ".");
+      git(fixture, fixture.repo, "commit", "-qm", "Start");
+      const notes = makeDirectory(nativePath(fixture.root, "notes"));
+      await installChatProvider(owned, fixture);
+      return { fixture, data: { notes: portablePath(notes) } };
+    },
+    run: async (app, { fixture, data: { notes } }) => {
+      await app.mode("Chat");
+      const steps = await app.chat.firstRunUntil(["Connect an agent"], "Get started: an agent set up, no project, no Run");
+      assert.deepEqual(steps.map((step) => [step.name, step.action, step.usable]), [
+        ["1. Connect an agent", null, false],
+        ["2. Open a project", "Open folder…", true],
+        ["3. Verify for the first time", "New chat", false],
+      ]);
+      // Open folder… from the checklist: the checkout is a project, and New chat opens on it.
+      await app.chat.openFolder(portablePath(fixture.repo), "checklist");
+      await app.chat.createFromDialog("repo / master");
+      assert.ok((await app.chat.projects()).some((project) => project.name === "repo"), "the Pane lists the opened checkout");
+      // Its empty session offers, for a checkout without declarations or Runs, to draft them and to verify.
+      await app.until(async () => (await app.chat.starters()).map((card) => card.name).join() === "Draft Artifact declarations,Verify this branch", "the empty session offers to draft declarations and to verify");
+      await app.chat.model(CHAT_MODEL, DEFAULT_MODEL);
+      await app.chat.start("Draft Artifact declarations", DECLARE_ANSWER);
+      // Open folder… after the Pane's projects: a folder outside Git is a project of its own.
+      await app.chat.openFolder(notes, "pane");
+      assert.equal(await app.chat.newChatBranch(), "notes");
+      await app.chat.cancelNewChat();
+      await app.until(async () => (await app.chat.projects()).some((project) => project.name === "notes"), "the Pane lists the opened folder");
+    },
+    restarted: async (app, { fixture }) => {
+      await app.mode("Chat");
+      // Both projects are kept; the folder has no session and no Run.
+      await app.until(async () => (await app.chat.projects()).map((project) => project.name).sort().join() === "notes,repo", "the Pane lists both opened projects again");
+      await app.chat.firstRunUntil(["Connect an agent", "Open a project"], "Get started: a project known, the first verify still to do");
+      // A first Run started from the CLI ticks the last step, and the checklist is gone.
+      declareRelease(fixture);
+      await verifyWaiting(fixture);
+      assert.equal(await app.chat.startLine(), "Choose a session in the Pane, or start one with New chat.");
     },
   }),
 ];

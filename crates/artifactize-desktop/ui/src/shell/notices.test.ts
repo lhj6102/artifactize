@@ -1,11 +1,12 @@
-// The bar's Chat count and Chat's notifications (J-CHAT-ATTENTION, J-SET-NOTIFY): the count is
-// what the library last told, and a turn that ended or began to wait becomes a notification
-// only while the setting is on and the window is not in front.
+// The bar's Chat count and the notifications (J-CHAT-ATTENTION, J-SET-NOTIFY): the count is what
+// the library last told, and a turn that ended or began to wait, or a scheduled Run that ended
+// RED or ERROR, becomes a notification only while the setting is on and the window is not in
+// front.
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { cleanup, screen, waitFor } from "@testing-library/svelte";
 import { flushSync } from "svelte";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import type { ChatAttention, ChatSignal } from "../ipc/client";
+import type { ChatAttention, ChatSignal, ScheduleSignal, SchedulesChanged } from "../ipc/client";
 import { renderHosted } from "../test-host";
 import BottomBar from "./BottomBar.svelte";
 
@@ -76,6 +77,32 @@ describe("Chat's notifications", () => {
       expect(shown).toEqual([
         { title: "Agent finished · Fix the totals", body: "shop · main" },
         { title: "Agent waiting · Rename the cart", body: "shop · main" },
+      ]),
+    );
+  });
+});
+
+describe("scheduled verifies' notifications", () => {
+  const red: ScheduleSignal = { run: "run-7", project: "shop", branch: "main", verdict: "RED" };
+  const error: ScheduleSignal = { run: "run-8", project: "notes", branch: "", verdict: "ERROR" };
+  const changed = (sequence: number, signals: ScheduleSignal[]): SchedulesChanged => ({ sequence, signals });
+
+  it("say the verdict, the Run and the branch by the same setting, and a late telling says nothing again", async () => {
+    const { app } = renderHosted(BottomBar, { onsettings: () => {} });
+    app.focused = false;
+    app.schedulesChanged(changed(1, [red]));
+    expect(shown).toEqual([]);
+    app.notices.set(true);
+    app.focused = true;
+    app.schedulesChanged(changed(2, [red]));
+    expect(shown).toEqual([]);
+    app.focused = false;
+    app.schedulesChanged(changed(3, [red, error]));
+    app.schedulesChanged(changed(3, [red, error]));
+    await waitFor(() =>
+      expect(shown).toEqual([
+        { title: "Scheduled verify RED · run-7", body: "shop · main" },
+        { title: "Scheduled verify ERROR · run-8", body: "notes" },
       ]),
     );
   });

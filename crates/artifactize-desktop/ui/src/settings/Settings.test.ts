@@ -1,8 +1,9 @@
 // Settings against a mocked command boundary: the Agents tab (the agents' CLI sign-ins, their
 // Chat readiness, Registry consent and models, the API providers' key sources without values, saved keys and
 // custom providers), the Remote store tab (the store's masked token, which leaves the screen's
-// state when submitted), the Review tab (the sign-off idle grace the next Runs take) and the
-// Usage tab (what Chat and Agent evals cost, as the library sums them).
+// state when submitted), the MCP tab (the built-in server per project, the person's servers with
+// write-only secrets), the Review tab (the sign-off idle grace the next Runs take) and the Usage
+// tab (what Chat and Agent evals cost, as the library sums them).
 import { renderHosted } from "../test-host";
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/svelte";
@@ -18,6 +19,8 @@ import type {
   KeySource,
   NativeStart,
   AgentPrompt,
+  ChatMcpEdit,
+  ChatMcpServer,
   Provider,
   RemoteStatus,
   UsageReport,
@@ -185,6 +188,28 @@ function backend(
   const saved = new Set<string>();
   const source = (provider: string): KeySource => (environment.has(provider) ? "environment" : saved.has(provider) ? "saved" : "absent");
   let custom: CustomProvider[] = [];
+  // The MCP settings as the library keeps them: the built-in server's default and per-project
+  // choices, and each server with its secrets, whose values never leave the library.
+  let builtInDefault = true;
+  const builtInProjects = new Map<string, boolean>();
+  const mcpServers = new Map<string, { server: ChatMcpServer; secrets: Record<string, string> }>();
+  const mcpSave = (old: string | null, edit: ChatMcpEdit): ChatMcpServer => {
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(edit.name)) {
+      throw { kind: "invalid", message: "MCP server names must be 1–64 ASCII letters, digits, hyphens or underscores." };
+    }
+    if (old !== edit.name && mcpServers.has(edit.name)) throw { kind: "setting", message: "An MCP server already has that name." };
+    const previous = old === null ? undefined : mcpServers.get(old);
+    if (old !== null) mcpServers.delete(old);
+    const secrets = previous && previous.server.transport.kind === edit.transport.kind ? { ...previous.secrets } : {};
+    for (const [key, value] of Object.entries(edit.secrets ?? {})) {
+      const name = edit.transport.kind === "stdio" ? key : key.toLowerCase();
+      delete secrets[name];
+      if (value !== null) secrets[name] = value;
+    }
+    const server: ChatMcpServer = { name: edit.name, enabled: edit.enabled, scope: edit.scope, transport: edit.transport, secretKeys: Object.keys(secrets).sort() };
+    mcpServers.set(edit.name, { server, secrets });
+    return server;
+  };
   const VARIABLES: Record<string, string> = { openai: "OPENAI_API_KEY", anthropic: "ANTHROPIC_API_KEY", gemini: "GEMINI_API_KEY" };
   mockIPC((cmd, args) => {
     const payload = (args ?? {}) as Record<string, unknown>;
@@ -300,6 +325,49 @@ function backend(
         return none;
       case "usage_report":
         return options.usage ?? USAGE;
+      case "chat_branches":
+        return [
+          { key: { kind: "branch", common: "/work/shop", branch: "main" }, project: "shop", name: "main", workspace: "/work/shop" },
+          { key: { kind: "branch", common: "/work/shop", branch: "fix" }, project: "shop", name: "fix", workspace: "/work/shop/.worktrees/fix" },
+          { key: { kind: "branch", common: "/work/blog", branch: "main" }, project: "blog", name: "main", workspace: "/work/blog" },
+        ];
+      case "chat_mcp_list": {
+        const project = payload.project as string | null;
+        const enabled = (project !== null ? builtInProjects.get(project) : undefined) ?? builtInDefault;
+        return {
+          builtIn: {
+            name: "artifactize",
+            enabled,
+            enabledByDefault: builtInDefault,
+            projectOverrides: [...builtInProjects].map(([root, on]) => ({ root, enabled: on })),
+            runReferencesAvailable: enabled,
+          },
+          servers: [...mcpServers.values()].map(({ server }) => server),
+        };
+      }
+      case "chat_mcp_set_builtin_enabled": {
+        const project = payload.project as string | null;
+        const enabled = payload.enabled as boolean | null;
+        if (project === null) builtInDefault = enabled ?? builtInDefault;
+        else if (enabled === null) builtInProjects.delete(project);
+        else builtInProjects.set(project, enabled);
+        return null;
+      }
+      case "chat_mcp_add":
+        return mcpSave(null, payload.server as ChatMcpEdit);
+      case "chat_mcp_edit":
+        return mcpSave(payload.name as string, payload.server as ChatMcpEdit);
+      case "chat_mcp_set_enabled": {
+        const saved = mcpServers.get(payload.name as string);
+        if (!saved) throw { kind: "invalid", message: "That MCP server no longer exists." };
+        saved.server = { ...saved.server, enabled: payload.enabled as boolean };
+        return saved.server;
+      }
+      case "chat_mcp_remove":
+        return mcpServers.delete(payload.name as string);
+      case "chat_mcp_capabilities":
+        // Codex said it takes stdio and SSE servers; Claude has not said yet.
+        return payload.agent === "codex" ? { stdio: true, http: false, sse: true } : null;
       case "signoff_grace":
         return { seconds: grace, maxSeconds: 86400 };
       case "signoff_grace_set": {
@@ -361,7 +429,7 @@ describe("Settings", () => {
     backend();
     renderHosted(Settings, { active: true });
     expect(screen.getByRole("tab", { name: "Agents" }).getAttribute("aria-selected")).toBe("true");
-    expect(screen.getAllByRole("tab").map((tab) => tab.textContent)).toEqual(["Agents", "Usage", "Review", "Notifications", "Remote store"]);
+    expect(screen.getAllByRole("tab").map((tab) => tab.textContent)).toEqual(["Agents", "MCP", "Usage", "Review", "Notifications", "Schedules", "Remote store"]);
     // Codex already signed in: Chat and Review are both ready.
     await waitFor(() => expect(rowText("Codex")).toBe("Connected Codex Chat Review"));
     expect(rowText("Claude")).toBe("Not connected Claude (Chat) (Review)");
@@ -618,6 +686,111 @@ describe("Settings", () => {
     expect(screen.queryByText("GPT Fake")).toBeNull();
     await fireEvent.click(screen.getByRole("button", { name: "List models" }));
     await screen.findByText("The provider refused to list models.");
+  });
+
+  it("pins the built-in MCP server first, on or off per project, and says a project without it has no Run references", async () => {
+    const calls = backend();
+    renderHosted(Settings, { active: true });
+    await fireEvent.click(screen.getByRole("tab", { name: "MCP" }));
+    expect(screen.getByText(/^Changes apply from the next session/)).toBeTruthy();
+    const builtIn = await screen.findByRole("region", { name: /^Artifactize/ });
+    const sections = [...document.querySelectorAll("#settings-panel-mcp section > h2")].map((heading) => heading.textContent);
+    expect(sections).toEqual(["Artifactize Built in", "Servers"]);
+    const on = within(builtIn).getByRole<HTMLInputElement>("checkbox", { name: "Give Chat's agents the Artifactize MCP server" });
+    expect(on.checked).toBe(true);
+    expect(screen.getByText("No MCP servers.")).toBeTruthy();
+    // Each project Chat knows once, by its main checkout.
+    const project = within(builtIn).getByLabelText<HTMLSelectElement>("For");
+    expect([...project.options].map((option) => option.text)).toEqual(["Every project", "blog", "shop"]);
+    await fireEvent.change(project, { target: { value: "/work/shop" } });
+    await waitFor(() => expect(calls.filter((call) => call.cmd === "chat_mcp_list").at(-1)?.args).toEqual({ project: "/work/shop" }));
+    await fireEvent.click(on);
+    await waitFor(() => expect(calls.filter((call) => call.cmd === "chat_mcp_set_builtin_enabled").at(-1)?.args).toEqual({ project: "/work/shop", enabled: false }));
+    expect((await screen.findByTestId("mcp-no-runs")).textContent).toMatch(/^New Chat sessions in shop will have no Run references/);
+    expect(on.checked).toBe(false);
+    // Off for shop alone: the default stays on, and shop can take it back.
+    await fireEvent.click(within(builtIn).getByRole("button", { name: "Use the default (on)" }));
+    await waitFor(() => expect(calls.filter((call) => call.cmd === "chat_mcp_set_builtin_enabled").at(-1)?.args).toEqual({ project: "/work/shop", enabled: null }));
+    await waitFor(() => expect(screen.queryByTestId("mcp-no-runs")).toBeNull());
+    expect(on.checked).toBe(true);
+  });
+
+  it("adds, edits, turns off and removes an MCP server, its secrets write-only, saying what the library refuses and what the agent does not take", async () => {
+    const calls = backend();
+    renderHosted(Settings, { active: true });
+    await fireEvent.click(screen.getByRole("tab", { name: "MCP" }));
+    await fireEvent.click(await screen.findByRole("button", { name: "Add server" }));
+    const form = screen.getByRole("form", { name: "MCP server" });
+    // Codex is the first agent ready for Chat: it said it takes no HTTP servers.
+    await waitFor(() => expect(within(form).getByLabelText<HTMLSelectElement>("Agent").value).toBe("codex"));
+    await waitFor(() => expect(screen.getByTestId("mcp-accepts").textContent).toBe("Takes stdio, SSE"));
+    expect(within(form).getByRole<HTMLInputElement>("radio", { name: "HTTP" }).disabled).toBe(true);
+    expect(screen.getByTestId("mcp-refused-http").textContent).toBe("Codex does not take HTTP servers: sessions with it start without them.");
+    // Claude has not said: every transport stays available.
+    await fireEvent.change(within(form).getByLabelText("Agent"), { target: { value: "claude" } });
+    await waitFor(() => expect(screen.getByTestId("mcp-accepts").textContent).toBe("Takes stdio; HTTP and SSE not known yet"));
+    expect(within(form).getByRole<HTMLInputElement>("radio", { name: "HTTP" }).disabled).toBe(false);
+    // The library's own refusal, in its words.
+    await fireEvent.input(within(form).getByLabelText("Name"), { target: { value: "docs search" } });
+    await fireEvent.click(within(form).getByRole("radio", { name: "HTTP" }));
+    await fireEvent.input(within(form).getByLabelText("URL"), { target: { value: "https://mcp.example.com/mcp" } });
+    await fireEvent.click(within(form).getByRole("button", { name: "Add header" }));
+    await fireEvent.input(within(form).getByLabelText("Header"), { target: { value: "Authorization" } });
+    await fireEvent.input(within(form).getByLabelText("Value of Authorization"), { target: { value: "Bearer secret-mcp-token" } });
+    await fireEvent.click(within(form).getByRole("button", { name: "Save" }));
+    expect((await screen.findByRole("alert")).textContent).toBe("MCP server names must be 1–64 ASCII letters, digits, hyphens or underscores.");
+    // A submitted value leaves the form, refused or not.
+    expect(within(form).getByLabelText<HTMLInputElement>("Value of Authorization").value).toBe("");
+    await fireEvent.input(within(form).getByLabelText("Name"), { target: { value: "docs-search" } });
+    await fireEvent.input(within(form).getByLabelText("Value of Authorization"), { target: { value: "Bearer secret-mcp-token" } });
+    await fireEvent.click(within(form).getByRole("radio", { name: "Chosen projects" }));
+    await fireEvent.click(within(form).getByRole("checkbox", { name: "shop" }));
+    await fireEvent.click(within(form).getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(calls.filter((call) => call.cmd === "chat_mcp_add").at(-1)?.args).toEqual({
+        server: {
+          name: "docs-search",
+          enabled: true,
+          scope: { kind: "projects", roots: ["/work/shop"] },
+          transport: { kind: "http", url: "https://mcp.example.com/mcp" },
+          secrets: { Authorization: "Bearer secret-mcp-token" },
+        },
+      }),
+    );
+    const listed = await screen.findByRole("list", { name: "MCP servers" });
+    const row = within(listed).getByRole("listitem");
+    expect([...row.querySelectorAll("span")].map((span) => span.textContent)).toEqual(["docs-search", "HTTP", "https://mcp.example.com/mcp", "shop"]);
+    expect(screen.queryByRole("form", { name: "MCP server" })).toBeNull();
+    expect(document.body.innerHTML).not.toContain("secret-mcp-token");
+    // Edit: the saved header by its name alone; removing it sends the removal only.
+    await fireEvent.click(within(row).getByRole("button", { name: "Edit" }));
+    const editing = screen.getByRole("form", { name: "MCP server" });
+    expect(within(editing).getByLabelText<HTMLInputElement>("Name").value).toBe("docs-search");
+    expect(within(editing).getByText("authorization")).toBeTruthy();
+    expect(within(editing).getByLabelText<HTMLInputElement>("Value of authorization").placeholder).toBe("Saved; type to replace");
+    await fireEvent.click(within(editing).getByRole("button", { name: "Remove" }));
+    await fireEvent.click(within(editing).getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(calls.filter((call) => call.cmd === "chat_mcp_edit").at(-1)?.args).toMatchObject({ name: "docs-search", server: { secrets: { authorization: null } } }),
+    );
+    // Its switch turns it off for the sessions started from now on.
+    const off = await screen.findByRole<HTMLInputElement>("checkbox", { name: "docs-search on" });
+    expect(off.checked).toBe(true);
+    await fireEvent.click(off);
+    await waitFor(() => expect(calls.filter((call) => call.cmd === "chat_mcp_set_enabled").at(-1)?.args).toEqual({ name: "docs-search", enabled: false }));
+    await waitFor(() => expect(screen.getByRole<HTMLInputElement>("checkbox", { name: "docs-search on" }).checked).toBe(false));
+    // Remove asks first; Cancel keeps it.
+    await fireEvent.click(screen.getByRole("button", { name: "Remove…" }));
+    let dialog = await screen.findByRole("dialog", { name: "Remove MCP server" });
+    expect(within(dialog).getByText("docs-search")).toBeTruthy();
+    await fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Remove MCP server" })).toBeNull());
+    expect(calls.some((call) => call.cmd === "chat_mcp_remove")).toBe(false);
+    await fireEvent.click(screen.getByRole("button", { name: "Remove…" }));
+    dialog = await screen.findByRole("dialog", { name: "Remove MCP server" });
+    await fireEvent.click(within(dialog).getByRole("button", { name: "Remove" }));
+    await waitFor(() => expect(calls.filter((call) => call.cmd === "chat_mcp_remove").at(-1)?.args).toEqual({ name: "docs-search" }));
+    await screen.findByText("No MCP servers.");
   });
 
   it("shows the sign-off idle grace in force in its seconds field and saves a new one for later Runs", async () => {

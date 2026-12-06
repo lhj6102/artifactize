@@ -17,10 +17,12 @@
     onStateChanged,
     type BranchKey,
     type ChatAgentCommand,
+    type ChatMcpSkippedServer,
     type ChatMention,
     type ChatRun,
     type ChatRunState,
     type ChatSession,
+    type ChatStarterKind,
     type ChatToolContent,
   } from "../ipc/client";
   import { getAppState } from "../shell/app.svelte";
@@ -36,15 +38,20 @@
   import { commandText, suggestCommands } from "./agent-commands";
   import { IMAGE_TYPES, link, pickable, readFile } from "./attachments";
   import { mentionAt, mentionIcon, mentionName, sameMention, withMention } from "./mentions";
-  import { activity } from "./tool-line";
+  import { activity, taskStatus } from "./tool-line";
   import { places } from "../shell/find";
   import ChatActivity from "./ChatActivity.svelte";
   import ToolContent from "./ToolContent.svelte";
   import ChatMarkdown from "./ChatMarkdown.svelte";
   import ChatQuestion from "./ChatQuestion.svelte";
+  import PermissionCard from "./PermissionCard.svelte";
+  import PlanSteps from "./PlanSteps.svelte";
+  import { plansBefore } from "./plan-card";
   import ModelPicker from "./ModelPicker.svelte";
   import SessionMenu from "./SessionMenu.svelte";
   import CurrentView from "./CurrentView.svelte";
+  import ChangesPanel from "./ChangesPanel.svelte";
+  import GraphStage from "../monitor/GraphStage.svelte";
   import ScanState from "./ScanState.svelte";
   import UsageGauge from "./UsageGauge.svelte";
 
@@ -91,8 +98,25 @@
   })).filter((folder) => !c.query.trim() || folder.members.length > 0 || folder.agents.some((agent) => agent.visible.length > 0)));
   const view = $derived(c.view);
   const session = $derived(view?.session ?? null);
+  /** Chat knows a project: a folder opened, a launch, a branch with Runs or a session's. */
+  const project = $derived(c.paneBranches.length > 0 || c.sessions.length > 0);
+  /** The first-run checklist's three steps, while one of them is still to do (J-CHAT-FIRST-RUN);
+   * null once all are done, or until the library has said how far this machine is. */
+  const firstRun = $derived.by(() => {
+    const { connected, verified } = c;
+    if (connected === null || verified === null || !c.paneListed || (connected && project && verified)) return null;
+    return [
+      { name: "Connect an agent", detail: "Sign in to an agent's CLI, or set up an API provider.", done: connected, action: "Open Settings", ready: true, act: () => app.openSettings("agents") },
+      { name: "Open a project", detail: "Any folder; one in a Git checkout brings its branches.", done: project, action: "Open folder…", ready: true, act: () => c.openFolder() },
+      { name: "Verify for the first time", detail: "Start a chat on a branch and ask its agent to verify it.", done: verified, action: "New chat", ready: project, act: () => app.newChat() },
+    ];
+  });
+  /** What the shown empty session offers to start with, once read for its checkout (J-CHAT-STARTERS). */
+  const starters = $derived(session && c.starters?.worktree === session.worktree ? c.starters.list : []);
   const turns = $derived(c.turns.map((turn) => ({ ...turn, activity: activity(turn.blocks) })));
   type Shown = (typeof turns)[number];
+  /** The session's latest plan steps as each plan card was asked (J-CHAT-PLAN). */
+  const plans = $derived(plansBefore(c.turns));
   const graph = $derived(session?.view === "graph");
   const mainMin = $derived(graph ? mainSplitMinimum(app.windowWidth) : 30);
   const live = $derived(graph && session?.unavailable === null);
@@ -195,6 +219,12 @@
     return files ? (images ? "Attach images or files" : "Attach files") : "Attach images";
   }
 
+  /** A server the session's agent was not given, and why (J-CHAT-MCP). */
+  function skippedText({ name, transport, reason }: ChatMcpSkippedServer): string {
+    const kind = transport === "stdio" ? "stdio" : transport.toUpperCase();
+    return reason === "unsupportedTransport" ? `${name} (the agent does not take ${kind} servers)` : `${name} (a Chat plugin has its name)`;
+  }
+
   /** What a sent attachment is called beside it. */
   function attachmentName(item: ChatToolContent): string {
     switch (item.kind) {
@@ -240,33 +270,6 @@
     return item.unseen ? (item.outcome === "completed" ? "finished" : item.outcome) : null;
   }
 
-  function planStepIcon(status: "pending" | "in_progress" | "completed" | "failed") {
-    switch (status) {
-      case "completed":
-        return "green";
-      case "in_progress":
-        return "running";
-      case "failed":
-        return "red";
-      default:
-        return "queued";
-    }
-  }
-
-  function permissionSettledLabel(
-    status: "pending" | "selected" | "delivering" | "delivered" | "cancelled" | "expired",
-    selectedOptionId: string | null,
-    options: { optionId: string; name: string }[],
-  ): string {
-    if (status === "delivered" || status === "delivering" || status === "selected") {
-      const picked = options.find((opt) => opt.optionId === selectedOptionId)?.name;
-      return picked ? `Chosen: ${picked}` : "Submitted";
-    }
-    if (status === "cancelled") return "Cancelled";
-    if (status === "expired") return "Expired";
-    return "Waiting";
-  }
-
   /** A Run card's status word and its icon's status. */
   function runStatus(state: ChatRunState | null): { word: string; status: "RUNNING" | "GREEN" | "RED" | "ERROR" | "YELLOW" | "WAITING_HUMAN" | "QUEUED" | "INCOMPLETE" } {
     switch (state) {
@@ -295,10 +298,43 @@
     }
   }
 
+  /** A starter's icon: what it asks the agent to do. */
+  function starterIcon(kind: ChatStarterKind): { name: "verify" | "artifact" | "red"; tone: string } {
+    switch (kind) {
+      case "verify":
+        return { name: "verify", tone: "" };
+      case "declare":
+        return { name: "artifact", tone: "" };
+      case "fix":
+        return { name: "red", tone: "tone-red" };
+    }
+  }
+
+  /** Read what an empty session's checkout offers each time its starters are shown. */
+  const readingStarters = (worktree: string): Attachment => () => {
+    untrack(() => void c.readStarters(worktree));
+  };
+
+  /** Read how far this machine is on the first-run path each time the main area has no
+   * session, and again once Settings closes over it (an agent may have been signed in). */
+  const readingFirstRun: Attachment = () => {
+    if (app.monitor.settings) return;
+    untrack(() => void c.readFirstRun());
+  };
+
   function write(text: string, at = text.length) {
     if (session) c.composer(session.id)?.type(text);
     commandAt = 0;
     moved(text, at);
+  }
+
+  /** A line comment from the Changes panel becomes the next message: it is put in the
+   * composer after what is already typed there, for the person to send (J-CHAT-CHANGES). */
+  function commentInComposer(text: string) {
+    const typedNow = typed.trimEnd();
+    const next = typedNow === "" ? text : `${typedNow}\n\n${text}`;
+    write(next);
+    c.panes.composer?.focus({ preventScroll: true });
   }
 
   /** The caret moved: ask what the `@` word it ends names, or close the list when it ends none. */
@@ -563,6 +599,8 @@
     const unstate = onStateChanged(() => {
       rereading.request();
       listing.request();
+      // A first Run started anywhere ticks the first-run checklist's last step (J-LIVE).
+      if (c.verified === false) void c.readVerified();
     });
     return () => {
       unsession();
@@ -583,6 +621,20 @@
   </div>
 {/snippet}
 
+<!-- What the agent reported it changed in an ended turn: one line that opens the Changes panel (J-CHAT-CHANGES, D-CHAT-31). -->
+{#snippet changedLine(turn: Shown, at: number)}
+  {#if turn.changes && turn.state.kind !== "running" && turn.state.kind !== "waitingPermission" && session}
+    {@const { files, added, removed } = turn.changes}
+    {@const sid = session.id}
+    {@const open = c.changes.shown?.session === sid && c.changes.shown.turn === at}
+    <button class="changed" aria-expanded={open} onclick={() => (open ? c.changes.close() : c.changes.open(sid, at, view))}>
+      <span class="icon"><Icon name="edit" /></span>
+      <span>Changed {files} {files === 1 ? "file" : "files"}</span>
+      <span class="counts">+{added} −{removed}</span>
+    </button>
+  {/if}
+{/snippet}
+
 <!-- What the agent did in a turn and how it ended, in the conversation and in the reply card. -->
 {#snippet turnBody(turn: Shown)}
   {@const turnActive = turn.state.kind === "running" || turn.state.kind === "waitingPermission"}
@@ -601,16 +653,7 @@
     {:else if part.block.kind === "plan"}
       <div class="plan" role="region" aria-label="Agent plan">
         <p class="plan-label">Plan</p>
-        <ol>
-          {#each part.block.steps as step, stepIndex (stepIndex)}
-            <li class:done={step.status === "completed"} class:failed={step.status === "failed"}>
-              <span class="step-icon" class:tone-running={step.status === "in_progress"}>
-                <Icon name={planStepIcon(step.status)} />
-              </span>
-              <span>{step.content}</span>
-            </li>
-          {/each}
-        </ol>
+        <PlanSteps steps={part.block.steps} />
       </div>
     {:else if part.block.kind === "question"}
       {@const question = part.block}
@@ -621,42 +664,12 @@
         {/key}
       {/if}
     {:else if part.block.kind === "permission"}
-      {@const perm = part.block}
-      <div class="permission" class:pending={perm.status === "pending"} data-permission={perm.permissionId} data-call={perm.callId} role="region" aria-label="Permission request: {perm.title}">
-        <div class="perm-head">
-          <span class="perm-title">{perm.title}</span>
-          <span class="perm-status" class:waiting={perm.status === "pending"}>
-            {permissionSettledLabel(perm.status, perm.selectedOptionId, perm.options)}
-          </span>
-        </div>
-        {#if perm.summary}<p class="perm-summary mono">{perm.summary}</p>{/if}
-        {#if perm.detail}<pre class="perm-detail">{perm.detail}</pre>{/if}
-        {#if perm.content.length > 0}
-          <!-- The tool call the request is about, as the agent shows it (D-CHAT-13). -->
-          <div class="perm-content"><ToolContent items={perm.content} /></div>
-        {/if}
-        {#if perm.status === "pending" && session}
-          {@const sid = session.id}
-          {@const busy = c.respondingPermission.has(perm.permissionId)}
-          <div class="perm-actions">
-            {#each perm.options as option (option.optionId)}
-              <button
-                type="button"
-                class="button small"
-                disabled={busy}
-                onclick={() => void c.respondPermission(sid, perm.permissionId, option.optionId)}
-              >
-                <span>{option.name}</span>
-                {#if option.persistsInAgentSettings}
-                  <span class="perm-persist">May be saved in agent settings</span>
-                {/if}
-              </button>
-            {/each}
-          </div>
-        {/if}
-      </div>
+      <PermissionCard permission={part.block} sessionId={session?.id ?? null} steps={plans.get(part.block.permissionId)} />
     {:else if part.block.kind === "notice"}
       <p class="notice-block" role="status">{part.block.text}</p>
+    {:else if part.block.kind === "task"}
+      <!-- A Task with no Run: one quiet line, as a notice (D-CHAT-13). -->
+      <p class="notice-block" role="status">{part.block.task.message ?? `${part.block.task.tool}: ${taskStatus[part.block.task.status]}`}</p>
     {:else if part.block.kind === "handoff"}
       <!-- One quiet line, as a notice (D-CHAT-13). -->
       <p class="notice-block" role="status">Continued from {part.block.from} to {part.block.to}</p>
@@ -706,6 +719,19 @@
       <!-- Switching engine or agent is said above the composer before the next message (D-CHAT-13). -->
       <div class="legacy-banner" role="status">
         <span>Switched from {switchedFrom}; the next message continues with a handoff.</span>
+      </div>
+    {/if}
+    {#if !graph && turns.length === 0 && !off}
+      {@const ready = canSendTarget && !running && !submitting}
+      <!-- An empty session's starters, by its checkout's state; each sends one prompt (J-CHAT-STARTERS). -->
+      <div class="starters" role="group" aria-label="Start with" {@attach readingStarters(current.worktree)}>
+        {#each starters as starter (starter.kind)}
+          {@const icon = starterIcon(starter.kind)}
+          <button class="starter" disabled={!ready} title={ready ? undefined : "Choose a model to send"} aria-labelledby="starter-{starter.kind}" aria-describedby="starter-{starter.kind}-detail" onclick={() => void c.start(starter.prompt)}>
+            <span class="step-icon {icon.tone}"><Icon name={icon.name} /></span>
+            <span class="step-text"><span class="step-name" id="starter-{starter.kind}">{starter.title}</span><span class="step-detail" id="starter-{starter.kind}-detail">{starter.detail}</span></span>
+          </button>
+        {/each}
       </div>
     {/if}
     {#if rejected}
@@ -978,6 +1004,10 @@
                 </ul>
               {/if}
             {/each}
+            {#if !c.query.trim()}
+              <!-- Any folder becomes a project, before its first Run (J-PROJECT-OPEN). -->
+              <button class="row-button open-folder" onclick={() => c.openFolder()}><span class="lead"><Icon name="folder" /></span>Open folder…</button>
+            {/if}
           </div>
         </section>
       </Split>
@@ -1001,6 +1031,7 @@
                 <Icon name="find" />
                 <!-- svelte-ignore a11y_autofocus -->
                 <input
+                  class="bare-field"
                   aria-label="Find in the conversation"
                   value={find.text}
                   autofocus
@@ -1030,7 +1061,25 @@
           {/if}
         {/snippet}
         {#if !session}
-          <p class="empty">{c.listed && !c.query.trim() && c.sessions.length === 0 ? "Start a session with New chat." : "Choose a session in the Pane, or start one with New chat."}</p>
+          <div class="start" {@attach readingFirstRun}>
+            {#if firstRun}
+              <!-- The first-run checklist, while a step is still to do (J-CHAT-FIRST-RUN). -->
+              <section class="plan first-run" aria-labelledby="first-run-title">
+                <p class="plan-label" id="first-run-title">Get started</p>
+                <ol>
+                  {#each firstRun as step, at (step.name)}
+                    <li class:done={step.done}>
+                      <span class="step-icon"><Icon name={step.done ? "green" : "queued"} label={step.done ? "Done" : "To do"} /></span>
+                      <span class="step-text"><span class="step-name">{at + 1}. {step.name}</span><span class="step-detail">{step.detail}</span></span>
+                      {#if !step.done}<button class="button small" disabled={!step.ready} onclick={step.act}>{step.action}</button>{/if}
+                    </li>
+                  {/each}
+                </ol>
+              </section>
+            {:else}
+              <p class="empty">{c.listed && !c.query.trim() && c.sessions.length === 0 ? "Start a session with New chat." : "Choose a session in the Pane, or start one with New chat."}</p>
+            {/if}
+          </div>
         {:else if graph}
           {#if session.unavailable !== null}
             <div class="graph-off">
@@ -1047,11 +1096,31 @@
             {/key}
           {/if}
         {:else}
+          {@const shownSession = session}
+          {#snippet changesPanel()}
+            <ChangesPanel session={shownSession} oncomment={commentInComposer} />
+          {/snippet}
+          <!-- The Changes panel docks over the conversation's right as the Detail docks over a
+               graph, from the stage header down; the conversation and composer keep the rest. -->
+          <div class="conversation-stage">
+            <GraphStage detail={c.changes.shown?.session === session.id ? changesPanel : undefined}>
           <div class="chat">
             {#key session.id}
               <div class="reading">
                 <div class="convo" role="log" aria-label="Conversation" {@attach follow} {@attach marking} onscroll={(event) => remember(event.currentTarget)}>
                   <div class="column">
+                    {#if session.mcp && (session.mcp.skipped.length > 0 || !session.mcp.runReferencesAvailable)}
+                      <!-- The MCP servers this session started with, where they differ from Settings: quiet lines, as notices (J-CHAT-MCP, D-CHAT-30). -->
+                      <div class="mcp-notice" role="group" aria-label="MCP servers">
+                        {#if !session.mcp.runReferencesAvailable}
+                          <p class="notice-block" role="status">No Run references in this session: the Artifactize MCP server was off when it started.</p>
+                        {/if}
+                        {#if session.mcp.skipped.length > 0}
+                          <p class="notice-block" role="status">Started without {session.mcp.skipped.map(skippedText).join(", ")}.</p>
+                        {/if}
+                        <button class="button small quiet" onclick={() => app.openSettings("mcp")}>MCP settings</button>
+                      </div>
+                    {/if}
                     {#each turns as turn, at (at)}
                       <div class="message">{turn.user}{#if turn.attachments.length > 0}<ul class="sent" aria-label="Attachments">
                         {#each turn.attachments as item, index (index)}
@@ -1064,7 +1133,7 @@
                           </li>
                         {/each}
                       </ul>{/if}</div>
-                      <div class="turn">{@render turnBody(turn)}</div>
+                      <div class="turn">{@render turnBody(turn)}{@render changedLine(turn, at)}</div>
                     {/each}
                   </div>
                 </div>
@@ -1077,6 +1146,8 @@
               </div>
             {/key}
             {@render composer(session)}
+          </div>
+            </GraphStage>
           </div>
         {/if}
       </Stage>
@@ -1109,6 +1180,43 @@
           <div class="dialog-actions">
             <Dialog.Close class="button" aria-keyshortcuts="Escape">Cancel</Dialog.Close>
             <button class="button primary" type="submit" aria-keyshortcuts="Enter" disabled={moving.busy || moving.worktree === own || moving.branches === null}>Move</button>
+          </div>
+        </form>
+      {/if}
+    </Dialog.Content>
+  </Dialog.Portal>
+</Dialog.Root>
+
+<!-- Open folder: any folder becomes a project of Chat's, before its first Run (J-PROJECT-OPEN). -->
+<Dialog.Root open={c.openingFolder !== null} onOpenChange={(open) => { if (!open && !c.openingFolder?.busy) c.openingFolder = null; }}>
+  <Dialog.Portal>
+    <Dialog.Overlay class="overlay" />
+    <Dialog.Content class="dialog open-folder">
+      <Dialog.Title class="dialog-title">Open folder</Dialog.Title>
+      {#if c.openingFolder}
+        {@const opening = c.openingFolder}
+        <form class="dialog-layout" onsubmit={(event) => { event.preventDefault(); void c.openProject(); }}>
+          <div class="dialog-body">
+            <label class="field">
+              <span class="field-name">Folder</span>
+              <!-- svelte-ignore a11y_autofocus -->
+              <input
+                class="field-input text"
+                aria-label="Folder"
+                placeholder="The folder's full path"
+                spellcheck="false"
+                autocomplete="off"
+                autofocus
+                value={opening.typed}
+                oninput={(event) => (c.openingFolder = { ...opening, typed: event.currentTarget.value, error: null })}
+              />
+            </label>
+            {#if opening.error}<p class="refused" role="alert">{opening.error}</p>{/if}
+            <p class="starting quiet">It stays among Chat's projects, so a chat can work in it before its first Run; a folder in a Git checkout opens that checkout and its branches.</p>
+          </div>
+          <div class="dialog-actions">
+            <Dialog.Close class="button" disabled={opening.busy} aria-keyshortcuts="Escape">Cancel</Dialog.Close>
+            <button class="button primary" type="submit" aria-keyshortcuts="Enter" disabled={opening.busy || opening.typed.trim() === ""}>Open</button>
           </div>
         </form>
       {/if}
@@ -1541,9 +1649,12 @@
     background: var(--surface-input);
     color: var(--ink-2);
   }
+  /* Being typed in, the whole field carries the 1px editing mark inside its edge, the keyboard's
+     ring outside it (D-SYS-13); the field takes the stage header's face, as its figure does. */
   .find:focus-within {
     outline: 2px solid var(--focus);
     outline-offset: 2px;
+    box-shadow: inset 0 0 0 1px var(--current-mark);
   }
   .find input {
     flex: 1;
@@ -1571,12 +1682,22 @@
     color: var(--red);
     font-size: var(--text-small);
   }
-  /* The conversation on the working surface, a column of the reading measure (D-CHAT-2). */
+  /* The Changes panel docks from the stage header's bottom: the conversation has no strip of
+     graph tools above it (D-CHAT-31). */
+  .conversation-stage {
+    --graph-top: 0px;
+    height: 100%;
+    min-height: 0;
+  }
+  /* The conversation on the working surface, a column of the reading measure (D-CHAT-2),
+     centred in what the Changes panel leaves of the area. */
   .chat {
     display: grid;
     grid-template-rows: minmax(0, 1fr) auto;
     height: 100%;
     min-height: 0;
+    box-sizing: border-box;
+    padding-right: var(--detail-cover, 0px);
     background: var(--surface-app);
   }
   .reading { position: relative; display: grid; grid-template-rows: minmax(0, 1fr); min-height: 0; }
@@ -1691,6 +1812,27 @@
     min-width: 0;
   }
   .failed { color: var(--red); }
+  /* What an ended turn changed: one quiet line as a tool's (D-CHAT-4), opening the Changes
+     panel (D-CHAT-31). */
+  .changed {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    align-self: flex-start;
+    min-height: var(--row-dense);
+    margin: 0;
+    padding: 0 4px 0 0;
+    border: 0;
+    background: none;
+    color: var(--ink-2);
+    font: inherit;
+    font-size: var(--text-small);
+    cursor: pointer;
+  }
+  .changed:hover, .changed[aria-expanded="true"] { background: var(--surface-group); }
+  .changed:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+  .changed .icon { display: inline-flex; color: var(--ink-3); }
+  .changed .counts { font-variant-numeric: tabular-nums; }
   .end {
     margin: 2px 0;
     color: var(--ink-2);
@@ -1915,6 +2057,7 @@
     padding-top: 8px;
   }
   :global(.dialog.new-chat),
+  :global(.dialog.open-folder),
   :global(.dialog.move-chat),
   :global(.dialog.rename-chat),
   :global(.dialog.remove-chat) {
@@ -1998,39 +2141,43 @@
   }
   .plan li { display: flex; align-items: center; gap: 6px; }
   .plan li.done { color: var(--ink-2); }
-  .plan li.failed { color: var(--red); }
   .step-icon { display: inline-flex; flex: none; color: var(--ink-3); }
-  .permission {
+  /* The first-run checklist where the main area says how to start (D-CHAT-24): the plan's
+   * look, each step's name over its quiet line, its one action at its right until it is done. */
+  .first-run { max-width: var(--measure); margin: 6px var(--pad); padding: 8px 10px; }
+  .first-run ol { gap: 8px; }
+  .first-run li .button { margin-left: auto; flex: none; }
+  .step-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+  .step-name { color: var(--ink); }
+  .first-run li.done .step-name { color: var(--ink-2); }
+  .step-detail { color: var(--ink-2); font-size: var(--text-small); }
+  /* An empty session's starters (D-CHAT-25): a row of quiet cards above the composer, each its
+   * icon, name and line, the whole card its button. */
+  .starters { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 8px; margin: 0 0 8px; }
+  .starters:empty { display: none; }
+  .starter {
     display: flex;
-    flex-direction: column;
-    gap: 6px;
+    align-items: flex-start;
+    gap: 8px;
     padding: 8px 10px;
     border: 1px solid var(--line-panel);
     border-radius: var(--radius-control);
     background: var(--surface-panel);
-    font-size: var(--text-small);
+    color: var(--ink);
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
   }
-  .perm-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-  .perm-title { font-weight: 600; color: var(--ink); }
-  .perm-status { color: var(--ink-2); }
-  .perm-status.waiting { color: var(--yellow); }
-  .perm-summary { margin: 0; color: var(--ink-2); overflow-wrap: anywhere; }
-  .perm-detail {
-    margin: 0;
-    padding: 6px 8px;
-    max-height: 240px;
-    overflow: auto;
-    background: var(--surface-input);
-    border-radius: var(--radius-control);
-    font-family: var(--mono);
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
-  }
-  .perm-content { max-height: 320px; overflow: auto; color: var(--ink-2); }
-  .perm-actions { display: flex; flex-wrap: wrap; gap: 6px; }
-  .perm-actions .button { display: inline-flex; flex-direction: column; align-items: flex-start; height: auto; padding: 4px 10px; }
-  .perm-persist { font-size: var(--text-label); color: var(--ink-2); font-weight: 400; }
+  /* As a button: hover steps its edge up to a field's line; unavailable, its words step down. */
+  .starter:hover:not(:disabled) { border-color: var(--line-input); }
+  .starter:disabled { cursor: default; }
+  .starter:disabled .step-name { color: var(--ink-3); }
+  .starter .step-icon { padding-top: 1px; }
+  /* Open folder closes the Pane's projects, a row as theirs, its folder in their icon column (D-CHAT-23). */
+  .open-folder { color: var(--ink-2); }
   .notice-block { margin: 0; color: var(--ink-2); font-size: var(--text-small); }
+  /* The session's MCP notice: its quiet lines, then MCP settings, as quiet as they are. */
+  .mcp-notice { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; }
   .legacy-banner {
     padding: 6px 10px;
     border: 1px solid var(--line-panel);

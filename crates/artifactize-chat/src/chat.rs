@@ -1065,15 +1065,42 @@ impl Chat {
         Ok(session)
     }
 
-    /// Discover the live choices used by the Chat branch picker, from saved sessions and the launch workspace.
+    /// Keep `folder` as a project from now on, and return the branch a new Chat in it uses. A
+    /// folder inside a Git checkout opens that checkout; any other folder is a project of its own.
+    pub async fn open_project(&self, folder: &Path) -> Result<Branch, String> {
+        let unreadable = || {
+            format!(
+                "{} is not a folder this computer can open.",
+                crate::platform::path_text(folder)
+            )
+        };
+        let folder = crate::workspace::canonical_target(folder).map_err(|_| unreadable())?;
+        if !artifactize_chat_client::platform::is_directory(&folder) {
+            return Err(unreadable());
+        }
+        let branch = crate::task::blocking(move || {
+            let identity = repository::identify(&folder);
+            let checkout = identity.worktree_path.clone().unwrap_or(folder);
+            Branch::at(checkout, &identity)
+        })
+        .await?;
+        crate::workspace::check_state(&self.state, &branch.workspace)?;
+        self.receipts.open_project(branch.workspace.clone()).await?;
+        Ok(branch)
+    }
+
+    /// Discover the live choices used by the Chat branch picker, from the launch workspace, the
+    /// folders opened as projects and saved sessions.
     pub async fn branches(&self, launch: Option<&Path>) -> Result<BranchListing, String> {
         // An archived session's checkout is still one of Chat's branches.
         let sessions = self.list(None, None, true).await?;
+        let opened = self.receipts.projects().await?;
         let launch = launch.map(Path::to_owned);
         crate::task::blocking(move || {
             let mut branches = Vec::new();
             for path in launch
                 .into_iter()
+                .chain(opened)
                 .chain(sessions.iter().map(|s| s.worktree.clone()))
             {
                 if !artifactize_chat_client::platform::is_directory(&path) {

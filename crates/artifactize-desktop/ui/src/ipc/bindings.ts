@@ -102,6 +102,11 @@ branch: string } |
 	 */
 	chatOpen: (id: string) => typedError<ChatView_Serialize, Failure>(__TAURI_INVOKE("chat_open", { id })),
 	/**
+	 *  The files the agent reported changing in one turn of session `id`, or in all its turns
+	 *  (J-CHAT-CHANGES), read from the conversation as Chat keeps it.
+	 */
+	chatChanges: (id: string, scope: ChatChangeScope) => typedError<ChatChanges, Failure>(__TAURI_INVOKE("chat_changes", { id, scope })),
+	/**
 	 *  Accept a user message and start its streaming turn, or return `TrustRequired` before
 	 *  recording anything if the ACP agent has not been trusted for this workspace yet.
 	 */
@@ -131,6 +136,20 @@ branch: string } |
 	 *  background; the Runs are listed now.
 	 */
 	chatMentions: (worktree: PathKey, query: string) => typedError<ChatMentions, Failure>(__TAURI_INVOKE("chat_mentions", { worktree, query })),
+	/**
+	 *  Estimate which Artifacts of `worktree`'s Current the plan `text` touches, best known first;
+	 *  nothing when the Current cannot be read or the plan names nothing of it.
+	 */
+	chatPlanArtifacts: (worktree: PathKey, text: string) => typedError<string[], Failure>(__TAURI_INVOKE("chat_plan_artifacts", { worktree, text })),
+	/**
+	 *  Keep `folder`, a folder's full path, as a project of Chat's, and return the branch a new
+	 *  Chat in it works on: the checkout it is in, or the folder itself outside Git.
+	 */
+	chatOpenProject: (folder: PathKey) => typedError<ChatBranch, Failure>(__TAURI_INVOKE("chat_open_project", { folder })),
+	/**  Whether this machine has started a Run yet: the first-run checklist's last step. */
+	chatFirstRun: () => typedError<ChatFirstRun, Failure>(__TAURI_INVOKE("chat_first_run")),
+	/**  What an empty session in `worktree` offers to start with, read from the checkout now. */
+	chatStarters: (worktree: PathKey) => typedError<ChatStarter[], Failure>(__TAURI_INVOKE("chat_starters", { worktree })),
 	chatMcpList: (project: string | null) => typedError<ChatMcpSettings, Failure>(__TAURI_INVOKE("chat_mcp_list", { project })),
 	chatMcpAdd: (server: ChatMcpEdit) => typedError<ChatMcpServer, Failure>(__TAURI_INVOKE("chat_mcp_add", { server })),
 	chatMcpEdit: (name: string, server: ChatMcpEdit) => typedError<ChatMcpServer, Failure>(__TAURI_INVOKE("chat_mcp_edit", { name, server })),
@@ -425,6 +444,19 @@ branch: string } |
 	chatSessionUsage: (id: string) => typedError<ChatSessionUsage, Failure>(__TAURI_INVOKE("chat_session_usage", { id })),
 	/**  Show one notification: `title` says what happened, `body` where. */
 	notify: (title: string, body: string) => typedError<null, Failure>(__TAURI_INVOKE("notify", { title, body })),
+	/**  Every schedule, its next time and its history (J-SET-SCHEDULE). */
+	schedules: () => typedError<SchedulesView, Failure>(__TAURI_INVOKE("schedules")),
+	/**  Add a schedule, or change one, on a branch Verify lists now. */
+	scheduleSave: (edit: ScheduleEdit) => typedError<SchedulesView, Failure>(__TAURI_INVOKE("schedule_save", { edit })),
+	/**  Turn a schedule on or off. */
+	scheduleTurn: (id: string, on: boolean) => typedError<SchedulesView, Failure>(__TAURI_INVOKE("schedule_turn", { id, on })),
+	/**  Remove a schedule with its history; the Runs it started stay. */
+	scheduleRemove: (id: string) => typedError<SchedulesView, Failure>(__TAURI_INVOKE("schedule_remove", { id })),
+	/**
+	 *  Run a schedule now, as at one of its times (J-SET-SCHEDULE-RUNS); its history shows the Run,
+	 *  or why it could not start.
+	 */
+	scheduleRun: (id: string) => typedError<SchedulesView, Failure>(__TAURI_INVOKE("schedule_run", { id })),
 };
 
 /** Events */
@@ -435,6 +467,7 @@ export const events = {
 	humanDraftChanged: makeEvent<HumanDraftChanged>("human-draft-changed"),
 	humanToolLog: makeEvent<HumanToolLog>("human-tool-log"),
 	runFinished: makeEvent<RunFinished>("run-finished"),
+	schedulesChanged: makeEvent<SchedulesChanged>("schedules-changed"),
 	sessionChanged: makeEvent<SessionChanged>("session-changed"),
 	stateChanged: makeEvent<StateChanged>("state-changed"),
 };
@@ -716,6 +749,8 @@ export type ChatBlock = { kind: "text"; text: string } | { kind: "thought"; text
 content: ChatToolContent[] } | { kind: "plan"; steps: ChatPlanStep[] } | { kind: "question"; questionId: string; fields: ChatQuestionField[]; status: ChatQuestionStatus } | { kind: "permission"; permissionId: string; title: string; toolKind: ChatToolKind; summary: string; detail: string | null; options: ChatPermissionOption[]; status: ChatPermissionStatus; selectedOptionId: string | null; 
 /**  The tool call the request is about, and what it shows of it. */
 callId: string | null; content: ChatToolContent[] } | { kind: "notice"; text: string } | 
+/**  A Task the agent started, how it stands and its links (CC-TYPED). */
+{ kind: "task"; task: ChatTask } | 
 /**  A message's image, audio, resource or link, in its place among the message's text. */
 { kind: "content"; content: ChatToolContent } | { kind: "handoff"; from: string; to: string; summary: string } | 
 /**  A Run a tool of the conversation refers to (DS-RUN-REFERENCE). */
@@ -727,6 +762,21 @@ export type ChatBranch = {
 	project: string,
 	name: string,
 	workspace: PathKey,
+};
+
+/**  Which turns the changes are of: one turn, by its place in the conversation, or all. */
+export type ChatChangeScope = { kind: "turn"; at: number } | { kind: "session" };
+
+/**  How many files a scope changed, and how many lines in all. */
+export type ChatChangeSummary = {
+	files: number,
+	added: number,
+	removed: number,
+};
+
+export type ChatChanges = {
+	summary: ChatChangeSummary,
+	files: ChatFileChange[],
 };
 
 export type ChatConfigCategory = "model" | "mode" | "thought_level" | "other";
@@ -778,14 +828,50 @@ export type ChatCustomAgentInput = {
 	mcpStdio?: boolean,
 };
 
+/**  One stretch of an edit: its changed lines with a few kept ones around them. */
+export type ChatDiffHunk = {
+	lines: ChatDiffLine[],
+};
+
+export type ChatDiffLine = {
+	kind: ChatLineKind,
+	text: string,
+};
+
 export type ChatDirectBackend = { kind: "builtin"; provider: string } | { kind: "custom"; name: string };
 
 export type ChatDistributionKind = "binary" | "archive" | "npx" | "uvx";
+
+/**  A file the agent reported changing, its edits in the order it reported them. */
+export type ChatFileChange = {
+	/**  From the session's checkout when it lies inside it, else as the agent named it. */
+	path: string,
+	added: number,
+	removed: number,
+	/**  The agent's report of an edit was cut short, so its counts are of what was kept. */
+	truncated: boolean,
+	hunks: ChatDiffHunk[],
+};
+
+/**  How far this machine is on the first-run path, beyond its agents (J-ONBOARD reads those). */
+export type ChatFirstRun = {
+	/**  A Run was started on this machine, whatever its outcome. */
+	verified: boolean,
+};
 
 export type ChatLauncherFingerprint = {
 	resolvedExecutable: PathKey,
 	executableSha256: string,
 	argsHash: string,
+};
+
+/**  How one line of a change reads. */
+export type ChatLineKind = "kept" | "added" | "removed";
+
+/**  A link as the agent's server gave it, not interpreted. */
+export type ChatLink = {
+	uri: string,
+	label: string | null,
 };
 
 export type ChatMcpBuiltIn = {
@@ -1044,7 +1130,43 @@ export type ChatSpent = {
 	cost: UsageCost[],
 };
 
+/**  One starter: its name, a line saying what it is about, and the one prompt it sends. */
+export type ChatStarter = {
+	kind: ChatStarterKind,
+	title: string,
+	detail: string,
+	prompt: string,
+	/**  The Run a fix starter is about. */
+	run: string | null,
+};
+
+/**  What an empty session offers to start with, by what it asks the agent to do. */
+export type ChatStarterKind = 
+/**  Verify the session's branch. */
+"verify" | 
+/**  Draft the project's first Artifact declarations. */
+"declare" | 
+/**  Fix what the branch's newest ended Run found. */
+"fix";
+
 export type ChatTarget = { engine: "direct"; backend: ChatDirectBackend; model: string; effort?: string | null } | { engine: "acp"; agent: string; config?: ChatConfigSelection[] } | { engine: "legacyClaudeAgent"; model: string; effort?: string | null };
+
+/**
+ *  A Task the agent started (CC-TYPED); one that refers to a Run shows as its Run reference
+ *  (DS-RUN-REFERENCE), and any other as a quiet line.
+ */
+export type ChatTask = {
+	id: string,
+	tool: string,
+	status: ChatTaskStatus,
+	message: string | null,
+	result: string | null,
+	links: ChatLink[],
+	/**  The Runs its links name, in order. */
+	runs: string[],
+};
+
+export type ChatTaskStatus = "working" | "inputRequired" | "completed" | "failed" | "cancelled";
 
 /**
  *  One item of what an agent reported about a tool call, in its order, as the conversation shows
@@ -1065,7 +1187,9 @@ export type ChatToolDiff = {
 
 export type ChatToolKind = "read" | "edit" | "command" | 
 /**  A tool of the Artifactize plugin: it starts, reads or cancels a Run. */
-"verify" | "other";
+"verify" | 
+/**  The agent asks to change its session mode, such as leaving plan mode (ACP `switch_mode`). */
+"switchMode" | "other";
 
 export type ChatToolLocation = {
 	path: string,
@@ -1095,15 +1219,29 @@ export type ChatTrustRequirement = {
 
 export type ChatTrustScope = { kind: "gitRepo"; commonDir: PathKey } | { kind: "directory"; canonicalPath: PathKey };
 
-export type ChatTurn = {
+export type ChatTurn = ChatTurn_Serialize | ChatTurn_Deserialize;
+
+export type ChatTurnState = { kind: "running" } | { kind: "waitingPermission" } | { kind: "completed" } | { kind: "stopped" } | { kind: "interrupted" } | { kind: "failed"; message: string };
+
+export type ChatTurn_Deserialize = {
 	user: string,
 	/**  What the person attached to the message, in order. */
 	attachments: ChatToolContent[],
 	blocks: ChatBlock[],
 	state: ChatTurnState,
+	/**  What the agent reported it changed in the turn, when it changed a file (J-CHAT-CHANGES). */
+	changes: ChatChangeSummary | null,
 };
 
-export type ChatTurnState = { kind: "running" } | { kind: "waitingPermission" } | { kind: "completed" } | { kind: "stopped" } | { kind: "interrupted" } | { kind: "failed"; message: string };
+export type ChatTurn_Serialize = {
+	user: string,
+	/**  What the person attached to the message, in order. */
+	attachments: ChatToolContent[],
+	blocks: ChatBlock[],
+	state: ChatTurnState,
+	/**  What the agent reported it changed in the turn, when it changed a file (J-CHAT-CHANGES). */
+	changes?: ChatChangeSummary | null,
+};
 
 /**  What Chat cost, as the daemon sums it. */
 export type ChatUsage = {
@@ -1149,7 +1287,7 @@ export type ChatView = ChatView_Serialize | ChatView_Deserialize;
 export type ChatView_Deserialize = {
 	session: ChatSession_Deserialize,
 	activity: ChatActivity,
-	turns: ChatTurn[],
+	turns: ChatTurn_Deserialize[],
 	liveConfigOptions: ChatConfigOption[],
 	/**  The commands and context usage the session's agent reported. */
 	agent: ChatAgentState,
@@ -1163,7 +1301,7 @@ export type ChatView_Deserialize = {
 export type ChatView_Serialize = {
 	session: ChatSession_Serialize,
 	activity: ChatActivity,
-	turns: ChatTurn[],
+	turns: ChatTurn_Serialize[],
 	liveConfigOptions: ChatConfigOption[],
 	/**  The commands and context usage the session's agent reported. */
 	agent: ChatAgentState,
@@ -1283,12 +1421,20 @@ export type CurrentView = {
 	/**  Outstanding fingerprints once the scope is known. */
 	checking: number | null,
 	artifacts: number,
+	/**
+	 *  The evals verify would run again as the last check found them, in the graph's order:
+	 *  none before a check (J-CHAT-CHANGES).
+	 */
+	wouldRun: WouldRun[],
 };
 
 export type CustomProvider = {
 	name: string,
 	target: Target,
 };
+
+/**  A day of the week, Monday first, as a person picks it. */
+export type Day = "mon" | "tue" | "wed" | "thu" | "fri" | "sat" | "sun";
 
 export type DeclaredEdge = {
 	source: string,
@@ -1517,6 +1663,8 @@ export type HumanView = {
 	/**  Draft and Tool log events use this original request ID, including for followers. */
 	owner: string,
 	target: ReviewTarget,
+	/**  Distinct Runs currently waiting on this Human execution, newest first. */
+	waitingRuns: string[],
 	notes: string | null,
 	title: string,
 	/**  The Artifact the reviewed eval belongs to: its tools come first. */
@@ -1846,6 +1994,8 @@ export type ReviewDraft = {
 export type ReviewMatch = {
 	id: string,
 	target: ReviewTarget,
+	/**  Distinct Runs currently waiting on this Human execution, newest first. */
+	waitingRuns: string[],
 	title: string,
 	eval: string,
 	worktree: PathKey,
@@ -1961,6 +2111,75 @@ export type ScanStatus =
 { state: "scanned" } | 
 /**  It failed, and why; what it published before stays shown. */
 { state: "failed"; reason: string };
+
+/**  A new schedule (`id` none) or a changed one, as the form saves it. */
+export type ScheduleEdit = {
+	id: string | null,
+	branch: BranchKey,
+	days: Day[],
+	/**  `09:00`. */
+	at: string,
+	fix: boolean,
+};
+
+export type ScheduleEntry = {
+	/**  The time it was for, `Today 09:00`. */
+	at: string,
+	happened: ScheduleHappened,
+};
+
+export type ScheduleFix = { kind: "asked"; session: string; title: string } | { kind: "unasked"; reason: string };
+
+export type ScheduleHappened = { kind: "missed" } | { kind: "unstarted"; reason: string } | { kind: "run"; run: string; mark: Mark; 
+/**  Its status in the words of Verify's timeline: `GREEN`, `Running`, `Queued`. */
+status: string; 
+/**  Started with Run now. */
+byHand: boolean; fix: ScheduleFix | null };
+
+/**  A scheduled Run that just ended RED or ERROR, on which branch. */
+export type ScheduleSignal = {
+	run: string,
+	project: string,
+	branch: string,
+	/**  `RED` or `ERROR`. */
+	verdict: string,
+};
+
+export type ScheduleView = {
+	id: string,
+	branch: BranchKey,
+	project: string,
+	/**  The branch, a detached worktree's folder, or empty for a folder outside Git. */
+	name: string,
+	days: Day[],
+	/**  The time of day, `09:00`. */
+	at: string,
+	/**  The rule in words, `Every day at 09:00`. */
+	rule: string,
+	on: boolean,
+	fix: boolean,
+	/**  When it runs next, `Tomorrow 09:00`; none while it is off. */
+	next: string | null,
+	/**  Newest first. */
+	history: ScheduleEntry[],
+};
+
+/**
+ *  The schedules changed, or a scheduled Run ended RED or ERROR (`signals`): the window reads
+ *  them again, and notifies of each signal as the Notifications setting says (J-SET-NOTIFY).
+ */
+export type SchedulesChanged = {
+	signals: ScheduleSignal[],
+	/**  Counts up with each telling: an older one that arrives late changes nothing. */
+	sequence: number,
+};
+
+/**  Every schedule as the Schedules tab shows it. */
+export type SchedulesView = {
+	schedules: ScheduleView[],
+	/**  Why the kept schedules cannot be read; none can be changed until they can. */
+	problem: string | null,
+};
 
 export type SectionName = "outcome" | "waits" | "what" | "provenance" | "technical";
 
@@ -2244,6 +2463,19 @@ export type WaitingRow = {
 };
 
 export type Weight = "bold" | "normal" | "dim";
+
+/**  An eval of the Current that verify would run again: its result cannot be reused. */
+export type WouldRun = {
+	/**  Its node, as the graph's Detail opens it. */
+	node: string,
+	artifact: string,
+	/**  Its id within its Artifact. */
+	name: string,
+	title: string,
+	profile: Profile,
+	/**  Why its result cannot be reused. */
+	reason: string,
+};
 
 /* Tauri Specta runtime */
 async function typedError<T, E>(result: Promise<T>): Promise<{ status: "ok"; data: T } | { status: "error"; error: E }> {

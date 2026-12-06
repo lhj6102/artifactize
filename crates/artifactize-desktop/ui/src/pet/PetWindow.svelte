@@ -22,16 +22,18 @@
   import petImage from "../shell/pet.svg";
 
   let { request }: { request: string } = $props();
+  /** The review the overlay opens on; it then follows the active review. */
+  const first = untrack(() => request);
   class PetState {
     readonly jobs = new Jobs();
     readonly viewers = new SvelteMap<number, Presence>();
-    review: Review;
+    /** The review shown, replaced whole when the active review changes. */
+    review = $state.raw(new Review(first, this.jobs));
     /** What the overlay's issues field holds and has not added: its own until Add. */
     typed = $state("");
-    constructor(id: string) { this.review = $state(new Review(id, this.jobs)); }
   }
   const [getPetState, setPetState] = createContext<PetState>();
-  setPetState(new PetState(untrack(() => request)));
+  setPetState(new PetState());
   const pet = getPetState();
   const caret = new IssuesCaret();
   const review = $derived(pet.review);

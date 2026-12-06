@@ -7,7 +7,7 @@
   import { HumanDetailState, setHumanDetailState } from "./human-detail-state.svelte";
   import { onMount, tick } from "svelte";
   import type { Attachment } from "svelte/attachments";
-  import { onStateChanged, type Settled } from "../ipc/client";
+  import { onStateChanged, type LogEntry, type ReviewPoint, type Settled } from "../ipc/client";
   import { Coalesced } from "../ipc/coalesced";
   import type { Review } from "./review.svelte";
   import Tools from "./Tools.svelte";
@@ -67,6 +67,23 @@
   const view = $derived(review.view);
   const debugOpen = $derived(sections.open("Debug"));
   const pointed = $derived(review.owned && (review.draft?.points.length ?? 0) > 0);
+  /** The runs and points by when each happened, a run still unstarted last; points in a row are
+   * one list (D-REV-1). */
+  const happened = $derived.by(() => {
+    const when = (at: number) => (Number.isNaN(at) ? Infinity : at);
+    const items = [
+      ...review.log.map((entry) => ({ kind: "run" as const, entry, at: when(entry.at ?? NaN) })),
+      ...(pointed ? (review.draft?.points ?? []) : []).map((point) => ({ kind: "point" as const, point, at: when(Date.parse(point.at)) })),
+    ].sort((a, b) => (a.at === b.at ? 0 : a.at < b.at ? -1 : 1));
+    const shown: ({ kind: "run"; key: string; entry: LogEntry } | { kind: "points"; key: string; points: ReviewPoint[] })[] = [];
+    for (const item of items) {
+      const last = shown.at(-1);
+      if (item.kind === "run") shown.push({ kind: "run", key: `run:${item.entry.run}`, entry: item.entry });
+      else if (last?.kind === "points") last.points.push(item.point);
+      else shown.push({ kind: "points", key: `points:${shown.length}`, points: [item.point] });
+    }
+    return shown;
+  });
 
   onMount(() => {
     void review.load();
@@ -209,11 +226,14 @@
             {/if}
           </div>
         </div>
-        <!-- Newest last as they happen: each tool's run, then each point. -->
-        <ToolRuns log={review.log} tools={review.view?.tools ?? []} cancel={review.busy?.tool ? () => review.cancel() : null} />
-        {#if pointed}
-          <ReviewPoints {review} ready={caret.ready} insert={(text) => caret.insert(text)} />
-        {/if}
+        <!-- Newest last as they happen: each tool's run and each point, by when it happened. -->
+        {#each happened as item (item.key)}
+          {#if item.kind === "run"}
+            <ToolRuns log={[item.entry]} tools={review.view?.tools ?? []} cancel={review.busy?.tool ? () => review.cancel() : null} />
+          {:else}
+            <ReviewPoints {review} shown={item.points} ready={caret.ready} insert={(text) => caret.insert(text)} />
+          {/if}
+        {/each}
         <!-- The issues, pushed to the conversation's bottom; once submitted, the result as the
              reviewer's last bubble. -->
         <div class="answers">

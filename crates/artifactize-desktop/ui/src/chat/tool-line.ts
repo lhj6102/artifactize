@@ -1,8 +1,16 @@
 // D-CHAT-4 / D-CHAT-13: presentation of the library's activity labels and adjacent routine tools.
-import type { ChatBlock, ChatToolKind } from "../ipc/client";
+import type { ChatBlock, ChatTaskStatus, ChatToolKind } from "../ipc/client";
 import type { IconName } from "../shell/icons";
 
 export type Tool = Extract<ChatBlock, { kind: "tool" }>;
+/** A Task's state as its quiet line says it. */
+export const taskStatus: Record<ChatTaskStatus, string> = {
+  working: "working",
+  inputRequired: "waiting for input",
+  completed: "completed",
+  failed: "failed",
+  cancelled: "cancelled",
+};
 type Part = { kind: "block"; at: number; block: ChatBlock } | { kind: "group"; at: number; tools: Tool[] };
 type Wording = { icon: IconName; past: string; present: string; noun: string; plural: string };
 const words = (icon: IconName, past: string, present: string, noun: string, plural = `${noun}s`): Wording => ({
@@ -55,7 +63,9 @@ export function toolLine(tool: Tool, busy: boolean): { icon: IconName; verb: str
   };
 }
 
-export function activity(blocks: ChatBlock[]): Part[] {
+export function activity(all: ChatBlock[]): Part[] {
+  // A Task that refers to a Run shows as its Run reference, which follows it (DS-RUN-REFERENCE).
+  const blocks = all.filter((block) => block.kind !== "task" || block.task.runs.length === 0);
   const parts: Part[] = [];
   for (let at = 0; at < blocks.length; ) {
     const start = at;

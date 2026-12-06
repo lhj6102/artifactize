@@ -654,6 +654,129 @@ async fn cd_prepared_chat_retires_the_unused_agent_after_idle_expiry() {
 }
 
 #[tokio::test]
+async fn cc_an_opened_folder_is_a_project_before_any_session_and_after_a_restart() {
+    use artifactize_chat_client::{Branch, Head, Place};
+    let mut fixture = Fixture::start().await;
+    let checkout = fixture.worktree.clone();
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&checkout)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "Git fixture setup: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    git(&["init", "-b", "release"]);
+    git(&[
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.invalid",
+        "-c",
+        "core.hooksPath=",
+        "commit",
+        "--no-gpg-sign",
+        "--allow-empty",
+        "-m",
+        "Fixture initial branch",
+    ]);
+    let inside = checkout.join("docs");
+    std::fs::create_dir_all(&inside).unwrap();
+    let plain = fixture.root.path().join("notes");
+    std::fs::create_dir_all(&plain).unwrap();
+    let same = |a: &std::path::Path, b: &std::path::Path| {
+        a.canonicalize().unwrap() == b.canonicalize().unwrap()
+    };
+    let listed = |fixture: &Fixture| {
+        let client = fixture.client.clone();
+        async move {
+            let Reply::Projects(listing) = client
+                .call(Request::Projects { launch: None })
+                .await
+                .unwrap()
+            else {
+                panic!("CC-OPERATIONS: projects are listed");
+            };
+            assert!(
+                listing.sessions.is_empty(),
+                "CC-OPERATIONS: no session works in an opened project yet"
+            );
+            listing.branches
+        }
+    };
+    let open = |folder: std::path::PathBuf| fixture.client.call(Request::OpenProject { folder });
+    assert!(
+        listed(&fixture).await.is_empty(),
+        "no project before one is opened"
+    );
+
+    let Reply::Project(Branch {
+        place,
+        workspace,
+        name,
+        ..
+    }) = open(inside.clone()).await.unwrap()
+    else {
+        panic!("CC-OPERATIONS: opening a folder answers with its branch");
+    };
+    assert!(
+        same(&workspace, &checkout),
+        "CC-OPERATIONS: a folder inside a Git checkout opens that checkout"
+    );
+    assert_eq!(name, "release");
+    assert_eq!(
+        place,
+        Place::Git {
+            common: checkout.join(".git").canonicalize().unwrap(),
+            head: Head::Branch("release".into()),
+        }
+    );
+    let Reply::Project(Branch {
+        place, workspace, ..
+    }) = open(plain.clone()).await.unwrap()
+    else {
+        panic!("CC-OPERATIONS: opening a folder answers with its branch");
+    };
+    assert!(
+        same(&workspace, &plain) && matches!(&place, Place::Folder(folder) if same(folder, &plain)),
+        "CC-OPERATIONS: a folder outside Git is a project of its own"
+    );
+    assert!(
+        matches!(
+            open(plain.join("missing")).await,
+            Err(artifactize_chat_client::Error::Refused(_))
+        ),
+        "CC-OPERATIONS: a path that is not a folder is refused"
+    );
+
+    for moment in ["opened", "after a daemon restart"] {
+        let branches = listed(&fixture).await;
+        assert_eq!(
+            branches.len(),
+            2,
+            "CC-OPERATIONS: both projects are listed {moment}"
+        );
+        assert!(
+            branches
+                .iter()
+                .any(|branch| same(&branch.workspace, &checkout))
+                && branches
+                    .iter()
+                    .any(|branch| same(&branch.workspace, &plain)),
+            "CC-OPERATIONS: the opened checkout and folder are listed {moment}"
+        );
+        if moment == "opened" {
+            fixture.restart().await;
+        }
+    }
+}
+
+#[tokio::test]
 async fn cc_catalogue_create_uses_the_latest_target_of_the_exact_branch() {
     use artifactize_chat_client::{ConfigCategory, ConfigSelection, Head, Place, Target};
     let fixture = Fixture::start().await;
@@ -2498,6 +2621,117 @@ async fn cd_tool_reports_keep_what_an_agent_reported_about_its_tool_calls() {
         ),
         "CD-TOOL-REPORTS: the saved permission retains the tool content"
     );
+    let disclosed = turn
+        .blocks
+        .iter()
+        .find_map(|block| match block {
+            Block::Permission {
+                call_id: Some(id),
+                options,
+                ..
+            } if id == "edit" => Some(
+                options
+                    .iter()
+                    .map(|option| (option.option_id.as_str(), option.persists_in_agent_settings))
+                    .collect::<Vec<_>>(),
+            ),
+            _ => None,
+        })
+        .expect("the saved permission");
+    assert_eq!(
+        disclosed,
+        [
+            ("yes", false),
+            ("always", true),
+            ("no", false),
+            ("never", true)
+        ],
+        "CC-TYPED: only an always option says the agent may save it in its settings"
+    );
+}
+
+/// CC-TYPED: a permission that leaves plan mode keeps its standard `switch_mode` kind, the plan
+/// the agent shows with it and the agent's own options, live and when read again, with the plan
+/// steps before it; the option a client chooses is the agent's.
+#[tokio::test]
+async fn cc_plan_approval_keeps_its_kind_plan_and_options() {
+    use artifactize_chat_client::{ContentBlock, PermissionOptionKind, ToolContent, ToolKind};
+    let fixture = Fixture::start().await;
+    let target = fixture.configure_agent().await;
+    let session = fixture.session(Some(target)).await;
+    let mut attached = fixture.client.attach(session.id.clone()).await.unwrap();
+    next(&mut attached).await;
+    fixture.post(&session.id, "plan approval fixture").await;
+    let plan = vec![ToolContent::Content {
+        content: ContentBlock::Text {
+            text: "1. Edit `src/a.rs`".into(),
+            truncated: false,
+        },
+    }];
+    let permission = loop {
+        if let Some(Block::Permission {
+            permission_id,
+            tool_kind,
+            content,
+            options,
+            call_id,
+            ..
+        }) = changed_block(&next(&mut attached).await)
+        {
+            assert_eq!(
+                *tool_kind,
+                ToolKind::SwitchMode,
+                "CC-TYPED: the kind is kept"
+            );
+            assert_eq!(content, &plan, "CC-TYPED: the plan the agent shows");
+            assert_eq!(call_id.as_deref(), Some("leave-plan"));
+            assert_eq!(
+                options
+                    .iter()
+                    .map(|option| (option.option_id.as_str(), option.kind))
+                    .collect::<Vec<_>>(),
+                [
+                    ("approve", PermissionOptionKind::AllowOnce),
+                    ("reject", PermissionOptionKind::RejectOnce)
+                ],
+                "CC-TYPED: the agent's own options"
+            );
+            break permission_id.clone();
+        }
+    };
+    assert!(matches!(
+        fixture
+            .client
+            .call(Request::Permission {
+                id: session.id.clone(),
+                request: permission,
+                choice: "approve".into(),
+            })
+            .await,
+        Ok(Reply::Flag(true))
+    ));
+    let view = fixture.settled(&session.id, 1).await;
+    let blocks = &view.turns[0].blocks;
+    let plan_at = blocks
+        .iter()
+        .position(
+            |block| matches!(block, Block::Plan { steps } if steps[0].content == "Edit src/a.rs"),
+        )
+        .expect("CC-TYPED: the plan steps are kept");
+    let asked_at = blocks
+        .iter()
+        .position(|block| {
+            matches!(block, Block::Permission { tool_kind: ToolKind::SwitchMode, content, selected_option_id, .. }
+                if content == &plan && selected_option_id.as_deref() == Some("approve"))
+        })
+        .expect("CC-TYPED: the saved request keeps its kind, plan and choice");
+    assert!(
+        plan_at < asked_at,
+        "CC-TYPED: the plan comes before the request"
+    );
+    assert!(blocks.iter().any(|block| matches!(block, Block::Tool {
+        call_id: Some(id), tool_kind: ToolKind::SwitchMode, ..
+    } if id == "leave-plan")));
 }
 
 #[tokio::test]

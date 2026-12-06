@@ -75,7 +75,12 @@ pub(crate) fn fixture_processes(tag: &str) -> std::collections::BTreeSet<u32> {
     #[cfg(unix)]
     let mut inspect = {
         let mut ps = Command::new("ps");
-        ps.args(["-ww", "-e", "-o", "pid=", "-o", "args="]);
+        ps.args(["-ww", "-e", "-o", "pid="]);
+        #[cfg(target_os = "linux")]
+        // Fork-only reapers inherit the command line. Keep comm separate and
+        // args last so ps preserves the full state path rather than truncating it.
+        ps.args(["-o", "comm="]);
+        ps.args(["-o", "args="]);
         ps
     };
     #[cfg(windows)]
@@ -94,6 +99,14 @@ pub(crate) fn fixture_processes(tag: &str) -> std::collections::BTreeSet<u32> {
         .lines()
         .filter_map(|line| {
             let (pid, command) = line.trim().split_once(char::is_whitespace)?;
+            #[cfg(target_os = "linux")]
+            let command = {
+                let (name, args) = command.trim_start().split_once(char::is_whitespace)?;
+                if name == "afz-reaper" {
+                    return None;
+                }
+                args
+            };
             command.contains(tag).then(|| pid.parse().unwrap())
         })
         .collect()

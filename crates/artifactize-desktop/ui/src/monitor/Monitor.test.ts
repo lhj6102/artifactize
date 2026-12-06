@@ -54,6 +54,7 @@ const current = (revision: number, checking = 0): CurrentView => ({
   scan: { state: checking > 0 ? "scanning" : "scanned" },
   checking,
   artifacts: 2,
+  wouldRun: [],
 });
 
 /** The time a Current's header shows for a scan, as the app writes it. */
@@ -360,7 +361,7 @@ it("lists the composer's shortcuts in Conversation Help instead of branch naviga
   await fireEvent.keyDown(window, { key: "?" });
   const help = await screen.findByRole("dialog", { name: "Keyboard shortcuts" });
   const conversation = within(help).getByRole("heading", { name: "Conversation" }).parentElement!;
-  expect([...conversation.querySelectorAll("dd")].map((action) => action.textContent)).toEqual(["Send", "Break a line", "Stop the running turn", "Find in the conversation"]);
+  expect([...conversation.querySelectorAll("dd")].map((action) => action.textContent)).toEqual(["Send", "Break a line", "Stop the running turn", "Find in the conversation", "Accept the plan"]);
   expect(within(help).queryByRole("heading", { name: "Pane" })).toBeNull();
 });
 

@@ -366,6 +366,7 @@
                   <Icon name="find" />
                   <!-- svelte-ignore a11y_autofocus -->
                   <input
+                    class="bare-field"
                     aria-label="Find in the conversation"
                     value={looking.text}
                     autofocus
@@ -428,9 +429,12 @@
     background: var(--surface-input);
     color: var(--ink-2);
   }
+  /* Being typed in, the whole field carries the 1px editing mark inside its edge, the keyboard's
+     ring outside it (D-SYS-13); the field takes the stage header's face, as its figure does. */
   .find:focus-within {
     outline: 2px solid var(--focus);
     outline-offset: 2px;
+    box-shadow: inset 0 0 0 1px var(--current-mark);
   }
   .find input {
     flex: 1;

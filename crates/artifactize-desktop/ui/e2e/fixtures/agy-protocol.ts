@@ -22,6 +22,18 @@ export const AGY_PERMISSION_FILES = ["RELEASE.md", "CHANGELOG.md"];
 /** What the stand-in answers once the reviewer chose `optionId`. */
 export const agyChose = (optionId: string) => `The agent got ${optionId}.`;
 
+/** A prompt the stand-in answers by asking to leave plan mode, as the Claude bridge asks it: its
+ * plan's steps, then a standard `switch_mode` permission showing the plan with its options. A
+ * message that starts as Revise… leaves it asks again with the plan revised. */
+export const AGY_PLAN_PROMPT = "Plan the release notes update.";
+export const AGY_PLAN_REVISE = "Revise the plan: ";
+export const AGY_PLAN_TITLE = "Leave plan mode";
+export const AGY_PLAN = "1. Rewrite `release/notes.md`\n2. Check the wording";
+export const AGY_PLAN_STEP = "Rewrite the release notes";
+/** The Artifact of the release project whose folder holds what the plan names. */
+export const AGY_PLAN_ARTIFACTS = ["release"];
+export const AGY_PLAN_OPTIONS = [{ optionId: "approve-plan", name: "Approve plan", kind: "allow_once" }, { optionId: "reject-plan", name: "Reject plan", kind: "reject_once" }];
+
 /** Another permission turn, held until both the permission and the turn are cancelled. */
 export const AGY_STOP_PROMPT = "Rework the migration notes.";
 export const AGY_STOP_TOOL = "Edit MIGRATION.md";
@@ -45,3 +57,20 @@ export const AGY_SAVED_REPLY = "Start with the migration notes.";
 export const AGY_VERIFY_PROMPT = "Verify the release docs.";
 export const AGY_VERIFY_TITLE = "verify (artifactize MCP Server)";
 export const AGY_VERIFY_ANSWER = "Verify started on my own Artifactize server.";
+
+/** A prompt the stand-in answers by editing a file of the checkout, reporting the edit as an
+ * ACP diff, and by running a command that changes another file without reporting it. */
+export const AGY_CHANGES_PROMPT = "Move the release to Friday.";
+export const AGY_CHANGES_ANSWER = "The release notes say Friday now.";
+/** The reported edit: one line replaced in the release's notes, written on disk too. */
+export const AGY_CHANGES_FILE = "release/notes.md";
+export const AGY_CHANGES_OLD = "# Release notes\n- Ready to ship.\n";
+export const AGY_CHANGES_NEW = "# Release notes\n- Ready to ship on Friday.\n";
+/** What the command changes on disk; its tool call carries no diff. */
+export const AGY_COMMAND_FILE = "docs/notes.md";
+export const AGY_COMMAND_FORMAT = "npm run format --prefix docs";
+/** A second turn's reported edit: a new file of two lines. */
+export const AGY_CHANGELOG_PROMPT = "Start a changelog.";
+export const AGY_CHANGELOG_ANSWER = "The changelog is started.";
+export const AGY_CHANGELOG_FILE = "CHANGELOG.md";
+export const AGY_CHANGELOG_TEXT = "# Changelog\n- The release moves to Friday.\n";

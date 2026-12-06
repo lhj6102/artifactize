@@ -1,4 +1,5 @@
 import { readAgentCatalogues } from "../chat/model-providers";
+import { McpState } from "./mcp-state.svelte";
 import { createContext } from "svelte";
 import { SvelteMap } from "svelte/reactivity";
 import {
@@ -208,16 +209,20 @@ export class SettingsState {
   usageError = $state<string | null>(null);
   usageReading = $state(false);
 
+  /** The MCP tab's servers and the built-in Artifactize server (J-SET-MCP). */
+  readonly mcp: McpState;
+
   readonly #commands: Commands;
 
   constructor(commands: Commands) {
     this.#commands = commands;
+    this.mcp = new McpState(commands);
   }
 
   /** Read everything again: another process may have signed in, saved a key or changed a
    * custom provider. */
   async load() {
-    await Promise.all([this.loadAgents(), this.loadProviders(), this.loadRemote(), this.loadGrace()]);
+    await Promise.all([this.loadAgents(), this.loadProviders(), this.loadRemote(), this.loadGrace(), this.mcp.load()]);
   }
 
   /** The chosen built-in agent, from the agent catalog. */

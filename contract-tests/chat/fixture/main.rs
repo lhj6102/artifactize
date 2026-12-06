@@ -620,6 +620,35 @@ fn agent() -> Result<()> {
                         wait_for_file(&gate.with_extension("permission"));
                     }
                 }
+                if prompt.ends_with("plan approval fixture") {
+                    // Leaving plan mode as the Claude bridge asks it: the plan's steps, the
+                    // pending call, then a standard `switch_mode` permission showing the plan.
+                    for update in [
+                        json!({"sessionUpdate":"plan","entries":[{"content":"Edit src/a.rs","priority":"high","status":"pending"}]}),
+                        json!({"sessionUpdate":"tool_call","toolCallId":"leave-plan","title":"Leave plan mode","kind":"switch_mode","status":"pending"}),
+                    ] {
+                        send(
+                            &mut output,
+                            json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture","update":update}}),
+                        )?;
+                    }
+                    send(
+                        &mut output,
+                        json!({"jsonrpc":"2.0","id":"consent","method":"session/request_permission","params":{"sessionId":"fixture",
+                            "toolCall":{"toolCallId":"leave-plan","title":"Leave plan mode","kind":"switch_mode","status":"pending",
+                                "content":[{"type":"content","content":{"type":"text","text":"1. Edit `src/a.rs`"}}]},
+                            "options":[{"optionId":"approve","name":"Approve plan","kind":"allow_once"},{"optionId":"reject","name":"Reject plan","kind":"reject_once"}]}}),
+                    )?;
+                    while let Some(response) = receive_peer(&mut input, &mut observations, "acp")? {
+                        if permission_reply(&response, &mut observations)? {
+                            break;
+                        }
+                    }
+                    send(
+                        &mut output,
+                        json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture","update":{"sessionUpdate":"tool_call_update","toolCallId":"leave-plan","status":"completed"}}}),
+                    )?;
+                }
                 if prompt.ends_with("tool reports fixture") {
                     // A command's output split across a secret, its exit, an edit's two diffs,
                     // a permission request about the edit, then a cleared result and an update
@@ -645,7 +674,8 @@ fn agent() -> Result<()> {
                         json!({"jsonrpc":"2.0","id":"consent","method":"session/request_permission","params":{"sessionId":"fixture",
                             "toolCall":{"toolCallId":"edit","title":"Edit two files","kind":"edit","status":"pending",
                                 "content":[{"type":"diff","path":"a.rs","oldText":"a","newText":"b"}]},
-                            "options":[{"optionId":"yes","name":"Allow","kind":"allow_once"}]}}),
+                            "options":[{"optionId":"yes","name":"Allow","kind":"allow_once"},{"optionId":"always","name":"Always allow","kind":"allow_always"},
+                                {"optionId":"no","name":"Reject","kind":"reject_once"},{"optionId":"never","name":"Always reject","kind":"reject_always"}]}}),
                     )?;
                     while let Some(response) = receive_peer(&mut input, &mut observations, "acp")? {
                         if permission_reply(&response, &mut observations)? {

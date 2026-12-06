@@ -6,6 +6,7 @@ use tokio::sync::OnceCell;
 
 pub(crate) mod chat;
 pub(crate) mod mcp;
+pub(crate) mod projects;
 mod sqlite;
 pub(crate) mod usage;
 pub use receipts::Error;
@@ -22,8 +23,12 @@ mod receipts {
 }
 
 const MCP_SCHEMA_VERSION: u32 = 3;
-/// The first schema with what agents reported they cost (CC-USAGE).
-const USAGE_SCHEMA: u32 = 4;
+/// The folders opened as projects. Version 4 was held by a change made beside this one, whose
+/// table this migration never assumes.
+const PROJECTS_SCHEMA_VERSION: u32 = 5;
+/// What agents reported they cost (CC-USAGE). Created only if missing, so a store a build of
+/// that change left at version 4 with the table already in it migrates as well.
+const USAGE_SCHEMA: u32 = 6;
 const SCHEMA_VERSION: u32 = USAGE_SCHEMA;
 
 /// The daemon runs all SQLite work on one dedicated thread. Its connection and any queued
@@ -107,6 +112,11 @@ fn initialize(db: &mut Connection) -> Result<(), Error> {
     }
     if version < MCP_SCHEMA_VERSION {
         tx.execute_batch("CREATE TABLE chat_mcp_settings(slot INTEGER PRIMARY KEY CHECK(slot = 1), data TEXT NOT NULL);")?;
+    }
+    if version < PROJECTS_SCHEMA_VERSION {
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS chat_projects(workspace TEXT PRIMARY KEY, opened_at TEXT NOT NULL);",
+        )?;
     }
     if version < USAGE_SCHEMA {
         tx.execute_batch(usage::SCHEMA)?;

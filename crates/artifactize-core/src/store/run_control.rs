@@ -164,6 +164,7 @@ impl Receipts {
                 if !run.status().is_open() {
                     return Ok(());
                 }
+                let at = crate::broker::now();
                 let requests = {
                     let mut statement = transaction.prepare(concat!(
                         "SELECT data FROM requests WHERE run_id=? ",
@@ -175,15 +176,58 @@ impl Receipts {
                 };
                 for data in requests {
                     let mut request: Request = serde_json::from_str(&data)?;
-                    request.state = super::RequestState::failed(
-                        error.clone(),
-                        Some(code),
-                        crate::broker::now(),
-                    );
+                    request.state = super::RequestState::failed(error.clone(), Some(code), at);
                     super::receipts::update_request(&transaction, &request)?;
                 }
+                transaction.execute(
+                    "UPDATE requests SET claimed_by=NULL,claimed_at=NULL WHERE run_id=?",
+                    [&id],
+                )?;
+                let active_executions = {
+                    let mut statement = transaction.prepare(
+                        "SELECT id,status,CASE WHEN json_valid(data) THEN json_extract(data,'$.provenance.requestId') END FROM executions WHERE status IN ('RUNNING','WAITING_HUMAN') AND json_valid(data) AND json_extract(data,'$.provenance.runId')=?1",
+                    )?;
+                    statement
+                        .query_map([&id], |row| {
+                            Ok((
+                                row.get::<_, crate::types::ExecutionId>(0)?,
+                                row.get::<_, crate::types::ExecutionStatus>(1)?,
+                                row.get::<_, Option<crate::types::RequestId>>(2)?,
+                            ))
+                        })?
+                        .collect::<Result<Vec<_>, _>>()?
+                };
+                for (exec_id, status, owner_req) in active_executions {
+                    match status {
+                        crate::types::ExecutionStatus::WaitingHuman => {
+                            if let Some(owner_req) = owner_req {
+                                let _ = super::human::close_human_owner_execution(
+                                    &transaction,
+                                    &exec_id,
+                                    &owner_req,
+                                    Some(code),
+                                    &error,
+                                    at,
+                                )?;
+                            } else {
+                                let _ = super::human::repair_stale_human_execution(
+                                    &transaction,
+                                    &exec_id,
+                                    at,
+                                )?;
+                            }
+                        }
+                        crate::types::ExecutionStatus::Running => {
+                            transaction.execute(
+                                "UPDATE executions SET status='ERROR',backend=NULL,data=json_set(data,'$.status','ERROR','$.error',?1,'$.errorCode',?2,'$.result',NULL,'$.completedAt',?3,'$.provenance.completedAt',?3) WHERE id=?4 AND status='RUNNING'",
+                                params![error, code, at, exec_id],
+                            )?;
+                        }
+                        _ => {}
+                    }
+                }
                 run.state = super::RunState::Error {
-                    at: crate::broker::now(),
+                    at,
                     error: Some(error),
                 };
                 if let Some(control) = &mut run.control {
@@ -212,9 +256,9 @@ impl Receipts {
         .await
     }
     /// Retire only this Run's own active executions; other Runs sharing the same Verify engine
-    /// process and joined executions belonging to another Run stay untouched. A sign-off still
-    /// waiting on a retired execution, deferred or joined from another Run, could never be
-    /// claimed again, so it ends with the execution.
+    /// process and joined executions belonging to another Run stay untouched. A Human execution
+    /// owned by this Run closes with it, while any followers from other Runs move to a live
+    /// execution without inheriting this Run's error.
     pub(crate) async fn retire_worker(
         &self,
         id: &RunId,
@@ -227,15 +271,66 @@ impl Receipts {
             if !status.is_open() {
                 return Ok(());
             }
+            let at = crate::broker::now();
+            let error = "Run worker stopped.";
             if let Some(Control { worker: Worker::Admitted { owner }, .. }) = control {
-                let executions = {
+                let running = {
                     let mut statement = transaction.prepare(
-                        "SELECT id FROM executions WHERE owner_pid=?1 AND owner_start_time=?2 AND status IN ('RUNNING','WAITING_HUMAN') AND json_valid(data) AND json_extract(data,'$.provenance.runId')=?3",
+                        "SELECT id FROM executions WHERE owner_pid=?1 AND owner_start_time=?2 AND status IN ('RUNNING','WAITING_HUMAN') AND status='RUNNING' AND json_valid(data) AND json_extract(data,'$.provenance.runId')=?3",
                     )?;
                     statement.query_map(params![owner.pid.get(), owner.start_time as i64, id], |row| row.get(0))?.collect::<Result<Vec<crate::types::ExecutionId>, _>>()?
                 };
-                for id in executions {
-                    retire_execution(&transaction, &id, code, "Run worker stopped.")?;
+                for exec_id in running {
+                    transaction.execute(
+                        "UPDATE executions SET status='ERROR',backend=NULL,data=json_set(data,'$.status','ERROR','$.error',?1,'$.errorCode',?2,'$.result',NULL,'$.completedAt',?3,'$.provenance.completedAt',?3) WHERE id=?4 AND status='RUNNING'",
+                        params![error, code, at, exec_id],
+                    )?;
+                }
+            }
+            let waiting_human = {
+                let mut statement = transaction.prepare(
+                    "SELECT id,CASE WHEN json_valid(data) THEN json_extract(data,'$.provenance.requestId') END FROM executions WHERE status IN ('RUNNING','WAITING_HUMAN') AND status='WAITING_HUMAN' AND json_valid(data) AND json_extract(data,'$.provenance.runId')=?1",
+                )?;
+                statement
+                    .query_map([&id], |row| {
+                        Ok((
+                            row.get::<_, crate::types::ExecutionId>(0)?,
+                            row.get::<_, Option<crate::types::RequestId>>(1)?,
+                        ))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+            for (exec_id, owner_req) in waiting_human {
+                let own_waiting = {
+                    let mut statement = transaction.prepare(
+                        "SELECT data FROM requests WHERE execution_id=?1 AND run_id=?2 AND status IN ('WAITING_HUMAN','DEFERRED')",
+                    )?;
+                    statement
+                        .query_map(params![exec_id, id], |row| row.get::<_, String>(0))?
+                        .collect::<Result<Vec<_>, _>>()?
+                };
+                for data in own_waiting {
+                    let Some(request) = super::unreadable::evidence::<Request>("request", &data)
+                    else {
+                        continue;
+                    };
+                    transaction.execute(
+                        "UPDATE requests SET claimed_by=NULL,claimed_at=NULL WHERE id=?",
+                        [&request.id],
+                    )?;
+                    retire_request(&transaction, request, code, error, at)?;
+                }
+                if let Some(owner_req) = owner_req {
+                    let _ = super::human::close_human_owner_execution(
+                        &transaction,
+                        &exec_id,
+                        &owner_req,
+                        Some(code),
+                        error,
+                        at,
+                    )?;
+                } else {
+                    let _ = super::human::repair_stale_human_execution(&transaction, &exec_id, at)?;
                 }
             }
             transaction.commit()?;

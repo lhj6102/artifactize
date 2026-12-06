@@ -8,7 +8,7 @@
   import { Coalesced } from "./ipc/coalesced";
   import { listen } from "@tauri-apps/api/event";
   import type { Attachment } from "svelte/attachments";
-  import { call, message, subscribe, onActiveReviewChanged, onChatAttention, onCurrentChanged, onHumanDraftChanged, onHumanToolLog, onRunFinished, onSessionChanged, onStateChanged } from "./ipc/client";
+  import { call, message, subscribe, onActiveReviewChanged, onChatAttention, onCurrentChanged, onHumanDraftChanged, onHumanToolLog, onRunFinished, onSchedulesChanged, onSessionChanged, onStateChanged } from "./ipc/client";
   import { PET_OPEN } from "./pet/pet";
   import Monitor from "./monitor/Monitor.svelte";
   import ReviewMode from "./review/ReviewMode.svelte";
@@ -59,6 +59,8 @@
     });
     // The bar's Chat count, and the turns that ended or began to wait (J-CHAT-ATTENTION).
     const unattended = onChatAttention((told) => app.chatAttention(told));
+    // The schedules, and the scheduled Runs that ended RED or ERROR (J-SET-SCHEDULE-RUNS).
+    const unscheduled = onSchedulesChanged((told) => app.schedulesChanged(told));
     // The shown Run's "Chat · {session}" follows its session: renamed, archived, or removed and
     // gone (J-RUN-ORIGIN).
     const unsession = onSessionChanged((session) => {
@@ -92,6 +94,7 @@
       unwatched();
       unchanged();
       unattended();
+      unscheduled();
       unsession();
       unlogged();
       unscanned();
@@ -225,6 +228,7 @@
     ...MODES.map((item) => ({ id: `app.mode.${item.mode}`, group: "App", label: `Show ${item.label}`, keys: item.keys, run: () => show(item.mode) })),
     { id: "app.pane", group: "App", label: "Show or hide the Pane", keys: "Ctrl+B", run: () => void togglePane() },
     { id: "chat.new", group: "App", label: "New chat", run: () => { show("chat"); app.newChat(); } },
+    { id: "chat.open-folder", group: "App", label: "Open folder…", run: () => { show("chat"); app.chat.openFolder(); } },
     { id: "app.search", group: "App", label: "Search the branches", keys: "/ · Ctrl+F", run: () => void search() },
     { id: "app.filter", group: "App", label: "Filter the reviews", run: () => void filter() },
     { id: "app.open-id", group: "App", label: "Open a request by ID", keys: "Ctrl+O", run: () => (app.asking = true) },

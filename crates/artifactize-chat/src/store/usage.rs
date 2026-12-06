@@ -14,7 +14,7 @@ use time::Date;
 use super::{Error, Receipts};
 use crate::types::SessionId;
 
-/// Added by schema 4. `currency` is empty for a report that named no cost, whose `amount`
+/// Added by schema 6. `currency` is empty for a report that named no cost, whose `amount`
 /// stays 0.
 pub(super) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS chat_usage(
     day TEXT NOT NULL,

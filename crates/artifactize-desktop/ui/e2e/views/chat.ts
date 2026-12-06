@@ -4,6 +4,7 @@ import { fill, press } from "../keys.ts";
 import { chooseOption, holds, until } from "./wait.ts";
 
 const MAIN = `main[aria-label="Chat"]:not([hidden]) section[aria-label="Chat's main area"]`;
+const SESSION_TABS = `${MAIN} > header [role="tablist"][aria-label="Session view"]`;
 const DIALOG = '[role="dialog"].new-chat';
 const LOG = '[role="log"][aria-label="Conversation"]';
 /** What waits above the composer's text, apart from what sent messages show in the log. */
@@ -11,7 +12,18 @@ const COMPOSER_CHIPS = `${MAIN} .composer ul[aria-label="Attachments"]`;
 /** A first question or permission can follow ACP initialize (15 s) plus session/open (30 s),
  * including the admitted executable rechecks before those requests reach the agent. */
 export const ACP_START_TIMEOUT = 60_000;
-type PermissionCard = { status: string; options: string[]; diffs: string[] };
+/** Import first re-lists the saved session and then initializes a separate agent to replay it. */
+const ACP_IMPORT_TIMEOUT = 2 * ACP_START_TIMEOUT;
+/** A permission card: its status, its option buttons, the diffs it shows, and whether it is
+ * folded to its one line, as a settled card is. */
+type PermissionCard = { status: string; options: string[]; diffs: string[]; folded: boolean };
+/** The Changes panel: whose edits it shows, their count, what would run (null until checked),
+ * each file with its count, and the sentence on what it leaves out. */
+type ChangesShown = { scope: string; total: string; wouldRun: string[] | null; files: string[]; note: string };
+const CHANGES = `${MAIN} section.panel[aria-label="Changes"]`;
+/** A plan card (J-CHAT-PLAN): its status, the plan's list items and inline code as read, its
+ * steps, the Artifacts it may touch and its actions. */
+type PlanCard = { status: string; plan: string[]; code: string[]; steps: string[]; touches: string[]; actions: string[] };
 
 /** In the page: the branch shown selected in Chat's New chat dialog, if it is open. */
 export function newChatBranch(): string | null {
@@ -75,7 +87,7 @@ export class Chat {
   }
 
   private viewTab(view: "Conversation" | "Graph") {
-    return this.browser.$(`${MAIN} > header [role="tablist"][aria-label="Session view"]`).$(`[role="tab"]=${view}`);
+    return this.browser.$(SESSION_TABS).$(`[role="tab"]=${view}`);
   }
 
   /** Move the shown session through its Move tool to the checkout `checkout` (as the dialog
@@ -189,7 +201,12 @@ export class Chat {
     await row.waitForEnabled({ timeoutMsg: `the agent's saved session ${title} was listed` });
     if (!(await row.getText()).includes(agent)) throw new Error(`The ${title} row does not name ${agent}`);
     await row.click();
-    await this.viewShown("Conversation");
+    await holds(this.browser, () => this.browser.execute((name, tabs) => {
+      const selected = document.querySelector('[aria-label="Chats"] button.session[aria-current="true"] .title');
+      const tab = document.querySelector<HTMLElement>(`${tabs} [role="tab"][aria-selected="true"]`);
+      return selected?.textContent?.trim() === name && tab?.textContent?.trim() === "Conversation"
+        && tab.checkVisibility({ opacityProperty: true, visibilityProperty: true });
+    }, title, SESSION_TABS), `the saved session ${title} is selected and shows its Conversation`, ACP_IMPORT_TIMEOUT);
   }
 
   /** The branch New chat's dialog shows chosen, if it is open. */
@@ -233,6 +250,7 @@ export class Chat {
         status: card.querySelector(".perm-status")?.textContent?.trim() ?? "",
         options: [...card.querySelectorAll(".perm-actions button > span:first-child")].map((each) => each.textContent?.trim() ?? ""),
         diffs: [...card.querySelectorAll(".diff")].map((each) => each.getAttribute("aria-label") ?? ""),
+        folded: card.querySelector("details:not([open])") !== null,
       };
     }, title);
   }
@@ -270,6 +288,46 @@ export class Chat {
     const option = card.$(".perm-actions").$(`button*=${name}`);
     await option.waitForEnabled({ timeoutMsg: `${name} on ${title} is enabled` });
     await option.click();
+  }
+
+  /** The newest plan card titled `title` in the conversation, if there is one. */
+  async plan(title: string): Promise<PlanCard | null> {
+    return this.browser.execute((name) => {
+      const card = [...document.querySelectorAll<HTMLElement>('main[aria-label="Chat"] .plan-card')]
+        .filter((each) => each.getAttribute("aria-label") === `Plan: ${name}`).at(-1);
+      if (!card) return null;
+      const texts = (selector: string) => [...card.querySelectorAll(selector)].map((each) => each.textContent?.trim() ?? "");
+      return {
+        status: card.querySelector(".perm-status")?.textContent?.trim() ?? "",
+        plan: texts(".plan-text li"),
+        code: texts(".plan-text code"),
+        steps: texts('[role="group"][aria-label="Plan steps"] li'),
+        touches: texts(".plan-touches .touched"),
+        actions: texts(".perm-actions button > span:first-child"),
+      };
+    }, title);
+  }
+
+  /** Wait until the newest plan card titled `title` satisfies `holds`. */
+  async planUntil(title: string, holds: (card: PlanCard) => boolean, what: string): Promise<PlanCard> {
+    return until(this.browser, () => this.plan(title), (card): card is PlanCard => card !== null && holds(card), what) as Promise<PlanCard>;
+  }
+
+  /** Click `action` (Accept, Revise… or Reject) on the newest plan card titled `title`. */
+  async choosePlan(title: string, action: "Accept" | "Revise…" | "Reject"): Promise<void> {
+    const card = `(//main[@aria-label="Chat"]//*[contains(concat(" ", normalize-space(@class), " "), " plan-card ") and @aria-label=${JSON.stringify(`Plan: ${title}`)}])[last()]`;
+    // A button's first words are the action; an option the agent may keep says so under them.
+    const button = this.browser.$(`${card}//button[span[1][normalize-space(.)=${JSON.stringify(action)}]]`);
+    await button.waitForEnabled({ timeoutMsg: `${action} on the plan card ${title} is enabled` });
+    await button.click();
+  }
+
+  /** Type `text` after what the composer holds, at its end. */
+  async append(text: string): Promise<void> {
+    const composer = this.browser.$(`${MAIN} textarea[aria-label="Message"]`);
+    const before = await composer.getValue();
+    await composer.addValue(text);
+    await holds(this.browser, async () => (await composer.getValue()) === before + text, `the composer shows ${text} typed after ${before}`);
   }
 
   /** Read the Trust workspace modal's agent, scope, executable and SHA-256 facts, run `meanwhile`
@@ -337,6 +395,77 @@ export class Chat {
     await fill(this.browser, field, "");
     await press(this.browser, ["Escape"], async () => !(await this.browser.$(field).isExisting())
       && await this.browser.$('[aria-label="Chats"]').$("button=New chat").isDisplayed(), "the top row is New chat and Search again");
+  }
+
+  /** The first-run checklist where the main area says how to start (J-CHAT-FIRST-RUN), each
+   * step's name, whether it is marked done and its action, if it shows one; null without it. */
+  firstRun(): Promise<{ name: string; done: boolean; action: string | null; usable: boolean }[] | null> {
+    return this.browser.execute((main) => {
+      const list = document.querySelector(`${main} section[aria-labelledby="first-run-title"]`);
+      if (!list) return null;
+      return [...list.querySelectorAll("li")].map((step) => {
+        const action = step.querySelector("button");
+        return {
+          name: step.querySelector(".step-name")?.textContent?.trim() ?? "",
+          done: step.querySelector('[role="img"]')?.getAttribute("aria-label") === "Done",
+          action: action?.textContent?.trim() ?? null,
+          usable: !!action && !action.disabled,
+        };
+      });
+    }, MAIN);
+  }
+
+  /** Wait until the checklist marks done exactly the steps `done` names, in its order, each
+   * other step showing its action; returns the steps. */
+  async firstRunUntil(done: string[], what: string): Promise<{ name: string; done: boolean; action: string | null; usable: boolean }[]> {
+    const steps = await until(this.browser, () => this.firstRun(), (shown) => !!shown && shown.length === 3
+      && shown.every((step) => step.done === done.includes(step.name.replace(/^\d+\. /, "")) && (step.done ? step.action === null : step.action !== null)), what);
+    return steps!;
+  }
+
+  /** What the main area says with no session shown, once no checklist stands there. */
+  async startLine(): Promise<string> {
+    const line = await until(this.browser, () => this.browser.execute((main) => document.querySelector(`${main} section[aria-labelledby="first-run-title"]`)
+      ? null : document.querySelector(`${main} .start .empty`)?.textContent?.trim() ?? null, MAIN), (said) => !!said, "the main area says how to start, without the checklist");
+    return line!;
+  }
+
+  /** Open `folder` as a project from Open folder…, in the first-run checklist or after the
+   * Pane's projects, and wait until New chat opens on it (J-PROJECT-OPEN). */
+  async openFolder(folder: string, from: "checklist" | "pane"): Promise<void> {
+    const opener = from === "checklist"
+      ? this.browser.$(`${MAIN} section[aria-labelledby="first-run-title"]`).$("button=Open folder…")
+      : this.browser.$('[aria-label="Chats"]').$("button=Open folder…");
+    await opener.waitForClickable({ timeoutMsg: `timed out: the ${from} offers Open folder…` });
+    await opener.click();
+    const dialog = '[role="dialog"].open-folder';
+    await this.browser.$(dialog).waitForDisplayed({ timeoutMsg: "timed out: Open folder opened" });
+    await fill(this.browser, `${dialog} input[aria-label="Folder"]`, folder);
+    await this.browser.$(dialog).$("button=Open").click();
+    await this.browser.$(dialog).waitForDisplayed({ reverse: true, timeoutMsg: "timed out: Open folder closed once the folder was opened" });
+    await this.browser.$(DIALOG).waitForDisplayed({ timeoutMsg: "timed out: New chat opened on the folder" });
+  }
+
+  /** Close New chat without creating a session. */
+  async cancelNewChat(): Promise<void> {
+    await this.browser.$(DIALOG).$("button=Cancel").click();
+    await this.browser.$(DIALOG).waitForDisplayed({ reverse: true, timeoutMsg: "timed out: New chat closed" });
+  }
+
+  /** The starters the shown empty session offers (J-CHAT-STARTERS), by name, with whether each
+   * can be used now. */
+  starters(): Promise<{ name: string; usable: boolean }[]> {
+    return this.browser.execute((main) => [...document.querySelectorAll<HTMLButtonElement>(`${main} [role="group"][aria-label="Start with"] button`)]
+      .map((card) => ({ name: document.getElementById(card.getAttribute("aria-labelledby") ?? "")?.textContent?.trim() ?? "", usable: !card.disabled })), MAIN);
+  }
+
+  /** Click the starter `name`, once it can be used, and wait until the conversation shows the
+   * message it sent and the starters are gone. */
+  async start(name: string, says: string): Promise<void> {
+    await until(this.browser, () => this.starters(), (shown) => shown.some((card) => card.name === name && card.usable), `the starter ${name} can be used`);
+    await this.browser.$(`${MAIN} [role="group"][aria-label="Start with"]`).$(`button*=${name}`).click();
+    await this.says(says);
+    await holds(this.browser, async () => (await this.starters()).length === 0, "the starters are gone once a message was sent");
   }
 
   /** The projects in the Pane, in order, each with whether it is open. */
@@ -605,6 +734,17 @@ export class Chat {
   }
 
   /** The Runs the conversation refers to, in order, once it shows `count` of them. */
+  /** The lines the shown session's MCP notice says, once `ok` holds for them (J-CHAT-MCP). */
+  async mcpNotice(ok: (lines: string[]) => boolean, what: string): Promise<string[]> {
+    return until(this.browser, () => this.browser.execute((log) => [...document.querySelectorAll(`${log} [role="group"][aria-label="MCP servers"] [role="status"]`)]
+      .map((line) => line.textContent?.replace(/\s+/g, " ").trim() ?? ""), LOG), ok, what);
+  }
+
+  /** Click the MCP notice's MCP settings. */
+  async openMcpSettings(): Promise<void> {
+    await this.browser.$(`${LOG} [role="group"][aria-label="MCP servers"]`).$("button=MCP settings").click();
+  }
+
   async runCards(count: number): Promise<string[]> {
     return until(this.browser, () => this.browser.execute((log) => [...document.querySelectorAll(`${log} [data-run]`)].map((card) => card.getAttribute("data-run") ?? ""), LOG),
       (runs) => runs.length === count && runs.every((run) => /^run-/.test(run)), `Chat shows ${count} Run cards`);
@@ -650,6 +790,65 @@ export class Chat {
       [...document.querySelectorAll<HTMLElement>(`${selector} .turn`)].some((turn) =>
         turn.querySelector("p.end")?.textContent?.trim() === "Stopped" && turn.innerText.includes(partial)),
     `${MAIN} ${LOG}`, kept), "the stopped turn keeps its partial response in the conversation");
+  }
+
+  /** The conversation's Changed lines, once there are `count` of them, in its order. */
+  changedLines(count: number): Promise<string[]> {
+    return until(this.browser, () => this.browser.execute((log) => [...document.querySelectorAll<HTMLElement>(`${log} button.changed`)]
+      .map((line) => line.textContent?.replace(/\s+/g, " ").trim() ?? ""), `${MAIN} ${LOG}`), (lines) => lines.length === count, `the conversation has ${count} Changed lines`);
+  }
+
+  /** Click the conversation's `at`th Changed line and wait until Changes shows. */
+  async openChanges(at: number): Promise<void> {
+    const line = this.browser.$$(`${MAIN} ${LOG} button.changed`)[at];
+    await line.click();
+    await this.browser.$(CHANGES).waitForDisplayed({ timeoutMsg: "the Changed line opened Changes" });
+  }
+
+  /** What Changes shows, or null while it is closed. */
+  changes(): Promise<ChangesShown | null> {
+    return this.browser.execute((query) => {
+      const panel = document.querySelector<HTMLElement>(query);
+      if (!panel) return null;
+      const text = (element: Element | null) => element?.textContent?.replace(/\s+/g, " ").trim() ?? "";
+      const list = panel.querySelector('ul[aria-label="Would run"]');
+      const none = [...panel.querySelectorAll('section[aria-label="Would run"] p')].some((line) => text(line) === "Nothing would run again.");
+      return {
+        scope: text(panel.querySelector('[role="tab"][aria-selected="true"]')),
+        total: text(panel.querySelector(".total")),
+        wouldRun: list ? [...list.querySelectorAll("li .mono")].map(text) : none ? [] : null,
+        files: [...panel.querySelectorAll('[role="group"][aria-label^="Changes to "]')].map((file) => `${text(file.querySelector(".path"))} ${text(file.querySelector(".counts"))}`),
+        note: text(panel.querySelector(".note")),
+      };
+    }, CHANGES);
+  }
+
+  async changesUntil(ok: (shown: ChangesShown) => boolean, what: string): Promise<ChangesShown> {
+    return until(this.browser, () => this.changes(), (shown): shown is ChangesShown => shown !== null && ok(shown), what, ACP_START_TIMEOUT) as Promise<ChangesShown>;
+  }
+
+  /** Choose whose edits Changes shows by its plain text choice. */
+  async changesScope(scope: "This turn" | "This session"): Promise<void> {
+    await this.browser.$(CHANGES).$(`[role="tab"]=${scope}`).click();
+    await holds(this.browser, async () => (await this.changes())?.scope === scope, `Changes shows ${scope}`);
+  }
+
+  /** Comment `comment` on the line reading `line` of `path` in Changes and add it to the
+   * message; wait until the composer holds it. */
+  async commentOnLine(path: string, line: string, comment: string): Promise<void> {
+    const file = this.browser.$(CHANGES).$(`[role="group"][aria-label=${JSON.stringify(`Changes to ${path}`)}]`);
+    const row = file.$(`.//button[contains(concat(" ", normalize-space(@class), " "), " line ") and .//span[contains(concat(" ", normalize-space(@class), " "), " text ") and .=${JSON.stringify(line)}]]`);
+    await row.click();
+    const field = `${CHANGES} textarea[aria-label="Comment on this line"]`;
+    await this.browser.$(field).waitForDisplayed({ timeoutMsg: `a comment field opened under ${line}` });
+    await fill(this.browser, field, comment);
+    await this.browser.$(CHANGES).$("button=Add to message").click();
+    await holds(this.browser, async () => (await this.composeState()).draft.endsWith(comment), "the comment stands in the composer");
+  }
+
+  async closeChanges(): Promise<void> {
+    await this.browser.$(CHANGES).$('button[aria-label="Close (Esc)"]').click();
+    await this.browser.$(CHANGES).waitForExist({ reverse: true, timeoutMsg: "Changes closed" });
   }
 
   /** The end-of-turn status lines (`Stopped`, `Interrupted · …`, error text) shown in the conversation. */
