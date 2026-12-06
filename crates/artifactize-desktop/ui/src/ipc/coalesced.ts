@@ -14,6 +14,11 @@ export class Coalesced {
     readonly shown: () => boolean = () => true,
   ) {}
 
+  /** Whether a read is in flight, or about to start again after it. */
+  get reading(): boolean {
+    return this.#running;
+  }
+
   /** Something changed: read now, after the read in flight, or once shown again. */
   request(): void {
     if (!this.shown()) {
