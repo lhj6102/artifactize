@@ -1,6 +1,7 @@
-use super::{Stdio, fixture_exit, native_pid, spawn_gated};
-use crate::platform::process::resolved_command;
+use super::{fixture_exit, native_pid, spawn_gated};
 use std::time::Duration;
+#[cfg(target_os = "linux")]
+use {crate::platform::process::resolved_command, std::process::Stdio};
 
 // Exercise repeated launches within the same long-lived parent.
 const LAUNCHES: usize = 24;

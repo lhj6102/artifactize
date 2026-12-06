@@ -140,7 +140,7 @@ pub struct Launch<'a> {
 #[derive(Clone, Default)]
 pub(super) struct Lease {
     #[cfg(not(target_os = "linux"))]
-    kind: Option<Arc<LeaseKind>>,
+    _kind: Option<Arc<LeaseKind>>,
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -159,7 +159,7 @@ impl Lease {
     #[cfg(not(target_os = "linux"))]
     fn staged(directory: PrivateTempDir, #[cfg(windows)] guards: Vec<File>) -> Self {
         Self {
-            kind: Some(Arc::new(LeaseKind::Staged {
+            _kind: Some(Arc::new(LeaseKind::Staged {
                 #[cfg(windows)]
                 _guards: guards,
                 _directory: directory,
@@ -170,13 +170,13 @@ impl Lease {
     #[cfg(windows)]
     fn pinned(files: Vec<File>) -> Self {
         Self {
-            kind: Some(Arc::new(LeaseKind::Pinned { _files: files })),
+            _kind: Some(Arc::new(LeaseKind::Pinned { _files: files })),
         }
     }
 
     #[cfg(windows)]
     pub(super) fn has_resources(&self) -> bool {
-        self.kind.is_some()
+        self._kind.is_some()
     }
 }
 
