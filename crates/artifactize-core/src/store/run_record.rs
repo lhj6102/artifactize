@@ -5,7 +5,7 @@
 //!
 //! A definitions row keeps only what is the Run's own and names a body in
 //! `definition_records` that Runs over the same declarations share ([`records`]).
-mod records;
+pub(super) mod records;
 
 use super::{Run, Unreadable, definitions::Definitions, receipts::Error, unreadable::decode};
 use crate::types::{RunId, Sha256Digest};

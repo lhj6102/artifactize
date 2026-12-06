@@ -20,6 +20,9 @@ pub const MAX_ENTRIES: i64 = 10_000;
 pub const MAX_BYTES: i64 = 1024 * 1024 * 1024;
 /// Refuse one oversized reusable record rather than letting it monopolize cache storage.
 pub const MAX_ENTRY_BYTES: usize = 16 * 1024 * 1024;
+/// Bound each eviction write batch so cache collection never holds the SQLite write lock
+/// for long stretches while other operations are active.
+const EVICT_BATCH: usize = 256;
 
 /// A record of the key history, of executions `e`.
 pub(super) const RECORD: &str =
@@ -74,8 +77,13 @@ async fn open(state: &Path, writable: bool) -> Result<Option<NotifyingConnection
     .map_err(|e| e.to_string())?;
     let connection = NotifyingConnection::new(connection, &state);
     let initialized = connection
-        .call(|db| -> Result<bool, Error> {
+        .call(move |db| -> Result<bool, Error> {
             super::wait_when_busy(db)?;
+            if writable {
+                super::receipts::connection::configure_wal_writer(db)?;
+                // Standalone cache removal is infrequent; prefer FULL durability before exit.
+                db.pragma_update(None, "synchronous", "FULL")?;
+            }
             let transaction = db.transaction()?;
             schema_initialized(&transaction)
         })
@@ -281,15 +289,36 @@ const CAPS: Caps = Caps {
 /// other records stay within [`MAX_ENTRIES`] and [`MAX_BYTES`], the least recently used
 /// leaving first and Human sign-offs last. Records of a key with an active execution, and
 /// records an in-flight request waits for, stay as well.
-pub(crate) async fn collect(state: &Path) -> Result<(), String> {
-    let Some(connection) = open(state, true).await? else {
-        return Ok(());
-    };
-    let result = connection
-        .call(|db| collect_within(db, CAPS))
-        .await
-        .map_err(|e| e.to_string());
-    connection.finish(result).await
+impl super::Receipts {
+    /// Collect key history on this writer connection without opening a second connection or
+    /// blocking the SQLite worker thread across filesystem checks or large write batches.
+    /// Returns the execution IDs evicted from key history in this pass.
+    pub(crate) async fn collect_history(&self) -> Result<Vec<crate::types::ExecutionId>, String> {
+        let records = self
+            .connection
+            .call(read_history_records)
+            .await
+            .map_err(|e| e.to_string())?;
+        let evicted = crate::task::blocking(move || {
+            let present = live_checkouts(&records);
+            eviction_candidates(&records, &present, CAPS)
+                .into_iter()
+                .map(|record| (record.id.clone(), record.last_used_raw.clone()))
+                .collect::<Vec<_>>()
+        })
+        .await?;
+        let mut removed = Vec::new();
+        for batch in evicted.chunks(EVICT_BATCH) {
+            let batch = batch.to_vec();
+            let batch_removed = self
+                .connection
+                .call(move |db| evict_batch(db, &batch))
+                .await
+                .map_err(|e| e.to_string())?;
+            removed.extend(batch_removed);
+        }
+        Ok(removed)
+    }
 }
 
 /// A record as collection weighs it.
@@ -302,11 +331,13 @@ struct Record {
     /// The saved payload size; a count that is no size, such as a negative one, is none.
     bytes: Option<u64>,
     last_used: crate::types::Timestamp,
+    /// Exact SQLite TEXT spelling of `last_used` for TOCTOU-safe compare-and-evict.
+    last_used_raw: String,
     held: bool,
 }
 
-fn collect_within(db: &mut rusqlite::Connection, caps: Caps) -> Result<(), Error> {
-    let transaction = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+fn read_history_records(db: &mut rusqlite::Connection) -> Result<Vec<Record>, Error> {
+    let transaction = db.transaction()?;
     // Latest first: the first record seen of an eval in a checkout is the one it reuses.
     let records = transaction
         .prepare(&format!(
@@ -317,6 +348,8 @@ fn collect_within(db: &mut rusqlite::Connection, caps: Caps) -> Result<(), Error
              FROM executions e WHERE {RECORD} ORDER BY {LATEST}"
         ))?
         .query_map([], |row| {
+            let last_used_raw: String = row.get(5)?;
+            let last_used: crate::types::Timestamp = row.get(5)?;
             Ok(Record {
                 id: row.get(0)?,
                 // Saved paths are `/` text with a reversible spelling of non-Unicode names; one
@@ -329,35 +362,71 @@ fn collect_within(db: &mut rusqlite::Connection, caps: Caps) -> Result<(), Error
                     .and_then(|eval| eval.parse().ok()),
                 human: row.get(3)?,
                 bytes: u64::try_from(row.get::<_, i64>(4)?).ok(),
-                last_used: row.get(5)?,
+                last_used,
+                last_used_raw,
                 held: row.get(6)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
-    let present: std::collections::BTreeSet<_> = records
+    transaction.commit()?;
+    Ok(records)
+}
+
+fn live_checkouts(records: &[Record]) -> std::collections::BTreeSet<&Path> {
+    records
         .iter()
         .filter_map(|record| record.checkout.as_deref())
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
         .filter(|checkout| checkout.is_dir())
-        .collect();
+        .collect()
+}
+
+fn evict_batch(
+    db: &mut rusqlite::Connection,
+    batch: &[(crate::types::ExecutionId, String)],
+) -> Result<Vec<crate::types::ExecutionId>, Error> {
+    let mut removed = Vec::new();
+    let transaction = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     {
-        // Execution and receipt rows stay; only their place in the history goes.
-        let mut evict = transaction.prepare(
-            "UPDATE executions SET completed_at=NULL,bytes=NULL,last_used=NULL WHERE id=?",
+        // Execution and receipt rows stay; only their place in the history goes. Checking
+        // `last_used = ?2` prevents evicting an entry that another Run just reused between
+        // Phase 1 and this commit.
+        let mut evict = transaction.prepare_cached(
+            "UPDATE executions SET completed_at=NULL,bytes=NULL,last_used=NULL
+             WHERE id=?1 AND completed_at IS NOT NULL AND last_used=?2
+               AND NOT EXISTS(SELECT 1 FROM executions a WHERE a.key=executions.key AND a.status IN ('RUNNING','WAITING_HUMAN'))
+               AND NOT EXISTS(SELECT 1 FROM requests q WHERE q.execution_id=executions.id AND q.status IN ('QUEUED','RUNNING','WAITING_HUMAN'))",
         )?;
-        for id in eviction_candidates(&records, &present, caps) {
-            evict.execute([id])?;
+        for (id, last_used_raw) in batch {
+            if evict.execute(params![id, last_used_raw])? == 1 {
+                removed.push(id.clone());
+            }
         }
     }
-    Ok(transaction.commit()?)
+    transaction.commit()?;
+    Ok(removed)
+}
+
+#[cfg(test)]
+fn collect_within(db: &mut rusqlite::Connection, caps: Caps) -> Result<(), Error> {
+    let records = read_history_records(db)?;
+    let present = live_checkouts(&records);
+    let evicted: Vec<_> = eviction_candidates(&records, &present, caps)
+        .into_iter()
+        .map(|record| (record.id.clone(), record.last_used_raw.clone()))
+        .collect();
+    for batch in evicted.chunks(EVICT_BATCH) {
+        evict_batch(db, batch)?;
+    }
+    Ok(())
 }
 
 fn eviction_candidates<'a>(
     records: &'a [Record],
     present: &std::collections::BTreeSet<&Path>,
     caps: Caps,
-) -> Vec<&'a crate::types::ExecutionId> {
+) -> Vec<&'a Record> {
     let mut reused = std::collections::BTreeSet::new();
     let mut history = Vec::new();
     let mut evicted = Vec::new();
@@ -378,7 +447,7 @@ fn eviction_candidates<'a>(
                     history.push((record, bytes));
                 }
             }
-            _ => evicted.push(&record.id),
+            _ => evicted.push(record),
         }
     }
     // Human sign-offs leave last; among the rest the least recently used leave first.
@@ -394,7 +463,7 @@ fn eviction_candidates<'a>(
                 entries += 1;
                 bytes = total;
             }
-            _ => evicted.push(&record.id),
+            _ => evicted.push(record),
         }
     }
     evicted

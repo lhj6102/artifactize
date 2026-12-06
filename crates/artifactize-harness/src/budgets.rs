@@ -21,6 +21,14 @@ pub fn timeout(declared: Option<Duration>) -> Result<Duration, Failure> {
     resolve_timeout(declared, crate::platform::variable(TIMEOUT_VARIABLE))
 }
 
+/// [`timeout`] using a caller-supplied environment lookup instead of the process environment.
+pub fn timeout_with(
+    declared: Option<Duration>,
+    var: impl FnOnce(&str) -> Option<std::ffi::OsString>,
+) -> Result<Duration, Failure> {
+    resolve_timeout(declared, var(TIMEOUT_VARIABLE))
+}
+
 /// [`timeout`] given the variable's value.
 fn resolve_timeout(
     declared: Option<Duration>,
@@ -68,7 +76,15 @@ pub struct Budgets {
 impl Budgets {
     /// Begin timing before assembling the offered tools.
     pub fn resolve(self) -> Result<Limits, Failure> {
-        let timeout = timeout(self.timeout)?;
+        self.resolve_with(crate::platform::variable)
+    }
+
+    /// [`Self::resolve`] using a caller-supplied environment lookup.
+    pub fn resolve_with(
+        self,
+        var: impl FnOnce(&str) -> Option<std::ffi::OsString>,
+    ) -> Result<Limits, Failure> {
+        let timeout = timeout_with(self.timeout, var)?;
         Ok(Limits {
             timeout,
             deadline: Instant::now() + timeout,
