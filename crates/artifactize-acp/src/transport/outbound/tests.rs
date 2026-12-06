@@ -220,3 +220,27 @@ async fn a_checked_frame_can_only_be_written_to_its_own_pipe_before_another_chec
     receiver.read_to_string(&mut output).await.unwrap();
     assert_eq!(output, format!("{frame}\n"));
 }
+
+#[tokio::test]
+async fn each_workspace_wire_authority_check_builds_exactly_one_fresh_plan() {
+    let (root, launch) = workspace_launch().await;
+    let cwd = root.path().join("workspace");
+    let authority = WorkspaceAuthority {
+        environment: launch.spec.build_env(true),
+        workspace: platform::file_identity(&platform::open_verified_worktree(&cwd).unwrap())
+            .unwrap(),
+        live: Arc::new(LiveChild::test_binding(
+            &test_os::current_executable(),
+            child_identity(std::process::id()).unwrap(),
+        )),
+        worktree: cwd,
+        launch,
+        stages: Vec::new(),
+    };
+    let redactor = StreamRedactor::new(Vec::<String>::new());
+    for _ in 0..2 {
+        let (checked, plans) = crate::launcher::count_plans(|| authority.check(&redactor));
+        checked.unwrap();
+        assert_eq!(plans, 1);
+    }
+}

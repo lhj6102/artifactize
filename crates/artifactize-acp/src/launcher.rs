@@ -342,6 +342,19 @@ pub(crate) struct Launcher {
     node: Option<NodeCatalogs>,
 }
 
+// Tests count actual plans on the requesting thread, not time or host subprocesses.
+#[cfg(test)]
+std::thread_local! {
+    static PLANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn count_plans<T>(operate: impl FnOnce() -> T) -> (T, usize) {
+    let previous = PLANS.replace(0);
+    let result = operate();
+    (result, PLANS.replace(previous))
+}
+
 impl Launcher {
     pub fn plan(
         spec: &AgentSpec,
@@ -351,6 +364,8 @@ impl Launcher {
         env: &Environment,
         stage: bool,
     ) -> Result<Self, LaunchError> {
+        #[cfg(test)]
+        PLANS.set(PLANS.get() + 1);
         let phase = platform::e2e_trace::Phase::begin("launch plan");
         let worktree = sources.workspace.as_deref();
         let resolution = crate::workspace::isolated_probe("artifactize-resolve-", worktree)
