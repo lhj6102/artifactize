@@ -1,7 +1,7 @@
 //! Review-owned tool sessions. A detached supervisor holds each process group and
 //! runs stop even when its review future is dropped or its token is cancelled.
 
-use std::{collections::BTreeMap, ffi::OsString, io, path::Path, time::Duration};
+use std::{collections::BTreeMap, ffi::OsString, io, path::Path, sync::Arc, time::Duration};
 
 use tokio::{
     io::AsyncReadExt,
@@ -55,6 +55,7 @@ struct Start {
     workspace: std::path::PathBuf,
     state: std::path::PathBuf,
     cancellation: CancellationToken,
+    caller_env: Option<Arc<BTreeMap<OsString, OsString>>>,
     remove_directory: fn(&Path) -> io::Result<()>,
 }
 
@@ -88,6 +89,7 @@ impl Start {
                 stop_token,
                 owner.clone(),
                 send,
+                self.caller_env,
                 self.remove_directory,
             ));
         Ok(Session::Starting {
@@ -232,6 +234,7 @@ impl Registry<'_> {
                     workspace: self.config.root.clone(),
                     state: state.to_owned(),
                     cancellation: cancellation.clone(),
+                    caller_env: self.caller_env.clone(),
                     remove_directory,
                 })))
             });
@@ -260,6 +263,7 @@ async fn supervise(
     stop_token: CancellationToken,
     owner: std::sync::Arc<Ownership>,
     send: oneshot::Sender<Result<BTreeMap<OsString, OsString>, String>>,
+    caller_env: Option<Arc<BTreeMap<OsString, OsString>>>,
     remove_directory: fn(&Path) -> io::Result<()>,
 ) -> Result<(), String> {
     // Once a supervisor may admit a process, only confirmed cleanup may delete
@@ -275,6 +279,7 @@ async fn supervise(
         stop_token,
         owner,
         send,
+        caller_env.as_deref(),
     )
     .await;
     if cleanup.confirmed() {
@@ -305,8 +310,9 @@ async fn supervise_inner(
     stop_token: CancellationToken,
     owner: std::sync::Arc<Ownership>,
     send: oneshot::Sender<Result<BTreeMap<OsString, OsString>, String>>,
+    caller_env: Option<&BTreeMap<OsString, OsString>>,
 ) -> Cleanup {
-    let prepared = prepare(start, workspace, directory, None);
+    let prepared = prepare(start, workspace, directory, None, caller_env);
     let (command, input) = match prepared {
         Ok(prepared) => prepared,
         Err(error) => {
@@ -406,7 +412,9 @@ async fn supervise_inner(
     cleanup.merge(owner.finish_calls().await);
     // Stop ignores the review's cancelled token. Its own one-shot supervisor bounds
     // the command, then the session group is killed regardless of its outcome.
-    if let Ok((command, input)) = prepare(stop, workspace, directory, Some(&environment)) {
+    if let Ok((command, input)) =
+        prepare(stop, workspace, directory, Some(&environment), caller_env)
+    {
         let stopped = Record::new(directory);
         let admitted = stopped.clone();
         let result = process::run_with_input_limit(
@@ -444,13 +452,15 @@ fn prepare(
     workspace: &Path,
     directory: &Path,
     environment: Option<&BTreeMap<OsString, OsString>>,
+    caller_env: Option<&BTreeMap<OsString, OsString>>,
 ) -> Result<(process::Command, Vec<u8>), String> {
-    let mut command = runtime::Command::prepare(
+    let mut command = runtime::Command::prepare_with_env(
         invocation.program,
         invocation.argv,
         workspace,
         directory,
         Some(LIFECYCLE_TIMEOUT),
+        caller_env,
     )
     .map_err(|error| error.to_string())?;
     command.cwd = invocation.cwd;

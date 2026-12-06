@@ -19,6 +19,9 @@ use std::{
 mod support;
 use support::os::Launch;
 
+/// Failure bound only: all ordering uses explicit file gates, subscriptions, or process exits.
+const WAIT_BOUND: Duration = Duration::from_secs(30);
+
 struct Fixture {
     _root: owned_run::Root,
     repo: PathBuf,
@@ -77,7 +80,7 @@ impl Fixture {
     }
     async fn controlled(&self, id: &RunId) -> store::RunView {
         owned_run::subscribed(&self.state, async |changes| {
-            tokio::time::timeout(support::os::patience(Duration::from_secs(30)), async {
+            tokio::time::timeout(support::os::patience(WAIT_BOUND), async {
                 loop {
                     let view = store::read_run(&self.state, id).await.unwrap();
                     if support::declaration::read_text(self.repo.join("ready"))
@@ -297,7 +300,7 @@ async fn a1_submit_watch_disposal_and_explicit_cancel_preserve_run_and_evidence(
         final_view.run.control.unwrap().failure_code,
         Some(FailureCode::Cancelled)
     );
-    support::os::wait_until(Duration::from_secs(30), || !support::os::running(child));
+    support::os::wait_until(WAIT_BOUND, || !support::os::running(child));
     assert!(!support::os::running(child));
     assert!(
         support::os::run(
@@ -402,7 +405,7 @@ async fn a3_v6_runs_cache_and_human_approvals_survive_an_idempotent_upgrade() {
         .await
         .unwrap();
     let request = owned_run::subscribed(&fixture.state, async |changes| {
-        tokio::time::timeout(support::os::patience(Duration::from_secs(30)), async {
+        tokio::time::timeout(support::os::patience(WAIT_BOUND), async {
             loop {
                 let view = store::read_run(&fixture.state, &started.run).await.unwrap();
                 if let Some(request) = view
@@ -541,24 +544,16 @@ async fn a4_dead_worker_errors_without_replay_and_cleans_owned_children() {
         panic!("admitted worker");
     };
     let child = active.requests[1].child.as_ref().unwrap().pid.get();
-    owned_run::subscribed(&fixture.state, async |changes| {
-        support::os::kill(owner.pid.get());
-        // Only stored reads: no runs::status/view observer performs recovery on this path.
-        // The independent supervisor must settle the dead executor itself.
-        tokio::time::timeout(support::os::patience(Duration::from_secs(30)), async {
-            loop {
-                let saved = store::read_run(&fixture.state, &id).await.unwrap();
-                if !saved.run.status().is_open() {
-                    assert_eq!(saved.run.status(), RunStatus::Error);
-                    break;
-                }
-                changes.next_reconciled().await;
-            }
-        })
-        .await
-        .unwrap();
-    })
-    .await;
+    support::os::kill(owner.pid.get());
+    support::os::wait_until(WAIT_BOUND, || {
+        !support::os::same_process_running(owner.pid.get(), owner.start_time)
+    });
+    // Under the single-owner Verify engine, the next Run observation reconciles the dead
+    // engine, settles its open Run as OwnerDied, and cleans up owned child process groups.
+    let context =
+        runs::Context::new(&fixture.repo, Some(&fixture.state), &support::os::cli()).unwrap();
+    let observed = runs::status(&context, &id).await.unwrap();
+    assert_eq!(observed.state, runs::State::Error);
     let settled = store::read_run(&fixture.state, &id).await.unwrap();
     assert_eq!(
         settled.run.control.unwrap().failure_code,
@@ -569,11 +564,215 @@ async fn a4_dead_worker_errors_without_replay_and_cleans_owned_children() {
         settled.requests[1].error_code(),
         Some(FailureCode::OwnerDied)
     );
-    support::os::wait_until(Duration::from_secs(30), || !support::os::running(child));
+    support::os::wait_until(WAIT_BOUND, || !support::os::running(child));
     assert!(!support::os::running(child));
     assert_eq!(
         fixture.submit(Some("crash")),
         id,
         "a retry never replays interrupted work"
+    );
+}
+
+#[tokio::test]
+async fn concurrent_runs_on_shared_engine_isolate_per_run_caller_env() {
+    use std::sync::{Arc, Mutex};
+    use support::{FakeProvider, Gate, openai};
+
+    let root = owned_run::Root::from(support::os::tempdir());
+    let state = root.path().join("state");
+    let repo_a = support::os::canonical(root.path()).join("repo-a");
+    let repo_b = support::os::canonical(root.path()).join("repo-b");
+    fs::create_dir_all(&repo_a).unwrap();
+    fs::create_dir_all(&repo_b).unwrap();
+    root.track(&state, &repo_a);
+    root.track(&state, &repo_b);
+
+    let gate_a = Gate::default();
+    let seen_a: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let provider_a = FakeProvider::start({
+        let (gate_a, seen_a) = (gate_a.clone(), seen_a.clone());
+        move |request| {
+            seen_a
+                .lock()
+                .unwrap()
+                .push(request.headers.get("authorization").cloned());
+            gate_a.wait();
+            openai::completed(
+                request,
+                vec![openai::message(&json!({"issues":[]}).to_string())],
+                openai::usage(10, 5),
+            )
+        }
+    });
+    let seen_b: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let provider_b = FakeProvider::start({
+        let seen_b = seen_b.clone();
+        move |request| {
+            seen_b
+                .lock()
+                .unwrap()
+                .push(request.headers.get("authorization").cloned());
+            openai::completed(
+                request,
+                vec![openai::message(&json!({"issues":[]}).to_string())],
+                openai::usage(10, 5),
+            )
+        }
+    });
+
+    let fp_script = root.path().join("fp_env.py");
+    support::os::write_python_script(
+        &fp_script,
+        "import os\nprint('fp-' + os.environ.get('CALLER_ENV_PROBE', 'missing'))\n",
+    );
+    let rt_script = root.path().join("rt_env.py");
+    support::os::write_python_script(
+        &rt_script,
+        "import os, pathlib, sys\npathlib.Path(sys.argv[1]).write_text(os.environ.get('CALLER_ENV_PROBE', 'missing'))\n",
+    );
+
+    let probe_a = root.path().join("probe-a.txt");
+    let probe_b = root.path().join("probe-b.txt");
+    for (repo, name, probe) in [(&repo_a, "app-a", &probe_a), (&repo_b, "app-b", &probe_b)] {
+        support::declaration::write(
+            repo,
+            repo.join("index.artf"),
+            json!({
+                "name": name,
+                "fingerprint": {
+                    "script": {
+                        "command": support::os::python_program(),
+                        "args": [support::os::path_text(&fp_script)]
+                    }
+                },
+                "evals": [
+                    {
+                        "id": "runtime-env",
+                        "title": "Runtime Env",
+                        "profile": {
+                            "kind": "runtime",
+                            "command": support::os::python_program(),
+                            "args": [support::os::path_text(&rt_script), support::os::path_text(probe)]
+                        },
+                        "payload": {"instruction": "Check runtime env."}
+                    },
+                    {
+                        "id": "agent-env",
+                        "title": "Agent Env",
+                        "profile": {
+                            "kind": "agent",
+                            "backend": "openai",
+                            "model": "fake-exact-model"
+                        },
+                        "payload": {"instruction": "Check agent env."}
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+
+    // Submit Run A (spawns the shared Verify engine daemon) and wait until provider_a receives its
+    // request so the engine is guaranteed live and active when Run B submits.
+    let mut cmd_a = Command::new(support::os::cli());
+    cmd_a
+        .arg("--repo")
+        .arg(&repo_a)
+        .arg("--state-dir")
+        .arg(&state)
+        .args(["verify", "--all", "--json"])
+        .env("ARTIFACTIZE_REMOTE", "off")
+        .env("CALLER_ENV_PROBE", "run-a")
+        .env("OPENAI_API_KEY", "sk-run-a-secret-key")
+        .env("ARTIFACTIZE_OPENAI_BASE_URL", &provider_a.url);
+    let out_a = support::os::run(&mut cmd_a);
+    assert!(
+        out_a.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&out_a.stdout),
+        String::from_utf8_lossy(&out_a.stderr)
+    );
+    let run_a: RunId = serde_json::from_slice::<Value>(&out_a.stdout).unwrap()["run"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    support::os::wait_until(WAIT_BOUND, || !seen_a.lock().unwrap().is_empty());
+
+    // Submit Run B concurrently on the SAME state dir with distinct caller environment.
+    let mut cmd_b = Command::new(support::os::cli());
+    cmd_b
+        .arg("--repo")
+        .arg(&repo_b)
+        .arg("--state-dir")
+        .arg(&state)
+        .args(["verify", "--all", "--wait", "--json"])
+        .env("ARTIFACTIZE_REMOTE", "off")
+        .env("CALLER_ENV_PROBE", "run-b")
+        .env("OPENAI_API_KEY", "sk-run-b-secret-key")
+        .env("ARTIFACTIZE_OPENAI_BASE_URL", &provider_b.url);
+    let out_b = support::os::run(&mut cmd_b);
+    assert!(
+        out_b.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&out_b.stdout),
+        String::from_utf8_lossy(&out_b.stderr)
+    );
+    let run_b: RunId = serde_json::from_slice::<Value>(&out_b.stdout).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    // Release Run A now that Run B has already completed on the same engine process.
+    gate_a.open();
+    let ctx_a = runs::Context::new(&repo_a, Some(&state), &support::os::cli()).unwrap();
+    let settled_a = runs::wait(
+        &ctx_a,
+        &run_a,
+        Some(WAIT_BOUND),
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(settled_a.state, runs::State::Green);
+
+    let view_a = store::read_run(&state, &run_a).await.unwrap();
+    let view_b = store::read_run(&state, &run_b).await.unwrap();
+    assert_eq!(view_a.run.status(), RunStatus::Green);
+    assert_eq!(view_b.run.status(), RunStatus::Green);
+    // Both Runs were served by the exact same shared engine process.
+    assert_eq!(
+        view_a.run.control.as_ref().map(|c| c.worker),
+        view_b.run.control.as_ref().map(|c| c.worker),
+        "Run A and Run B must execute on the same Verify engine daemon"
+    );
+    // Each Agent hit its own base URL with strictly its own API key.
+    assert_eq!(
+        *seen_a.lock().unwrap(),
+        vec![Some("Bearer sk-run-a-secret-key".to_owned())]
+    );
+    assert_eq!(
+        *seen_b.lock().unwrap(),
+        vec![Some("Bearer sk-run-b-secret-key".to_owned())]
+    );
+    // Each fingerprint script and Runtime eval observed strictly its own caller_env.
+    assert_eq!(fs::read_to_string(&probe_a).unwrap(), "run-a");
+    assert_eq!(fs::read_to_string(&probe_b).unwrap(), "run-b");
+    assert_eq!(
+        view_a.requests[0]
+            .fingerprint
+            .as_ref()
+            .map(|fp| fp.as_str()),
+        Some("fp-run-a")
+    );
+    assert_eq!(
+        view_b.requests[0]
+            .fingerprint
+            .as_ref()
+            .map(|fp| fp.as_str()),
+        Some("fp-run-b")
     );
 }

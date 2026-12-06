@@ -272,8 +272,6 @@ fn a_crashed_worker_releases_its_tags_for_another_run() {
     let second_repo = fixture.repo("second", vec![fixture.runtime("wait", &["use-computer"])]);
     let first = fixture.spawn(&first_repo, &[]);
     let _held = fixture.started("hold");
-    let second = fixture.spawn(&second_repo, &[]);
-    fixture.waiting(&second, "second/wait", "first/hold", &first);
     let control: String = fixture
         .observed()
         .query_row(
@@ -287,13 +285,17 @@ fn a_crashed_worker_releases_its_tags_for_another_run() {
         panic!("worker admitted before command starts")
     };
     support::os::kill_tree(owner.pid.get());
-    release(fixture.started("wait"));
-    finish(second);
+    support::os::wait_until(WAIT_BOUND, || {
+        !support::os::same_process_running(owner.pid.get(), owner.start_time)
+    });
     let output = first.wait_with_output().unwrap();
     assert!(
         !output.status.success(),
         "crashed worker cannot report success"
     );
+    let second = fixture.spawn(&second_repo, &[]);
+    release(fixture.started("wait"));
+    finish(second);
 }
 
 #[test]
@@ -327,5 +329,72 @@ fn an_ended_run_cannot_keep_tags_even_when_the_recorded_process_is_alive() {
     ).unwrap();
     let second = fixture.spawn(&repo, &["--force"]);
     release(fixture.started("hold"));
+    finish(second);
+}
+
+#[test]
+fn a_waiting_run_reclaims_mutex_tags_when_an_external_holder_process_dies() {
+    let fixture = Fixture::new();
+    let first_repo = fixture.repo("first", vec![fixture.runtime("hold", &["use-computer"])]);
+    let second_repo = fixture.repo("second", vec![fixture.runtime("wait", &["use-computer"])]);
+    let first = fixture.spawn(&first_repo, &[]);
+    release(fixture.started("hold"));
+    finish(first);
+
+    // Spawn an independent sacrificial holder process so its PID/start_time is genuinely live
+    // when `second` starts waiting, then kill it while `second` is actively waiting on SQLite.
+    let mut external = support::os::start(
+        Command::new(support::os::python_program())
+            .args(["-c", "import time\nwhile True: time.sleep(1)\n"]),
+    );
+    let pid = external.id();
+    let start_time = support::os::start_time(pid);
+    let owner = artifactize_core::process::ChildIdentity {
+        pid: std::num::NonZeroU32::new(pid).unwrap().into(),
+        start_time,
+    };
+    let db = Connection::open(fixture.state().join("state.sqlite")).unwrap();
+    let control_text: String = db
+        .query_row(
+            "SELECT json_extract(data,'$.control') FROM runs LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let mut control: artifactize_core::runs::Control = serde_json::from_str(&control_text).unwrap();
+    control.worker = artifactize_core::runs::Worker::Admitted { owner };
+    control.supervisor = None;
+    control.activity = artifactize_core::runs::Activity::Executing;
+    let control_json = serde_json::to_string(&control).unwrap();
+    db.execute(
+        "UPDATE runs SET status='RUNNING',data=json_set(data,'$.status','RUNNING','$.completedAt',NULL,'$.control',json(?1))",
+        [&control_json],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE executions SET status='RUNNING',owner_pid=?1,owner_start_time=?2,data=json_set(data,'$.status','RUNNING','$.result',NULL,'$.completedAt',NULL,'$.ownerPid',?1,'$.ownerStartTime',?2)",
+        rusqlite::params![pid, start_time as i64],
+    )
+    .unwrap();
+    drop(db);
+
+    let second = fixture.spawn(&second_repo, &[]);
+    // Wait until `second` is visibly waiting on `first/hold`'s mutex tag.
+    support::os::wait_until(WAIT_BOUND, || {
+        fixture
+            .observed()
+            .query_row(
+                "SELECT json_extract(data,'$.blockedReason') FROM requests WHERE run_id=? AND eval_id='second/wait'",
+                [second.run()],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .ok()
+            .flatten()
+            .is_some_and(|reason| reason.contains("first/hold"))
+    });
+    // Kill the external holder; the live waiting engine must reclaim the tag and start `wait`.
+    let _ = external.kill();
+    let _ = external.wait();
+    release(fixture.started("wait"));
     finish(second);
 }

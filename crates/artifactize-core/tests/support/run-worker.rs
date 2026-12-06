@@ -6,7 +6,7 @@ use std::path::PathBuf;
 #[derive(Parser)]
 struct Arguments {
     #[arg(long)]
-    repo: PathBuf,
+    repo: Option<PathBuf>,
     #[arg(long)]
     state_dir: PathBuf,
     #[command(subcommand)]
@@ -14,6 +14,8 @@ struct Arguments {
 }
 #[derive(Subcommand)]
 enum Entry {
+    #[command(name = "__engine")]
+    Engine,
     #[command(name = "__verify")]
     Supervise { run_id: RunId },
     #[command(name = "__execute")]
@@ -22,10 +24,33 @@ enum Entry {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), String> {
     let args = Arguments::parse();
+    if matches!(args.command, Entry::Engine) {
+        let hook: runs::BeforeRunHook = std::sync::Arc::new(|state, _run_id| {
+            let gate = state.join("fixture-admission");
+            Box::pin(async move {
+                if gate.is_dir() {
+                    std::fs::write(gate.join("held"), "").map_err(|e| e.to_string())?;
+                    const WATCHDOG: std::time::Duration = std::time::Duration::from_secs(60);
+                    const POLL: std::time::Duration = std::time::Duration::from_millis(10);
+                    tokio::time::timeout(WATCHDOG, async {
+                        while !gate.join("release").is_file() {
+                            tokio::time::sleep(POLL).await;
+                        }
+                    })
+                    .await
+                    .map_err(|_| "The fixture did not release worker admission.".to_owned())?;
+                }
+                Ok(())
+            })
+        });
+        return runs::serve_engine_with_hook(&args.state_dir, Some(hook)).await;
+    }
     let executable =
         artifactize_core::platform::current_executable().map_err(|error| error.to_string())?;
-    let context = runs::Context::new(&args.repo, Some(&args.state_dir), &executable)?;
+    let repo = args.repo.as_deref().unwrap_or(std::path::Path::new("."));
+    let context = runs::Context::new(repo, Some(&args.state_dir), &executable)?;
     match args.command {
+        Entry::Engine => unreachable!("handled above"),
         Entry::Supervise { run_id } => {
             let gate = args.state_dir.join("fixture-admission");
             if gate.is_dir() {

@@ -25,7 +25,7 @@ fn main() -> ExitCode {
     let action = env::args().nth(1).expect("fixture action");
     match action.as_str() {
         "pass" | "announce" | "gate" | "gate-cli" | "gate-mcp" | "gate-library" | "gate-first"
-        | "gate-first-red" => {
+        | "gate-first-red" | "gate-count" => {
             if action.starts_with("gate") {
                 let marker = action
                     .strip_prefix("gate")
@@ -46,6 +46,15 @@ fn main() -> ExitCode {
                     }
                     thread::sleep(MARKER_POLL);
                 }
+            }
+            if action == "gate-count" {
+                use std::io::Write;
+                let mut marker = fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open("runtime-count")
+                    .unwrap();
+                writeln!(marker, "ran").unwrap();
             }
             if action == "announce" {
                 println!("{}", fs::read_to_string("log-text").expect("fixture log"));

@@ -12,6 +12,11 @@ pub const DATABASE: &str = "state.sqlite";
 /// Yield between WAL initialization races instead of spinning, still within the
 /// shared SQLite contention deadline used by the outer initialization loop.
 const INITIALIZATION_RETRY_INTERVAL: Duration = Duration::from_millis(20);
+/// Run a non-blocking PASSIVE WAL checkpoint after this many write calls so the WAL stays
+/// bounded without stalling individual commits via SQLite's default autocheckpoint.
+const CHECKPOINT_WRITE_INTERVAL: u64 = 256;
+/// Bound how many pages one incremental vacuum step reclaims so maintenance stays brief.
+pub(in crate::store) const INCREMENTAL_VACUUM_PAGES: u32 = 256;
 
 /// Where a request sorts in the Review list, newest first: when it started, else when
 /// it was created, or empty when its record does not read. Saved timestamps are UTC RFC3339;
@@ -126,9 +131,20 @@ pub(crate) struct NotifyingConnection {
     publisher: crate::changes::Publisher,
     /// The connection notes which Runs its writes touch ([`store::touched`]).
     noting: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Counts write calls on this connection to pace explicit PASSIVE WAL checkpoints.
+    writes: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 impl NotifyingConnection {
     pub(in crate::store) async fn finish<T>(self, result: Result<T, String>) -> Result<T, String> {
+        if self.writes.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+            let _ = self
+                .inner
+                .call(|db| -> Result<(), rusqlite::Error> {
+                    let _ = db.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+                    Ok(())
+                })
+                .await;
+        }
         store::connection::finish(self.inner, result).await
     }
     pub(crate) fn new(inner: Connection, state: &Path) -> Self {
@@ -136,6 +152,7 @@ impl NotifyingConnection {
             inner,
             publisher: crate::changes::Publisher::new(state),
             noting: Default::default(),
+            writes: Default::default(),
         }
     }
     pub(crate) async fn call<F, R, E>(&self, function: F) -> Result<R, tokio_rusqlite::Error<E>>
@@ -146,6 +163,7 @@ impl NotifyingConnection {
     {
         let publisher = self.publisher.clone();
         let noting = self.noting.clone();
+        let writes = self.writes.clone();
         self.inner
             .call(move |db| {
                 if !noting.load(std::sync::atomic::Ordering::Relaxed)
@@ -159,6 +177,12 @@ impl NotifyingConnection {
                 if db.is_autocommit() && db.total_changes() != before {
                     for change in store::touched::take(db) {
                         publisher.notify(change);
+                    }
+                    let count = writes.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    if count.is_multiple_of(CHECKPOINT_WRITE_INTERVAL) {
+                        // Best-effort PASSIVE checkpoint: never blocks active readers or fails
+                        // the already-committed write.
+                        let _ = db.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
                     }
                 }
                 result
@@ -176,6 +200,19 @@ impl Receipts {
 
     pub async fn open(state: &Path, repo: &Path) -> Result<Self, String> {
         let state = prepare_directory(state, repo).map_err(|e| e.to_string())?;
+        Self::open_prepared(state).await
+    }
+
+    /// Open the state database for the repository-independent Verify engine daemon; each
+    /// submitted Run still checks that `state` stays outside its repository.
+    pub(crate) async fn open_state(state: &Path) -> Result<Self, String> {
+        let state = crate::platform::paths::resolve_target(state).map_err(|e| e.to_string())?;
+        crate::platform::create_private_dir_all(&state).map_err(|e| e.to_string())?;
+        let state = canonical_target(&state).map_err(|e| e.to_string())?;
+        Self::open_prepared(state).await
+    }
+
+    async fn open_prepared(state: std::path::PathBuf) -> Result<Self, String> {
         check_files(&state)?;
         let state_id: crate::types::StateId = crate::agent::uuid()?.parse()?;
         let connection = Connection::open(state.join(DATABASE))
@@ -189,7 +226,7 @@ impl Receipts {
             let initialized = connection
                 .call(move |db| -> Result<(), Error> {
                     store::wait_when_busy(db)?;
-                    db.pragma_update(None, "foreign_keys", true)?;
+                    configure_wal_writer(db)?;
                     let version: u32 =
                         db.pragma_query_value(None, "user_version", |row| row.get(0))?;
                     if version != 0
@@ -197,6 +234,16 @@ impl Receipts {
                             .contains(&version)
                     {
                         return Err(Error::Invalid(schema_error(version)));
+                    }
+                    // Fast path: already-initialized WAL databases with every additive index
+                    // avoid taking a write lock on open.
+                    if version == STATE_SCHEMA_VERSION && is_wal_and_indexed(db)? {
+                        return Ok(());
+                    }
+                    if version == 0 {
+                        // Must precede the first table creation to enable incremental page
+                        // reclamation for newly created state databases.
+                        let _ = db.pragma_update(None, "auto_vacuum", "INCREMENTAL");
                     }
                     db.pragma_update(None, "journal_mode", "WAL")?;
                     let transaction =
@@ -216,8 +263,25 @@ impl Receipts {
                         )?;
                         transaction.pragma_update(None, "user_version", STATE_SCHEMA_VERSION)?;
                     }
-                    transaction.execute_batch(store::migrations::REQUEST_LIST_INDEX)?;
                     transaction.commit()?;
+                    // Create each missing additive index in its own short IMMEDIATE transaction
+                    // followed by a PASSIVE WAL checkpoint so upgrading a large database never
+                    // builds all indexes inside one giant write transaction.
+                    for (name, sql) in store::migrations::ADDITIVE_INDEXES {
+                        let exists: bool = db.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name=?1)",
+                            [name],
+                            |row| row.get(0),
+                        )?;
+                        if !exists {
+                            let tx = db.transaction_with_behavior(
+                                rusqlite::TransactionBehavior::Immediate,
+                            )?;
+                            tx.execute_batch(sql)?;
+                            tx.commit()?;
+                            let _ = db.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+                        }
+                    }
                     Ok(())
                 })
                 .await;
@@ -251,6 +315,51 @@ impl Receipts {
             .await
             .map_err(|e| e.to_string())
     }
+
+    /// Reclaim WAL frames without blocking active readers.
+    pub(crate) async fn checkpoint_passive(&self) -> Result<(), String> {
+        self.connection
+            .call(|db| -> Result<(), Error> {
+                db.execute_batch("PRAGMA wal_checkpoint(PASSIVE);")?;
+                Ok(())
+            })
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    /// Checkpoint and truncate the WAL file when no readers pin older frames.
+    pub(crate) async fn checkpoint_truncate(&self) -> Result<(), String> {
+        self.connection
+            .call(|db| -> Result<(), Error> {
+                db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+                Ok(())
+            })
+            .await
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// Configure per-connection WAL writer pragmas: crash-safe NORMAL durability without per-commit
+/// fsync stalls, and explicit checkpoint control instead of unpredictable autocheckpoints.
+pub(in crate::store) fn configure_wal_writer(db: &rusqlite::Connection) -> Result<(), Error> {
+    db.pragma_update(None, "foreign_keys", true)?;
+    db.pragma_update(None, "synchronous", "NORMAL")?;
+    db.pragma_update(None, "wal_autocheckpoint", 0)?;
+    Ok(())
+}
+
+fn is_wal_and_indexed(db: &rusqlite::Connection) -> Result<bool, Error> {
+    let mode: String = db.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
+    if !mode.eq_ignore_ascii_case("wal") {
+        return Ok(false);
+    }
+    let expected = store::migrations::ADDITIVE_INDEX_NAMES.len() as i64;
+    let present: i64 = db.query_row(
+        "SELECT count(*) FROM sqlite_master WHERE type='index' AND name IN (SELECT value FROM json_each(?))",
+        [serde_json::to_string(&store::migrations::ADDITIVE_INDEX_NAMES)?],
+        |row| row.get(0),
+    )?;
+    Ok(present == expected)
 }
 
 pub(in crate::store) fn schema_initialized(
@@ -271,6 +380,21 @@ pub(in crate::store) fn schema_initialized(
     Ok(true)
 }
 
+/// Reject non-regular state files and an unsupported database schema without creating or
+/// modifying any files on disk.
+pub(crate) fn check_existing_state(state: &Path) -> Result<(), String> {
+    match read_schema_version_readonly(state)? {
+        Some(version)
+            if version != 0
+                && !(store::migrations::FIRST_VERSION..=STATE_SCHEMA_VERSION)
+                    .contains(&version) =>
+        {
+            Err(schema_error(version))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Reject non-regular state files and a database of another schema before any read or write.
 pub(in crate::store) fn check_files(state: &Path) -> Result<(), String> {
     match state_schema(state)? {
@@ -286,27 +410,35 @@ pub(in crate::store) fn check_files(state: &Path) -> Result<(), String> {
     }
 }
 
-/// The state database's schema version, read without creating it; `None` without a database.
-/// `doctor` reports it.
-pub fn state_schema(state: &Path) -> Result<Option<u32>, String> {
+/// Read `user_version` strictly read-only without running schema upgrades or creating files.
+fn read_schema_version_readonly(state: &Path) -> Result<Option<u32>, String> {
     let state = canonical_target(state).map_err(|e| e.to_string())?;
     regular_files(&state)?;
     let database = state.join(DATABASE);
     if !crate::platform::paths::target_exists(&database).map_err(|e| e.to_string())? {
         return Ok(None);
     }
-    let read = || -> Result<u32, rusqlite::Error> {
-        let db = rusqlite::Connection::open_with_flags(
-            &database,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )?;
-        store::wait_when_busy(&db)?;
-        db.pragma_query_value(None, "user_version", |row| row.get(0))
+    let db = rusqlite::Connection::open_with_flags(
+        &database,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .map_err(|e| e.to_string())?;
+    store::wait_when_busy(&db).map_err(|e| e.to_string())?;
+    db.pragma_query_value(None, "user_version", |row| row.get(0))
+        .map(Some)
+        .map_err(|e| e.to_string())
+}
+
+/// The state database's schema version, read without creating it; `None` without a database.
+/// `doctor` reports it.
+pub fn state_schema(state: &Path) -> Result<Option<u32>, String> {
+    let Some(version) = read_schema_version_readonly(state)? else {
+        return Ok(None);
     };
-    let version = read().map_err(|e| e.to_string())?;
     if (store::migrations::FIRST_VERSION..STATE_SCHEMA_VERSION).contains(&version) {
+        let state = canonical_target(state).map_err(|e| e.to_string())?;
         store::migrations::open_existing(&state)?;
-        return read().map(Some).map_err(|e| e.to_string());
+        return read_schema_version_readonly(&state);
     }
     Ok(Some(version))
 }

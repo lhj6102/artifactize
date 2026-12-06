@@ -2,7 +2,7 @@
 
 use artifactize_foundation::platform::probe::Markers;
 use artifactize_harness::claude::{self, Host};
-use std::path::Path;
+use std::{collections::BTreeMap, ffi::OsString, path::Path};
 use tokio_util::sync::CancellationToken;
 
 use crate::{agent::error::Failure, llm::models::ListedModel};
@@ -14,10 +14,22 @@ const WORKSPACE_NAMES: [&str; 5] = {
 };
 
 pub(crate) fn host<'a>(temporary_parent: &'a Path, workspace: Option<&'a Path>) -> Host<'a> {
+    host_with_env(temporary_parent, workspace, None)
+}
+
+pub(crate) fn host_with_env<'a>(
+    temporary_parent: &'a Path,
+    workspace: Option<&'a Path>,
+    caller_env: Option<&BTreeMap<OsString, OsString>>,
+) -> Host<'a> {
+    let environment = match caller_env {
+        Some(env) => crate::platform::environment::for_command_from(env),
+        None => crate::platform::environment::for_command(),
+    };
     Host {
         temporary_parent,
         workspace,
-        environment: crate::platform::environment::for_command(),
+        environment,
         markers: Markers {
             names: &WORKSPACE_NAMES,
             suffixes: &[crate::workspace::ARTIFACT_SUFFIX],

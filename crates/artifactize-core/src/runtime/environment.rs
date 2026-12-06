@@ -11,6 +11,7 @@ use crate::platform;
 pub(super) fn prepare(
     workspace: &Path,
     run_dir: &Path,
+    caller_env: Option<&BTreeMap<OsString, OsString>>,
 ) -> Result<(PathBuf, PathBuf, BTreeMap<OsString, OsString>), Error> {
     let workspace = platform::canonicalize(workspace)?;
     if !platform::paths::target_is_dir(&workspace) {
@@ -30,7 +31,10 @@ pub(super) fn prepare(
     // The command runs in the author's own environment, as in their terminal. Only what is
     // artifactize's own differs: its variables stay out, and the command gets its per-run
     // output and temporary directories.
-    let mut environment = platform::environment::for_command();
+    let mut environment = match caller_env {
+        Some(base) => platform::environment::for_command_from(base),
+        None => platform::environment::for_command(),
+    };
     platform::environment::set(&mut environment, "ARTIFACTIZE_WORKSPACE_DIR", &workspace);
     for (key, name) in [
         ("ARTIFACTIZE_OUTPUT_DIR", "output"),

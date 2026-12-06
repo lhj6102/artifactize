@@ -9,7 +9,12 @@ pub(crate) mod tests;
 use artifactize_provider::{auth::Location, llm as http};
 use rig_core::completion::{CompletionRequest, CompletionResponse};
 use serde_json::Value;
-use std::path::Path;
+use std::{
+    collections::BTreeMap,
+    ffi::{OsStr, OsString},
+    path::Path,
+    sync::Arc,
+};
 
 use crate::{
     agent::error::{Code, Failure},
@@ -49,6 +54,27 @@ pub(crate) enum Route {
     Http(Box<HttpRoute>),
 }
 
+/// Build a provider environment lookup backed by a Run's captured caller environment,
+/// or the current process environment when `caller_env` is `None`.
+pub(crate) fn env_from_caller(caller_env: Option<&Arc<BTreeMap<OsString, OsString>>>) -> http::Env {
+    match caller_env {
+        Some(env) => {
+            let env = Arc::clone(env);
+            http::Env::custom(move |name| {
+                crate::platform::environment::lookup(&env, name).map(OsStr::to_os_string)
+            })
+        }
+        None => http::Env::process(),
+    }
+}
+
+/// [`active_test_endpoint`] evaluated against a Run's captured caller environment.
+pub(crate) fn active_test_endpoint_in(
+    caller_env: Option<&Arc<BTreeMap<OsString, OsString>>>,
+) -> Option<&'static str> {
+    http::active_test_endpoint_in(&env_from_caller(caller_env))
+}
+
 /// Resolve a native Claude route or a direct HTTP provider with its credentials.
 pub(crate) fn route(
     backend: &Backend,
@@ -56,16 +82,32 @@ pub(crate) fn route(
     repo: Option<&Path>,
     purpose: &str,
 ) -> Result<Route, Failure> {
+    route_with_env(backend, state, repo, purpose, None)
+}
+
+/// [`route`] using a Run's captured caller environment instead of this process's environment.
+pub(crate) fn route_with_env(
+    backend: &Backend,
+    state: Option<&Path>,
+    repo: Option<&Path>,
+    purpose: &str,
+    caller_env: Option<&Arc<BTreeMap<OsString, OsString>>>,
+) -> Result<Route, Failure> {
     use artifactize_harness::backend::Selection;
     let direct = match backend.selection()? {
         Selection::ClaudeAgent => return Ok(Route::ClaudeAgent),
         Selection::Http(direct) => direct,
     };
     let location = crate::auth::credential_location(state, repo, Tokens::Providers);
-    HttpRoute::resolve(&direct, location.as_ref().map_err(String::as_str), purpose)?
-        .map(Box::new)
-        .map(Route::Http)
-        .ok_or_else(|| Failure::new(Code::Authentication, backend.not_registered()))
+    HttpRoute::resolve_in(
+        &direct,
+        location.as_ref().map_err(String::as_str),
+        purpose,
+        env_from_caller(caller_env),
+    )?
+    .map(Box::new)
+    .map(Route::Http)
+    .ok_or_else(|| Failure::new(Code::Authentication, backend.not_registered()))
 }
 
 pub struct Client(pub(crate) http::Client);

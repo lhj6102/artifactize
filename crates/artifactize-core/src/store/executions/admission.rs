@@ -80,22 +80,44 @@ fn held_slots(
 
 /// Corruption must not reserve a reuse key or machine-wide slot forever. Preserve its
 /// original JSON for the unreadable audit, but retire the invalid active index entry.
+/// Query each index separately so SQLite uses `active_key` and `running_backend` instead
+/// of a full-table scan over `executions`.
 fn retire_unreadable(
     db: &rusqlite::Connection,
     key: Option<&ReuseKey>,
     backend: Option<&str>,
 ) -> Result<(), Error> {
-    let records = {
-        let mut statement = db.prepare("SELECT id,data FROM executions WHERE status IN ('RUNNING','WAITING_HUMAN') AND ((?1 IS NOT NULL AND key=?1) OR (?2 IS NOT NULL AND backend=?2))")?;
-        statement
-            .query_map(params![key, backend], |row| {
-                Ok((
-                    row.get::<_, crate::types::ExecutionId>(0)?,
-                    row.get::<_, String>(1)?,
-                ))
-            })?
-            .collect::<Result<Vec<_>, _>>()?
-    };
+    let mut records = std::collections::BTreeMap::new();
+    if let Some(key) = key {
+        let mut statement = db.prepare_cached(
+            "SELECT id,data FROM executions WHERE status IN ('RUNNING','WAITING_HUMAN') AND key=?",
+        )?;
+        let rows = statement.query_map([key], |row| {
+            Ok((
+                row.get::<_, crate::types::ExecutionId>(0)?,
+                row.get::<_, String>(1)?,
+            ))
+        })?;
+        for row in rows {
+            let (id, data) = row?;
+            records.insert(id, data);
+        }
+    }
+    if let Some(backend) = backend {
+        let mut statement = db.prepare_cached(
+            "SELECT id,data FROM executions WHERE status='RUNNING' AND backend=?",
+        )?;
+        let rows = statement.query_map([backend], |row| {
+            Ok((
+                row.get::<_, crate::types::ExecutionId>(0)?,
+                row.get::<_, String>(1)?,
+            ))
+        })?;
+        for row in rows {
+            let (id, data) = row?;
+            records.insert(id, data);
+        }
+    }
     for (id, data) in records {
         if let Err(error) = store::unreadable::decode::<Execution>("execution", id.as_str(), &data)
         {
