@@ -59,7 +59,6 @@ struct WorkspaceInputs {
 
 impl VerifiedAcpLaunch {
     fn workspace_inputs(&self, worktree: &Path) -> Result<WorkspaceInputs, Problem> {
-        let phase = platform::e2e_trace::Phase::begin("workspace inputs");
         let directory = platform::open_verified_worktree(worktree).map_err(|error| {
             Problem::Failed(format!(
                 "Cannot open ACP worktree {}: {error}.",
@@ -67,15 +66,12 @@ impl VerifiedAcpLaunch {
             ))
         })?;
         let identity = repository::launch_identity(worktree);
-        phase.mark("checkout read");
         let sources = Sources::new(Some(worktree), &identity)
             .map_err(|error| Problem::Failed(error.to_string()))?;
-        phase.mark("source roots ready");
         let inventory = self
             .state
             .launch_inventory(&sources)
             .map_err(|error| launch_problem(error, &Inventory::default().stream()))?;
-        phase.mark("inventory ready");
         Ok(WorkspaceInputs {
             directory,
             identity,
@@ -359,7 +355,6 @@ impl VerifiedAcpLaunch {
         session: Option<(native::Invocation, platform::FileIdentity)>,
         register: impl FnOnce(process::ChildIdentity) -> std::io::Result<R>,
     ) -> Result<(CliIo, DirectProcess, StreamRedactor), Problem> {
-        let phase = platform::e2e_trace::Phase::begin("workspace spawn");
         let spec = &self.spec;
         let mut inventory = inventory.clone();
         let launch = self.clone();
@@ -379,7 +374,6 @@ impl VerifiedAcpLaunch {
         })
         .await
         .map_err(|error| Problem::Failed(error.to_string()))??;
-        phase.mark("plan staged");
         let workspace = platform::file_identity(&directory)
             .map_err(|error| Problem::Failed(error.to_string()))?;
         if session
@@ -410,7 +404,6 @@ impl VerifiedAcpLaunch {
         };
         let (mut child, (live, registration)) = launch
             .spawn_native_registered(Console::Inherit, async |admission| {
-                phase.mark("held before exec");
                 let registration = register(admission.identity)?;
                 let live = LiveChild::identify(admission)?;
                 for stage in &stages {
@@ -433,7 +426,6 @@ impl VerifiedAcpLaunch {
                         "ACP Workspace Trust changed before admission",
                     ));
                 }
-                phase.mark("gate checks finished");
                 Ok((live, registration))
             })
             .await
@@ -442,11 +434,9 @@ impl VerifiedAcpLaunch {
                     redactor.redact_all(&format!("Cannot start {}: {error}.", spec.name)),
                 )
             })?;
-        phase.mark("spawn returned");
         live.validate(&mut child).await.map_err(|error| {
             Problem::Failed(redactor.redact_all(&format!("Cannot start {}: {error}.", spec.name)))
         })?;
-        phase.mark("running image checked");
         let stdout = child.stdout().take().expect("ACP stdout is piped");
         let stdin = child.stdin().take().expect("ACP stdin is piped");
         let mut stderr = child.stderr().take().expect("ACP stderr is piped");

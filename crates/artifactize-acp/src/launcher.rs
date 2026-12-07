@@ -366,7 +366,6 @@ impl Launcher {
     ) -> Result<Self, LaunchError> {
         #[cfg(test)]
         PLANS.set(PLANS.get() + 1);
-        let phase = platform::e2e_trace::Phase::begin("launch plan");
         let worktree = sources.workspace.as_deref();
         let resolution = crate::workspace::isolated_probe("artifactize-resolve-", worktree)
             .map_err(|error| format!("Cannot create executable resolution tempdir: {error}."))?;
@@ -381,12 +380,10 @@ impl Launcher {
         {
             sources.check_explicit_operands(value)?;
         }
-        phase.mark("sources selected");
         if let Some(search) = platform::environment::lookup(env, "PATH") {
             sources.check_search_path(search)?;
         }
-        phase.mark("PATH checked");
-        let plan = Self::open(
+        Self::open(
             spec,
             (declared, command),
             arguments,
@@ -394,13 +391,7 @@ impl Launcher {
             sources,
             env,
             stage.then_some(worktree.unwrap_or(cwd)),
-        );
-        phase.mark(if plan.is_ok() {
-            "plan ready"
-        } else {
-            "plan refused"
-        });
-        plan
+        )
     }
 
     pub(crate) fn add_stage(
