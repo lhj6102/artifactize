@@ -32,12 +32,31 @@ export async function clickOption(browser: WebdriverIO.Browser, target: Webdrive
       select.dispatchEvent(new MouseEvent(type, { ...common, buttons, detail }));
     mouse("mouseover", 0, 0);
     mouse("mousemove", 0, 0);
-    if (mouse("mousedown", 1, 1)) {
+    // WebDriver is committing an option, not opening the native menu. WebKit can open that
+    // menu even for a synthetic mousedown. Let the page handle the press first, then cancel
+    // the engine's default while keeping the page's own decision to cancel it.
+    const press = new MouseEvent("mousedown", { ...common, buttons: 1, detail: 1 });
+    let allowed = true;
+    function preventMenu(event: MouseEvent) {
+      if (event !== press) return;
+      allowed = !event.defaultPrevented;
+      event.preventDefault();
+    }
+    window.addEventListener("mousedown", preventMenu);
+    try {
+      select.dispatchEvent(press);
+    } finally {
+      window.removeEventListener("mousedown", preventMenu);
+    }
+    if (allowed) {
       select.focus();
-      if (!select.disabled && !option.disabled && !option.closest("optgroup")?.disabled) {
-        // As a user's choice: the selection changes first, and an unchanged one fires nothing.
-        if (!option.selected) {
-          option.selected = true;
+      if (!select.isConnected || option.closest("select") !== select) throw new Error("the option's select changed during the click");
+      if (!select.matches(":disabled") && !option.disabled && !option.closest("optgroup")?.disabled) {
+        // Commit the choice on the single-choice control itself, by index: two options can
+        // share a value. The selection changes before events; an unchanged one fires nothing.
+        const index = option.index;
+        if (select.selectedIndex !== index) {
+          select.selectedIndex = index;
           select.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
           select.dispatchEvent(new Event("change", { bubbles: true }));
         }

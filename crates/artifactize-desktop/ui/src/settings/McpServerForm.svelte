@@ -68,13 +68,7 @@
 
       <label for="mcp-agent">Agent</label>
       <div class="agent">
-        <select
-          id="mcp-agent"
-          class="input narrow"
-          value={agent ?? ""}
-          onchange={(event) => (m.agent = event.currentTarget.value)}
-          {@attach ask}
-        >
+        <select id="mcp-agent" class="input narrow" bind:value={() => agent ?? "", (value) => (m.agent = value)} {@attach ask}>
           {#each s.chatAgents as each (each.id)}
             <option value={each.id}>{each.name}</option>
           {/each}
