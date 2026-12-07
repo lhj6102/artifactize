@@ -586,6 +586,71 @@ async fn human_run_sizes(series: &mut Series) {
     }
 }
 
+async fn human_total_requests_guard(contract: &str) {
+    let mut series = Series::new();
+    for total in HUMAN_RUN_SIZES {
+        let fixture = Fixture::new(total + 1, total, 1);
+        let run = fixture.reserve(&Fixture::selection(0)).await;
+        // Hold H = 1 fixed while growing total saved requests in a separate Run so a scan
+        // across all requests cannot hide inside constant-total H samples.
+        let other = fixture
+            .reserve(&Selection::Artifacts {
+                artifact_ids: (1..=total)
+                    .map(|n| format!("member-{n}").parse().unwrap())
+                    .collect(),
+            })
+            .await;
+        let other = store::read_run(&fixture.state, other.as_str())
+            .await
+            .unwrap();
+        assert_eq!(other.requests.len() + 1, total + 1);
+        drop(other);
+        let request = fixture.deferred_review(&run, 1).await;
+        human_actions(&mut series, &fixture, &request, "Q", total).await;
+    }
+    let mut failures = Vec::new();
+    for line in contract
+        .lines()
+        .filter(|line| line.starts_with('|'))
+        .skip(2)
+    {
+        let [op, metric, axis, kind, bound, tolerance, rule]: [&str; 7] = line
+            .trim_matches('|')
+            .split('|')
+            .map(str::trim)
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        if axis != "H" || kind != "order" {
+            continue;
+        }
+        let points: Vec<_> = series
+            .get(&(op, "Q"))
+            .into_iter()
+            .flatten()
+            .filter_map(|(x, sample)| {
+                sample
+                    .0
+                    .get(metric)
+                    .map(|y| ((*x as f64).ln(), y.max(1.0).ln()))
+            })
+            .collect();
+        assert_eq!(points.len(), HUMAN_RUN_SIZES.len(), "{op}: {metric}");
+        let bound: f64 = bound.parse().unwrap();
+        let tolerance: f64 = tolerance.parse().unwrap();
+        let value = slope(&points);
+        eprintln!(
+            "{op}: {metric} vs Q (total requests): order {value:.3}, bound {bound:.3} ± {tolerance:.3}, samples {points:?}"
+        );
+        if value > bound + tolerance {
+            failures.push(format!(
+                "{op}: {metric} vs total requests {value:.3} violates {rule}"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 async fn cold_requests(series: &mut Series) {
     let selection = Fixture::selection(1);
     for workspace in WORKSPACE_SIZES {
@@ -1171,6 +1236,7 @@ fn check(contract: &str, series: &Series) -> Vec<String> {
 #[ignore = "performance Runtime eval runs this benchmark on its own"]
 fn synthetic_performance_contract() {
     let mut series = Series::new();
+    let table = contract();
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -1183,6 +1249,7 @@ fn synthetic_performance_contract() {
             repeat_admission(&mut series).await;
             review_reads(&mut series).await;
             human_run_sizes(&mut series).await;
+            human_total_requests_guard(&table).await;
         });
 
     // The earlier runtime has shut down. The retention trials need a stable worker
@@ -1197,6 +1264,6 @@ fn synthetic_performance_contract() {
         .unwrap()
         .block_on(repeated_actions(&mut series));
 
-    let failures = check(&contract(), &series);
+    let failures = check(&table, &series);
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

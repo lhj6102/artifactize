@@ -1,5 +1,9 @@
 use super::*;
-use std::fs;
+use std::{collections::BTreeMap, ffi::OsString, fs};
+
+fn offline_env() -> BTreeMap<OsString, OsString> {
+    BTreeMap::from([(OsString::from("ARTIFACTIZE_REMOTE"), OsString::from("off"))])
+}
 
 /// `(name, plan)` of every Artifact of `current`.
 fn plans(current: &Current) -> Vec<(String, Plan)> {
@@ -52,13 +56,15 @@ async fn declarations_draw_the_graph_before_an_explicit_status_check() {
     assert_eq!(edges(&first), [("notes".into(), "app".into())]);
 
     let mut counts = Vec::new();
-    let current = scan_scope(
+    let offline = offline_env();
+    let current = scan_scope_in(
         repo.path(),
         state.path(),
         &Selection::All,
         None,
         CancellationToken::new(),
         |left| counts.push(left),
+        Some(&offline),
     )
     .await
     .unwrap();
@@ -113,13 +119,15 @@ async fn a_whole_holds_its_parts_without_edges_to_them_and_does_what_they_do() {
         )
         .unwrap();
     }
-    let current = scan_scope(
+    let offline = offline_env();
+    let current = scan_scope_in(
         repo.path(),
         state.path(),
         &Selection::All,
         None,
         CancellationToken::new(),
         |_| {},
+        Some(&offline),
     )
     .await
     .unwrap();

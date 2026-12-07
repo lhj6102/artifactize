@@ -50,6 +50,10 @@ async fn queued_requests_reach_their_verdicts_while_control_reads_fail() {
     let receipts = Receipts::open(&state, &repo).await.unwrap();
     let mut changes = crate::changes::Subscription::new(&state).await;
     let mut failed = 0_u32;
+    let offline = std::sync::Arc::new(std::collections::BTreeMap::from([(
+        std::ffi::OsString::from("ARTIFACTIZE_REMOTE"),
+        std::ffi::OsString::from("off"),
+    )]));
     let watched = execute_watched(
         &id,
         run,
@@ -63,6 +67,7 @@ async fn queued_requests_reach_their_verdicts_while_control_reads_fail() {
                 changes.next_reconciled().await;
             },
         ),
+        Some(offline),
     )
     .await;
     changes.close().await.unwrap();

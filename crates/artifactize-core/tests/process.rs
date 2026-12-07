@@ -131,6 +131,7 @@ async fn dropping_the_caller_during_registration_does_not_release_the_gate() {
     let scratch = Scratch::new();
     let mut command = command(&support::os::steps(), &["touch", "started"]);
     command.cwd = scratch.0.clone();
+    command.timeout = Duration::from_secs(60);
     let (registered, child) = oneshot::channel::<ChildIdentity>();
     let cancellation = CancellationToken::new();
     let work = process::run(command, cancellation.clone(), |child| async move {

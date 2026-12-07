@@ -176,7 +176,14 @@ async fn execute_admitted(
     let changed = async || {
         changes.next_reconciled().await;
     };
-    execute_watched(id, run, receipts, until_cancelling(cancelling, changed)).await
+    execute_watched(
+        id,
+        run,
+        receipts,
+        until_cancelling(cancelling, changed),
+        None,
+    )
+    .await
 }
 
 /// Return once the Run's control asks for cancellation. A read that fails, such as one that
@@ -215,6 +222,9 @@ async fn execute_watched(
     run: store::Run,
     receipts: &Receipts,
     cancelled: impl std::future::Future<Output = ()>,
+    caller_env: Option<
+        std::sync::Arc<std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>>,
+    >,
 ) -> Result<(), String> {
     let cancellation = CancellationToken::new();
     if run
@@ -225,7 +235,8 @@ async fn execute_watched(
         cancellation.cancel();
     }
     tokio::pin!(cancelled);
-    let execution = crate::project::verify::execute(run, receipts, cancellation.clone());
+    let execution =
+        crate::project::verify::execute_in(run, receipts, cancellation.clone(), caller_env, None);
     tokio::pin!(execution);
     let result = tokio::select! {
         result = &mut execution => result,

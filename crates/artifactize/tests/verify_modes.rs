@@ -761,12 +761,17 @@ async fn c2_cancelling_a_run_ends_its_deferred_signoff_without_failing_joined_fo
     let answer =
         artifactize_core::human::Submission::new(artifactize_core::runtime::Verdict::Green, vec![])
             .unwrap();
-    artifactize_core::human::submit_and_publish(
+    let offline = std::collections::BTreeMap::from([(
+        std::ffi::OsString::from("ARTIFACTIZE_REMOTE"),
+        std::ffi::OsString::from("off"),
+    )]);
+    artifactize_core::human::submit_and_publish_in(
         &fixture.state,
         &follower_request_id,
         &reviewer,
         &answer,
         tokio_util::sync::CancellationToken::new(),
+        Some(&offline),
     )
     .await
     .unwrap();

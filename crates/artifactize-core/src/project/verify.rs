@@ -329,14 +329,6 @@ impl From<&str> for Error {
 }
 
 /// Execute exactly the admitted Run. Never reserve a second Run or substitute changed declarations.
-pub(crate) async fn execute(
-    run: Run,
-    receipts: &Receipts,
-    cancellation: CancellationToken,
-) -> Result<(), Error> {
-    execute_in(run, receipts, cancellation, None, None).await
-}
-
 pub(crate) async fn execute_in(
     mut run: Run,
     receipts: &Receipts,
