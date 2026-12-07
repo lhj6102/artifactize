@@ -89,15 +89,11 @@ impl Images {
 
     #[cfg(not(target_os = "linux"))]
     pub fn stage(&mut self, source: &mut File) -> io::Result<Image> {
-        use std::os::unix::fs::PermissionsExt;
-        // Remove owner-write permission before opening the image for exec.
-        const OWNER_READ_EXECUTE: u32 = 0o500;
         let path = self.directory.path().join(format!("image-{}", self.count));
         self.count += 1;
-        let mut target = super::create_private_file(&path)?;
+        let mut target = crate::platform::private::macos::create_executable_image(&path)?;
         source.seek(SeekFrom::Start(0))?;
         io::copy(source, &mut target)?;
-        target.set_permissions(std::fs::Permissions::from_mode(OWNER_READ_EXECUTE))?;
         drop(target);
         Image::new(super::open_executable(&path)?, path)
     }
@@ -174,6 +170,7 @@ impl ImagePath {
         let actual = statat(CWD, self.path.as_c_str(), flags)?;
         if expected.st_dev == actual.st_dev
             && expected.st_ino == actual.st_ino
+            && expected.st_mode == actual.st_mode
             && expected.st_size == actual.st_size
             && expected.st_mtime == actual.st_mtime
             && expected.st_mtime_nsec == actual.st_mtime_nsec
@@ -190,6 +187,26 @@ impl ImagePath {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Linux uses anonymous sealed memory rather than publishing a staged filename.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn staged_image_has_no_write_permission_even_before_the_creator_fills_it() {
+        use std::{io::Write, os::unix::fs::PermissionsExt};
+        let fixture = tempfile::tempdir().unwrap();
+        let path = fixture.path().join("native-image");
+        let mut creator = crate::platform::private::macos::create_executable_image(&path).unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o500
+        );
+        if rustix::process::geteuid().as_raw() != 0 {
+            let opened = std::fs::OpenOptions::new().write(true).open(&path);
+            assert_eq!(opened.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        }
+        creator.write_all(b"staged fixture bytes").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"staged fixture bytes");
+    }
 
     #[test]
     fn a_checked_image_does_not_rebase_its_binding_after_verification() {

@@ -1,6 +1,6 @@
 use super::super::private::file_identity;
 #[cfg(not(target_os = "linux"))]
-use super::super::private::{create_private_file, private_tempdir_in};
+use super::super::private::private_tempdir_in;
 use super::{Executable, ImageKind, Launch, Prepared, ResolvedCommand};
 use std::{
     ffi::OsStr,
