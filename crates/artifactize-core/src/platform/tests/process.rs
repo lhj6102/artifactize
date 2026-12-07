@@ -187,73 +187,39 @@ pub(crate) fn pipe_grace_armed() {
 }
 
 /// The process a `leave` step starts outside the run's session, known by the process id the step
-/// records in this file. The test owns it from before the run starts: it is killed when the
-/// test ends, whatever failed in between, and gone before the test's temporary directory is.
+/// Owns the Unix domain socket handshake with any escaped `setsid` descendant: unlinks the
+/// socket path so late connectors fail immediately, then shuts down write and waits for EOF
+/// (child fd closure / exit) on every connected peer before the temporary directory drops.
 #[cfg(unix)]
 struct Left {
-    record: std::path::PathBuf,
-    release: std::path::PathBuf,
-    armed: bool,
-    identity: std::sync::Arc<std::sync::Mutex<Option<(u32, u64)>>>,
+    path: std::path::PathBuf,
+    listener: std::os::unix::net::UnixListener,
 }
 
 #[cfg(unix)]
 impl Left {
-    fn new(record: std::path::PathBuf, release: std::path::PathBuf) -> Self {
-        Self {
-            record,
-            release,
-            armed: true,
-            identity: std::sync::Arc::new(std::sync::Mutex::new(None)),
-        }
+    fn bind(path: std::path::PathBuf) -> Self {
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        Self { path, listener }
     }
-
-    #[cfg(target_os = "linux")]
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-#[cfg(unix)]
-fn parse_recorded_process(text: &str) -> Option<(u32, Option<u64>)> {
-    let mut parts = text.split_whitespace();
-    let pid = parts.next()?.parse().ok()?;
-    let start_time = parts.next().and_then(|value| value.parse().ok());
-    Some((pid, start_time))
 }
 
 #[cfg(unix)]
 impl Drop for Left {
     fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-        // Release the waiting child first so even an early unwind without a recorded birth
-        // identity never kills an unrelated PID or leaves the child stranded.
-        let _ = std::fs::write(&self.release, "go");
-        let target = self
-            .identity
-            .lock()
-            .unwrap()
-            .map(|(pid, start)| (pid, Some(start)))
-            .or_else(|| {
-                std::fs::read_to_string(&self.record)
-                    .ok()
-                    .and_then(|record| parse_recorded_process(&record))
-            });
-        // Without a verified birth identity, never risk signaling an unrelated recycled PID.
-        let Some((pid, Some(start_time))) = target else {
-            return;
-        };
-        if !crate::test_os::same_process_running(pid, start_time) {
-            return;
-        }
-        crate::test_os::kill(pid);
-        // Its new parent reaps it; a panic here would abort an unwinding test, so the wait
-        // only stops at the watchdog.
-        let killed = std::time::Instant::now();
-        while crate::test_os::same_process_running(pid, start_time) && killed.elapsed() < WATCHDOG {
-            std::thread::sleep(Duration::from_millis(10));
+        let _ = std::fs::remove_file(&self.path);
+        while let Ok((mut stream, _)) = self.listener.accept() {
+            let _ = stream.set_nonblocking(false);
+            let _ = stream.set_read_timeout(Some(WATCHDOG));
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+            let mut buf = [0u8; 1];
+            // Kernel delivers EOF (0 bytes) only once the escaped child closes its fd / exits.
+            while let Ok(read) = std::io::Read::read(&mut stream, &mut buf) {
+                if read == 0 {
+                    break;
+                }
+            }
         }
     }
 }
@@ -264,19 +230,12 @@ impl Drop for Left {
 #[tokio::test(start_paused = true)]
 async fn output_of_a_descendant_that_leaves_the_session_is_collected() {
     let scratch = crate::test_os::tempdir();
-    let record = scratch.path().join("left");
-    let release = scratch.path().join("release");
+    let sock = scratch.path().join("s");
     // Declared after `scratch`, so it is dropped first.
-    let mut left = Left::new(record.clone(), release.clone());
+    let _left = Left::bind(sock.clone());
     let command = Command {
         program: crate::test_os::steps().into(),
-        args: vec![
-            "print".into(),
-            "done".into(),
-            "leave".into(),
-            record.into(),
-            release.into(),
-        ],
+        args: vec!["print".into(), "done".into(), "leave".into(), sock.into()],
         cwd: scratch.path().to_owned(),
         env: BTreeMap::from([("PATH".into(), crate::test_os::path())]),
         timeout: WATCHDOG,
@@ -289,8 +248,6 @@ async fn output_of_a_descendant_that_leaves_the_session_is_collected() {
         PIPE_GRACE_ARMED.set(Some(armed));
         grace_armed
     };
-    #[cfg(target_os = "macos")]
-    let macos_capture = (left.record.clone(), std::sync::Arc::clone(&left.identity));
     let cancellation = CancellationToken::new();
     let work = process::run(command, cancellation.clone(), |_| async { Ok(()) });
     crate::test_os::scoped(cancellation, work, async move |running| {
@@ -324,13 +281,6 @@ async fn output_of_a_descendant_that_leaves_the_session_is_collected() {
                 }
             })
             .await;
-            if let Some((pid, _)) = std::fs::read_to_string(&macos_capture.0)
-                .ok()
-                .and_then(|record| parse_recorded_process(&record))
-                && let Some(start) = crate::test_os::observed_start_time(pid)
-            {
-                *macos_capture.1.lock().unwrap() = Some((pid, start));
-            }
             tokio::time::advance(process::OUTPUT_CLOSE_GRACE).await;
             let result = running.await.unwrap();
             use crate::tools::human::log::Stream::{Stderr, Stdout};
@@ -349,6 +299,4 @@ async fn output_of_a_descendant_that_leaves_the_session_is_collected() {
         }
     })
     .await;
-    #[cfg(target_os = "linux")]
-    left.disarm();
 }

@@ -664,8 +664,8 @@ pub fn waiting_program(directory: &Path) -> String {
 /// `hold FILE` starts a child that blocks until it is killed, appends the child's process id
 /// and waits for it, `spawn FILE` starts such a child, appends its process id and goes on
 /// without waiting, `start` starts such a child, prints its process id and goes on without
-/// waiting, `leave FILE RELEASE` (Unix only) starts such a child in a session of its own that
-/// waits for RELEASE while keeping this program's stdout and stderr, appends its process id and goes on, `child` runs the remaining steps in a child process and waits for it, `block`
+/// waiting, `leave SOCK` (Unix only) starts such a child in a session of its own that
+/// keeps this program's stdout and stderr and blocks on SOCK until EOF, `child` runs the remaining steps in a child process and waits for it, `block`
 /// blocks until it is killed, `fill COUNT BYTE ECOUNT EBYTE` writes COUNT copies of the byte
 /// BYTE to stdout and ECOUNT of EBYTE to stderr at the same time, `cwd` prints the working
 /// directory as portable path text, `ignore-term` ignores SIGTERM and `terminate` ends the
@@ -787,29 +787,26 @@ fn run(steps: Vec<String>) {
             "leave" => {
                 use std::os::unix::process::CommandExt;
                 unsafe extern "C" { fn setsid() -> i32; }
-                let path = next(&mut steps);
-                let release = next(&mut steps);
+                let sock = next(&mut steps);
                 let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-                command.args(["wait", &release]);
+                command.args(["hold-sock", &sock]);
                 // SAFETY: the child calls only async-signal-safe setsid before exec.
                 unsafe { command.pre_exec(|| {
                     if setsid() < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
                 }); }
-                let child = UnrecordedChild(Some(command.spawn().unwrap()));
-                #[cfg(target_os = "linux")]
-                {
-                    // After the parenthesized comm field, index 0 is stat field 3; birth time is field 22.
-                    let stat = std::fs::read_to_string(format!("/proc/{}/stat", child.id())).unwrap();
-                    let start = stat
-                        .rsplit_once(')')
-                        .and_then(|(_, fields)| fields.split_whitespace().nth(19))
-                        .expect("linux process start time");
-                    line(&path, &format!("{} {start}", child.id()));
-                    child.release();
-                }
-                #[cfg(not(target_os = "linux"))]
-                {
-                    child.record(&path);
+                // Wait-on-EOF on `sock` guarantees self-exit once `Left::drop` closes the peer.
+                let _child = command.spawn().unwrap();
+            }
+            #[cfg(unix)]
+            "hold-sock" => {
+                let sock = next(&mut steps);
+                if let Ok(mut stream) = std::os::unix::net::UnixStream::connect(&sock) {
+                    let mut buf = [0u8; 1];
+                    while let Ok(read) = std::io::Read::read(&mut stream, &mut buf) {
+                        if read == 0 {
+                            break;
+                        }
+                    }
                 }
             }
             "start-marked" => {

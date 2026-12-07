@@ -491,6 +491,7 @@ fn wait_for(child: RunChild) -> Output {
 #[test]
 fn explicit_cancel_cleans_the_group_persists_cancelled_and_does_not_hold_a_writer_lock() {
     let fixture = Fixture::new();
+    let mut processes = owned_run::Processes::protect(&fixture._root);
     let marker = fixture._root.path().join("started");
     fixture.runtime(
         &support::os::steps(),
@@ -505,15 +506,19 @@ fn explicit_cancel_cleans_the_group_persists_cancelled_and_does_not_hold_a_write
     // A created marker may still be empty, and child registration is saved separately.
     // Observe both exact states before asserting writer availability or cancelling.
     support::os::wait_until(Duration::from_secs(5), || {
-        let marker_ready = support::declaration::read_text(&marker)
+        if let Some(pid) = support::declaration::read_text(&marker)
             .ok()
-            .is_some_and(|contents| contents.trim().parse::<std::num::NonZeroU32>().is_ok());
-        marker_ready
-            && child
+            .and_then(|contents| contents.trim().parse::<std::num::NonZeroU32>().ok())
+        {
+            processes.own(pid.get());
+            child
                 .saved()
                 .requests
                 .iter()
                 .any(|request| request.child.is_some())
+        } else {
+            false
+        }
     });
     // Acquiring a writer is the explicit probe under test, not the observation interface.
     let writer = Connection::open(fixture.state.join(artifactize_core::store::DATABASE)).unwrap();
