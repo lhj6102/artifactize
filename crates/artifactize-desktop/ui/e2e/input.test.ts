@@ -5,20 +5,24 @@ import { JSDOM } from "jsdom";
 import { clickOption, dispatchInput, tab } from "./input.ts";
 
 test("option clicks choose as a user does, once, and never change disabled or already-selected choices", async () => {
-  for (const state of ["fresh", "selected", "disabled", "prevented", "click-prevented", "covered", "offscreen"] as const) {
-    const page = new JSDOM('<select><option value="0" selected>stable</option><option value="1">preview</option></select>', { runScripts: "outside-only" });
+  for (const state of ["fresh", "same-value", "selected", "disabled", "disabled-group", "prevented", "click-prevented", "covered", "offscreen"] as const) {
+    const page = new JSDOM('<select><option value="0" selected>stable</option><optgroup label="Other"><option value="1">preview</option></optgroup></select>', { runScripts: "outside-only" });
     try {
       const select = page.window.document.querySelector("select")!;
       select.getBoundingClientRect = () => new page.window.DOMRect(state === "offscreen" ? -100 : 0, 0, 80, 20);
       page.window.document.elementFromPoint = () => state === "covered" ? page.window.document.body : select;
       const option = select.options[1];
+      if (state === "same-value") option.value = "0";
       if (state === "selected") option.selected = true;
       if (state === "disabled") select.disabled = true;
+      if (state === "disabled-group") select.querySelector("optgroup")!.disabled = true;
       if (state === "prevented") select.addEventListener("mousedown", (event) => event.preventDefault());
       if (state === "click-prevented") select.addEventListener("click", (event) => event.preventDefault());
       const events: string[] = [];
+      const presses: Event[] = [];
+      select.addEventListener("mousedown", (event) => presses.push(event));
       for (const kind of ["mousedown", "input", "change", "mouseup", "click"]) {
-        select.addEventListener(kind, () => events.push(`${kind}:${select.value}`));
+        select.addEventListener(kind, () => events.push(`${kind}:${select.selectedIndex}`));
       }
       const target = { waitForExist: async () => {} } as unknown as WebdriverIO.Element;
       const browser = { execute: async (action: (...args: unknown[]) => unknown) => {
@@ -32,12 +36,14 @@ test("option clicks choose as a user does, once, and never change disabled or al
         continue;
       }
       await clickOption(browser, target);
-      const changed = state === "fresh" || state === "click-prevented";
-      const initial = state === "selected" ? "1" : "0";
+      assert.equal(presses.length, 1);
+      assert.equal(presses[0].defaultPrevented, true, "the press cannot also open the native menu");
+      const changed = state === "fresh" || state === "same-value" || state === "click-prevented";
+      const initial = state === "selected" ? 1 : 0;
       // As a user's choice: the selection changes before input and change; an unchanged one fires neither.
       assert.deepEqual(events, changed ? ["mousedown:0", "input:1", "change:1", "mouseup:1", "click:1"]
         : ["mousedown", "mouseup", "click"].map((kind) => `${kind}:${initial}`));
-      assert.equal(select.value, changed ? "1" : initial);
+      assert.equal(select.selectedIndex, changed ? 1 : initial);
     } finally { page.window.close(); }
   }
 });

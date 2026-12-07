@@ -3,7 +3,7 @@
   // that leaves plan mode (ACP `switch_mode`) is a plan card instead (J-CHAT-PLAN, D-CHAT-22):
   // the plan the agent shows, the session's latest plan steps, an estimate of the Artifacts it
   // touches, and Accept · Revise… · Reject, each answering with one of the agent's own options.
-  import type { ChatPermissionOption, ChatPlanStep } from "../ipc/client";
+  import type { ChatPermissionOption, ChatPlanStep, ChatToolKind } from "../ipc/client";
   import { getAppState } from "../shell/app.svelte";
   import Icon from "../shell/Icon.svelte";
   import { composing } from "../shell/keys";
@@ -19,6 +19,15 @@
     /** The session's latest plan steps when it was asked, for a plan card. */
     steps?: ChatPlanStep[];
   } = $props();
+
+  const KIND_LABELS: Record<ChatToolKind, string> = {
+    read: "Read",
+    edit: "Edit",
+    command: "Command",
+    verify: "Verify",
+    switchMode: "Switch mode",
+    other: "Other",
+  };
 
   const { chat } = getAppState();
   const plan = $derived(isPlan(permission));
@@ -56,7 +65,7 @@
 {/snippet}
 
 {#snippet shownCall()}
-  {#if permission.summary}<p class="perm-summary mono">{permission.summary}</p>{/if}
+  <p class="perm-summary">{KIND_LABELS[permission.toolKind]}{#if permission.summary} · <span class="mono">{permission.summary}</span>{/if}</p>
   {#if permission.detail}<pre class="perm-detail">{permission.detail}</pre>{/if}
   {#if permission.content.length > 0}
     <!-- The tool call the request is about, as the agent shows it (D-CHAT-13). -->

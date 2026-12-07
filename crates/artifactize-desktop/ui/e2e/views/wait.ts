@@ -51,8 +51,9 @@ export async function chooseOption(browser: WebdriverIO.Browser, select: string,
   const choice = await browser.$(select).$(`./option[normalize-space(.)=${literal}]`).getElement();
   await choice.waitForExist({ timeoutMsg: `${select} offers ${option}` });
   await clickOption(browser, choice);
-  await holds(browser, () => browser.execute((field, wanted) => {
-    const chosen = document.querySelector<HTMLSelectElement>(field)?.selectedOptions[0];
-    return chosen?.text.trim() === wanted;
-  }, select, option), `${option} chosen`);
+  await until(browser, () => browser.execute((field) => {
+    const control = document.querySelector<HTMLSelectElement>(field);
+    const chosen = control?.options[control.selectedIndex];
+    return chosen?.text.trim() ?? null;
+  }, select), (chosen) => chosen === option, `${option} chosen in ${select}`);
 }
