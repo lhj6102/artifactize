@@ -1689,7 +1689,6 @@ impl Chat {
         selection: Option<ChatTarget>,
         cancel: &CancellationToken,
     ) -> Result<Prepared, SendError> {
-        let phase = artifactize_acp::platform::e2e_trace::Phase::begin("prepare turn");
         let warming = self
             .active
             .state
@@ -1866,7 +1865,6 @@ impl Chat {
                     }
                 };
 
-                phase.mark("target and launch checked");
                 let (plugins, mcp) = self.project_mcp(&session.worktree, session.repository.as_ref()).await.map_err(SendError::Failed)?;
                 let mcp_secrets = mcp.secrets();
                 // Global provider keys were checked at admission. A verified ACP launch also
@@ -1933,7 +1931,6 @@ impl Chat {
                 let prompt = rig_core::message::Message::user(text.clone());
                 recorder.message(1, &prompt, false);
                 recorder.check_saved()?;
-                phase.mark("message made durable");
                 session.updated_at = crate::broker::now();
                 session.activity = Some(Activity {
                     outcome: Outcome::Running,

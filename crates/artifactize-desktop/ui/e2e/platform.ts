@@ -613,9 +613,6 @@ function chatDaemons(root: NativePath): number[] {
   });
 }
 
-/** The fixture can request a trace only where daemon teardown delivers a graceful interrupt. */
-export const canFlushAcpTrace = !WINDOWS;
-
 /** Stop the Chat daemons of the fixture `root` as a person's interrupt does, which lets them
  * end their turns and plugins; one that does not end in time is killed. */
 export async function stopChatDaemons(root: NativePath, timeout = 10000): Promise<void> {

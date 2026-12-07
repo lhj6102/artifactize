@@ -366,7 +366,6 @@ impl Launcher {
     ) -> Result<Self, LaunchError> {
         #[cfg(test)]
         PLANS.set(PLANS.get() + 1);
-        let phase = platform::e2e_trace::Phase::begin("launch plan");
         let worktree = sources.workspace.as_deref();
         let resolution = crate::workspace::isolated_probe("artifactize-resolve-", worktree)
             .map_err(|error| format!("Cannot create executable resolution tempdir: {error}."))?;
@@ -381,12 +380,10 @@ impl Launcher {
         {
             sources.check_explicit_operands(value)?;
         }
-        phase.mark("sources selected");
         if let Some(search) = platform::environment::lookup(env, "PATH") {
             sources.check_search_path(search)?;
         }
-        phase.mark("PATH checked");
-        let plan = Self::open(
+        Self::open(
             spec,
             (declared, command),
             arguments,
@@ -394,13 +391,7 @@ impl Launcher {
             sources,
             env,
             stage.then_some(worktree.unwrap_or(cwd)),
-        );
-        phase.mark(if plan.is_ok() {
-            "plan ready"
-        } else {
-            "plan refused"
-        });
-        plan
+        )
     }
 
     pub(crate) fn add_stage(
@@ -475,7 +466,7 @@ impl Launcher {
             if platform::image::unresolved_runner(&command, args) {
                 return Err(UNSUPPORTED.into());
             }
-            let executable = platform::runtime_inputs::snapshot(&command, image)?;
+            let executable = platform::runtime_inputs::snapshot(&command, image, stage.is_some())?;
             // Catalog presets name the provider's direct CLI; other native entries must
             // name an independently pinned native artifact. Do not bless an arbitrary
             // launcher merely because it does not match one of the recognized wrappers.
@@ -603,7 +594,7 @@ impl Script<'_> {
         if !platform::image::native(&mut image).map_err(|error| error.to_string())? {
             return Err(UNSUPPORTED.into());
         }
-        let executable = platform::runtime_inputs::snapshot(&runtime_path, image)?;
+        let executable = platform::runtime_inputs::snapshot(&runtime_path, image, stage.is_some())?;
         let draft = stage.map(platform::script_stage::Draft::new).transpose()?;
         let mut snapshot = Snapshot::new(draft, sources);
         snapshot.field(b"acp-script-launch-v3");

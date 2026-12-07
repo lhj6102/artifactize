@@ -172,10 +172,8 @@ impl Connection {
         cwd: &Path,
         mcp_servers: &[McpServer],
     ) -> Result<ReplayedSession, Problem> {
-        let phase = crate::platform::e2e_trace::Phase::begin("session open");
         self.outbound.require_cwd(cwd)?;
         let mcp_servers = self.checked_mcp_servers(cwd, mcp_servers).await?;
-        phase.mark("MCP inputs checked");
         let mut params = serde_json::to_value(LoadSessionParams {
             session_id: session,
             cwd,
@@ -232,7 +230,6 @@ impl Connection {
                                 .meta
                                 .and_then(|meta| meta.artifactize)
                                 .is_some_and(|meta| meta.replay_truncated);
-                        phase.mark("session open replied");
                         let opened = self.received_session(RawSession {
                             session_id: raw.session_id.unwrap_or_else(|| session.to_owned()),
                             config_options: raw.config_options,

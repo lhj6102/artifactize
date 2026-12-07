@@ -333,7 +333,6 @@ async fn spawn_isolated_with<T, F>(
 where
     F: Future<Output = io::Result<T>>,
 {
-    let phase = platform::e2e_trace::Phase::begin("isolated spawn");
     let spec = spec.clone();
     let (launch_args, version_args) = match arguments {
         Arguments::Launch(args) => (args.to_vec(), None),
@@ -363,16 +362,12 @@ where
         ))
     })
     .await??;
-    phase.mark("plan staged");
     args.extend_from_slice(session_args);
     let script = stage.as_ref();
-    let at_gate = &phase;
     let registered = |admission| async move {
-        at_gate.mark("held before exec");
         if let Some(script) = script {
             Stage::verify_async(script).await?;
         }
-        at_gate.mark("stage checked");
         before_admit(admission).await
     };
     let (child, binding) = Launch {
@@ -384,7 +379,6 @@ where
     }
     .spawn_native_registered(console, registered)
     .await?;
-    phase.mark("spawn returned");
     Ok((
         IsolatedChild {
             child,

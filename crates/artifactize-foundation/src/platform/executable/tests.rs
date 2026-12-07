@@ -367,18 +367,82 @@ async fn verified_launch_refuses_a_mismatched_working_directory_handle() {
 }
 
 #[test]
-fn executable_inspection_returns_the_hashed_bytes_and_refuses_a_short_limit() {
-    let root = tempfile::tempdir().unwrap();
-    let path = root.path().join("image");
-    std::fs::write(&path, b"abc").unwrap();
-    let open = || open_executable(&path).unwrap();
-    let (image, bytes) = Executable::inspect(&path, open(), 3).unwrap();
-    assert_eq!(bytes, b"abc");
+fn executable_inspection_reads_the_observed_prefix_and_unobserved_body_once() {
+    #[derive(Default)]
+    struct Source {
+        read: usize,
+    }
+    impl Read for Source {
+        fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+            let n = (&b"abc"[self.read..]).read(output)?;
+            self.read += n;
+            Ok(n)
+        }
+    }
+    let mut source = Source::default();
+    let (digest, prefix) = inspect_digest(&mut source, 3, |stream| {
+        let mut prefix = [0];
+        stream.read_exact(&mut prefix)?;
+        Ok(prefix)
+    })
+    .unwrap();
+    assert_eq!(prefix, [b'a']);
+    assert_eq!(source.read, 3);
     assert_eq!(
-        image.sha256(),
-        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        digest.as_slice(),
+        &[
+            0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae,
+            0x22, 0x23, 0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61,
+            0xf2, 0x00, 0x15, 0xad,
+        ]
     );
-    assert!(
-        matches!(Executable::inspect(&path, open(), 2), Err(error) if error.kind() == io::ErrorKind::InvalidData)
+
+    let mut oversized = Source::default();
+    let problem = inspect_digest(&mut oversized, 1, |_| Ok(())).unwrap_err();
+    assert_eq!(problem.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(oversized.read, 2, "one sentinel byte beyond the limit");
+}
+
+// Darwin can create a read-only stage during inspection and hand that single image to exec.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn an_inspected_native_image_reaches_admission_without_a_second_stage() {
+    let fixture = Fixture::new();
+    let path = fixture.native_image();
+    // Ample room for this crate's native test binary, while keeping a proof bound.
+    const IMAGE_LIMIT: u64 = 512 * 1024 * 1024;
+    let inspect = || {
+        Executable::inspect_for_spawn(
+            &path,
+            open_executable(&path).unwrap(),
+            IMAGE_LIMIT,
+            |stream| {
+                let mut magic = [0; 4];
+                stream.read_exact(&mut magic)?;
+                Ok(magic)
+            },
+        )
+        .unwrap()
+    };
+    let (image, magic) = inspect();
+    assert_ne!(magic, [0; 4]);
+    let stage = image.staged.as_ref().unwrap().path().to_owned();
+    let (other, _) = inspect();
+    assert_ne!(other.staged.as_ref().unwrap().path(), stage);
+    assert_eq!(other.sha256(), image.sha256());
+    drop(other);
+    assert_eq!(
+        std::fs::read_dir(stage.parent().unwrap()).unwrap().count(),
+        1
     );
+    let (child, ()) = fixture
+        .launch(image, &fixture.args)
+        .spawn_native_registered(Console::Inherit, async |admission| {
+            assert_eq!(admission.image, stage);
+            assert_eq!(std::fs::read_dir(stage.parent().unwrap())?.count(), 1);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_child(child, "verified child executed").await;
 }

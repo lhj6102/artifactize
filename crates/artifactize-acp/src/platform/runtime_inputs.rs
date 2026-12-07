@@ -14,7 +14,7 @@ use std::io::Read;
 
 #[cfg(target_os = "linux")]
 mod linux;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 mod macos;
 
 /// Allow large native provider CLIs, but bound untrusted native image metadata reads.
@@ -228,17 +228,21 @@ pub(crate) fn native(path: &Path, expected: &str) -> io::Result<()> {
     linux::check(path, expected)
 }
 
-/// Read, validate and pin a native runtime. Darwin parses dependencies from the very bytes
-/// hashed into the launch proof, rather than reading the image a second time.
+/// Darwin reads only bounded Mach-O declarations while streaming the image digest.
+/// If this plan launches a child, the proof is taken directly from its one private stage.
 #[cfg(target_os = "macos")]
-pub(crate) fn snapshot(path: &Path, file: File) -> io::Result<Executable> {
-    let (executable, bytes) = Executable::inspect(path, file, IMAGE_BYTES)?;
-    macos::check(&bytes)?;
+pub(crate) fn snapshot(path: &Path, file: File, stage: bool) -> io::Result<Executable> {
+    let observe = |stream: &mut dyn std::io::Read| macos::inspect(stream, macos::check_path);
+    let (executable, ()) = if stage {
+        Executable::inspect_for_spawn(path, file, IMAGE_BYTES, observe)?
+    } else {
+        Executable::inspect(path, file, IMAGE_BYTES, observe)?
+    };
     Ok(executable)
 }
 
 #[cfg(not(target_os = "macos"))]
-pub(crate) fn snapshot(path: &Path, file: File) -> io::Result<Executable> {
+pub(crate) fn snapshot(path: &Path, file: File, _stage: bool) -> io::Result<Executable> {
     let executable = Executable::from_file(path, file)?;
     native(path, &executable.sha256())?;
     Ok(executable)

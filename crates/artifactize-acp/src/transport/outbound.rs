@@ -95,26 +95,9 @@ impl<W: AsyncWrite + Unpin> Outbound<W> {
         write_timeout: Duration,
         before_write: impl FnOnce() -> Result<(), Problem>,
     ) -> Result<(), Problem> {
-        let phase = crate::platform::e2e_trace::Phase::begin(match value["method"].as_str() {
-            Some("initialize") => "initialize",
-            Some("session/list") => "session/list",
-            Some("session/load") => "session/load",
-            Some("session/resume") => "session/resume",
-            Some("session/prompt") => "session/prompt",
-            Some("session/set_config_option") => "session/set_config_option",
-            _ => "other ACP traffic",
-        });
         let rechecked = self.recheck(value["method"].as_str(), redactor).await?;
-        phase.mark("authority rechecked");
-        let result = self
-            .send_rechecked(rechecked, value, agent_name, write_timeout, before_write)
-            .await;
-        phase.mark(if result.is_ok() {
-            "frame written"
-        } else {
-            "write failed"
-        });
-        result
+        self.send_rechecked(rechecked, value, agent_name, write_timeout, before_write)
+            .await
     }
 
     /// Revalidate the admitted authority for one frame: `method` is the request's, or `None`
