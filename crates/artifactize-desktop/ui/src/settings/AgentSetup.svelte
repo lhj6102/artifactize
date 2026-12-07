@@ -17,7 +17,8 @@
   /** The state in the header row, as the CLI reports it, and its tone. */
   const header = $derived.by((): { text: string; tone: "ink" | "muted" | "yellow" | "red"; dot: "on" | "off" | "signing" | "error" } | null => {
     if (signing) return { text: "Signing in", tone: "yellow", dot: "signing" };
-    if (!status || !("state" in status)) return null;
+    if (!status) return null;
+    if (!("state" in status)) return { text: "Checking sign-in…", tone: "muted", dot: "off" };
     switch (status.state) {
       case "signedIn":
         return { text: "Signed in", tone: "ink", dot: "on" };

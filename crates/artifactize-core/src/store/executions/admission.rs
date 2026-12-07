@@ -301,27 +301,6 @@ pub(super) fn available(
     Ok(None)
 }
 
-pub(super) async fn open_read_only(
-    state: &std::path::Path,
-) -> Result<Option<tokio_rusqlite::Connection>, String> {
-    let state = crate::workspace::canonical_target(state).map_err(|e| e.to_string())?;
-    store::receipts::check_files(&state)?;
-    if !state
-        .join(store::DATABASE)
-        .try_exists()
-        .map_err(|e| e.to_string())?
-    {
-        return Ok(None);
-    }
-    tokio_rusqlite::Connection::open_with_flags(
-        state.join(store::DATABASE),
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .await
-    .map(Some)
-    .map_err(|e| e.to_string())
-}
-
 /// Read the latest completed record or the live owner of each key without creating or
 /// changing the database.
 impl Receipts {
@@ -439,11 +418,14 @@ impl Receipts {
                     ],
                 )?;
                 let claim = match key {
-                    Some(key) if inserted == 0 => match active_owner(&transaction, key, profile)?
-                        .expect("conflicting active key")
-                    {
-                        ActiveOwner::Running { id, .. } => Claim::Wait(id),
-                        ActiveOwner::WaitingHuman { id, .. } => Claim::WaitHuman(id),
+                    Some(key) if inserted == 0 => match active_owner(&transaction, key, profile)? {
+                        Some(ActiveOwner::Running { id, .. }) => Claim::Wait(id),
+                        Some(ActiveOwner::WaitingHuman { id, .. }) => Claim::WaitHuman(id),
+                        None => {
+                            return Err(Error::Invalid(format!(
+                                "Conflicting active execution for key {key} has an invalid owner."
+                            )));
+                        }
                     },
                     _ => Claim::Owned,
                 };

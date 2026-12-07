@@ -47,9 +47,9 @@ use super::{
     PlanStep, Problem, ToolLink, ToolLocation, ToolStatus, WarmOwner, handoff,
     pool::{Pool, TakeOutcome, WarmChild},
     transport::{
-        FINAL_ANSWER_BYTES, IncomingPermission, OpenedSession, PROMPT_ATTACHMENTS,
-        PROMPT_MEDIA_BYTES, PermissionId, PromptFrame, SessionEvent, StopReason,
-        TURN_DISPLAY_EVENTS, TURN_PERSISTED_BYTES, VerifiedAcpLaunch, bound_text,
+        Connection, FINAL_ANSWER_BYTES, IncomingPermission, McpServer, OpenedSession,
+        PROMPT_ATTACHMENTS, PROMPT_MEDIA_BYTES, PermissionId, PromptFrame, SessionEvent,
+        StopReason, TURN_DISPLAY_EVENTS, TURN_PERSISTED_BYTES, VerifiedAcpLaunch, bound_text,
         check_prompt_attachments, reconcile_non_mode_options, redact_options,
     },
 };
@@ -95,6 +95,7 @@ pub(crate) struct AcpTurnInput<'a> {
     pub plugin_turn: &'a crate::plugins::Turn,
     pub skills: &'a crate::plugins::Skills,
     pub plugins: &'a [artifactize_chat_client::settings::Plugin],
+    pub mcp: &'a crate::store::mcp::SessionMcp,
     pub receipts: &'a Receipts,
     pub owner: &'a Owner,
     pub pool: &'a Arc<Pool>,
@@ -186,15 +187,30 @@ pub(crate) async fn run_turn(input: AcpTurnInput<'_>, recorder: &mut Recorder) -
     let mut load_remote_id: Option<String> = None;
 
     if let Some(warm) = warm_candidate {
-        let same_child_ok = common_load_ok
-            && input.launch.supports_same_child_load()
-            && binding
-                .as_ref()
-                .is_some_and(|b| b.warm_owner == Some(current_warm_owner));
-        if same_child_ok {
-            load_remote_id = binding.as_ref().and_then(|b| b.remote_session_id.clone());
+        if warm.mcp != *input.mcp {
+            // The reader's redaction inventory is fixed at spawn. Do not send new values
+            // over it, or change a prepared session's MCP configuration in place.
+            if warm.prepared.is_none() && common_load_ok {
+                load_remote_id = binding.as_ref().and_then(|b| b.remote_session_id.clone());
+            }
+            let _ = warm.terminate().await;
+        } else if let Some(prepared) = &warm.prepared {
+            if common_load_ok && input.send == 1 && prepared.plugins == input.plugins {
+                child = Some(warm);
+            } else {
+                let _ = warm.terminate().await;
+            }
+        } else {
+            let same_child_ok = common_load_ok
+                && input.launch.supports_same_child_load()
+                && binding
+                    .as_ref()
+                    .is_some_and(|b| b.warm_owner == Some(current_warm_owner));
+            if same_child_ok {
+                load_remote_id = binding.as_ref().and_then(|b| b.remote_session_id.clone());
+            }
+            child = Some(warm);
         }
-        child = Some(warm);
     } else if let Some(b) = &binding {
         match b.warm_owner {
             None if common_load_ok => {
@@ -248,28 +264,34 @@ pub(crate) async fn run_turn(input: AcpTurnInput<'_>, recorder: &mut Recorder) -
         }
     }
 
-    let relay = match crate::plugins::relay::Relays::prepare(
-        input.plugin_turn,
-        input.plugins,
-        input.skills,
-        input.turn_cancel,
-    ) {
-        Ok(relay) => relay,
-        Err(error) => {
-            return AcpTurnOutcome {
-                result: Err(Failure::from(error)),
-                generation,
-                resumable: false,
-                warm_owner: None,
-            };
-        }
-    };
+    let (relay, mut prepared_opened) =
+        if let Some(prepared) = child.as_mut().and_then(|child| child.prepared.take()) {
+            (prepared.relays, Some(prepared.opened))
+        } else {
+            let relay = crate::plugins::relay::Relays::prepare(
+                input.plugin_turn,
+                input.plugins,
+                input.skills,
+                input.turn_cancel,
+            );
+            match relay {
+                Ok(relay) => (relay, None),
+                Err(error) => {
+                    return AcpTurnOutcome {
+                        result: Err(Failure::from(error)),
+                        generation,
+                        resumable: false,
+                        warm_owner: None,
+                    };
+                }
+            }
+        };
     let mut managed = crate::inventory(input.state);
+    managed.merge(input.plugin_turn.mcp_secrets.clone());
     for secret in relay.secrets() {
         managed.include(secret);
     }
     let redactor = input.launch.redactor(&managed);
-    let mcp_servers = &relay.servers;
 
     // Re-verify executable hash, Workspace Trust, and live quiescence right before warm reuse
     // or fresh spawn (`C-TRUST-BEFORE-WORKTREE`, `C-ONE-TURN-OWNERSHIP`).
@@ -308,6 +330,7 @@ pub(crate) async fn run_turn(input: AcpTurnInput<'_>, recorder: &mut Recorder) -
                     .clear_acp_warm_owner(input.session_id, stale_gen, current_warm_owner)
                     .await;
                 load_remote_id = None;
+                prepared_opened = None;
                 if let Ok(bumped) = input.receipts.bump_acp_generation(input.session_id).await {
                     generation = bumped;
                     expected_generation = expected_generation.map(|_| bumped);
@@ -318,6 +341,7 @@ pub(crate) async fn run_turn(input: AcpTurnInput<'_>, recorder: &mut Recorder) -
                     generation,
                     input.worktree,
                     (&managed, &input.plugin_turn.owner),
+                    input.mcp.clone(),
                 )
                 .await
                 {
@@ -340,6 +364,7 @@ pub(crate) async fn run_turn(input: AcpTurnInput<'_>, recorder: &mut Recorder) -
                 generation,
                 input.worktree,
                 (&managed, &input.plugin_turn.owner),
+                input.mcp.clone(),
             )
             .await
             {
@@ -369,7 +394,7 @@ pub(crate) async fn run_turn(input: AcpTurnInput<'_>, recorder: &mut Recorder) -
                 .and_then(|binding| binding.pending_fork.as_deref()),
             handoff_owed: binding.as_ref().is_some_and(|binding| binding.handoff_owed),
         },
-        mcp_servers,
+        (&relay, prepared_opened),
         generation,
         current_warm_owner,
         (expected_generation, settled_send),
@@ -386,7 +411,7 @@ pub(crate) async fn run_turn(input: AcpTurnInput<'_>, recorder: &mut Recorder) -
                 for victim in evicted {
                     let v_id = victim.session_id.clone();
                     let v_gen = victim.generation;
-                    let stayed_quiescent = victim.connection.is_quiescent();
+                    let stayed_quiescent = victim.resumable();
                     let _ = victim.terminate().await;
                     if stayed_quiescent {
                         let _ = input
@@ -475,6 +500,53 @@ pub(crate) fn is_slash_command(text: &str) -> bool {
         && !name.contains('/')
 }
 
+pub(crate) async fn new_remote_session(
+    connection: &mut Connection,
+    workspace: &Path,
+    servers: &[McpServer],
+) -> Result<OpenedSession, Problem> {
+    let system = connection
+        .capabilities()
+        .is_some_and(|caps| caps.system_prompt_append)
+        .then_some(handoff::ACP_CHAT_GUARDRAILS);
+    connection.session_new(workspace, servers, system).await
+}
+
+pub(crate) fn save_opened_catalogue<'a>(
+    receipts: &'a Receipts,
+    launch: &VerifiedAcpLaunch,
+    connection: &Connection,
+    options: &[ConfigOption],
+    redactor: &StreamRedactor,
+) -> impl std::future::Future<Output = ()> + Send + use<'a> {
+    let availability = super::catalog::AgentAvailability::Ready {
+        executable: {
+            let path = &launch.fingerprint().resolved_executable;
+            let text = crate::platform::path_text(path);
+            if redactor.redact_all(&text) == text {
+                path.clone()
+            } else {
+                "[REDACTED]".into()
+            }
+        },
+        version: None,
+        models: Vec::new(),
+        config_options: Vec::new(),
+        prompt: connection
+            .capabilities()
+            .map(|caps| caps.prompt)
+            .unwrap_or_default(),
+        mcp: connection.capabilities().map(|caps| caps.mcp),
+    };
+    let options = options.to_vec();
+    let agent = launch.agent().clone();
+    async move {
+        let _ = receipts
+            .record_opened_catalogue(agent, availability, options)
+            .await;
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "Turn execution binds the prepared ACP child, MCP servers, CAS receipts and recorder in one linear lifecycle"
@@ -488,7 +560,7 @@ async fn execute_on_child(
         pending_fork,
         handoff_owed: owed_before,
     }: Reopen<'_>,
-    mcp_servers: &[super::transport::McpServer],
+    (relay, prepared): (&crate::plugins::relay::Relays, Option<OpenedSession>),
     generation: u64,
     current_warm_owner: WarmOwner,
     (expected_prev_gen, settled_send): (Option<u64>, usize),
@@ -525,7 +597,12 @@ async fn execute_on_child(
     // 2. Open session: try `session/load` when eligible, otherwise `session/new` (+ Handoff).
     let mut used_load = false;
     let mut load_fallback_reason: Option<String> = None;
-    let opened: OpenedSession = if let Some(remote_id) = load_remote_id
+    let was_prepared = prepared.is_some();
+    let (mcp_servers, mcp) = input.mcp.for_agent(&relay.servers, capabilities.mcp);
+    let opened: OpenedSession = if let Some(mut opened) = prepared {
+        child.connection.engage_prepared(&mut opened);
+        opened
+    } else if let Some(remote_id) = load_remote_id
         && (capabilities.resume_session || capabilities.load_session)
     {
         let attempt = tokio::select! {
@@ -535,9 +612,9 @@ async fn execute_on_child(
             }
             res = async {
                 if capabilities.resume_session {
-                    child.connection.session_continue(remote_id, pending_fork, input.worktree, mcp_servers).await
+                    child.connection.session_continue(remote_id, pending_fork, input.worktree, &mcp_servers).await
                 } else {
-                    child.connection.session_load(remote_id, input.worktree, mcp_servers).await
+                    child.connection.session_load(remote_id, input.worktree, &mcp_servers).await
                 }
             } => res,
         };
@@ -556,34 +633,37 @@ async fn execute_on_child(
                 }
                 load_fallback_reason = Some(redactor.redact_all(&error.0.message));
                 // Fall back to `session/new` + Handoff cleanly on the same child and surface the reset explicitly.
-                let sys = capabilities
-                    .system_prompt_append
-                    .then_some(handoff::ACP_CHAT_GUARDRAILS);
                 tokio::select! {
                     biased;
                     () = cancel.cancelled() => {
                         return Err((Failure::cancelled(), false));
                     }
-                    res = child.connection.session_new(input.worktree, mcp_servers, sys) => {
+                    res = new_remote_session(&mut child.connection, input.worktree, &mcp_servers) => {
                         res.map_err(acp_failure)?
                     }
                 }
             }
         }
     } else {
-        let sys = capabilities
-            .system_prompt_append
-            .then_some(handoff::ACP_CHAT_GUARDRAILS);
         tokio::select! {
             biased;
             () = cancel.cancelled() => {
                 return Err((Failure::cancelled(), false));
             }
-            res = child.connection.session_new(input.worktree, mcp_servers, sys) => {
+            res = new_remote_session(&mut child.connection, input.worktree, &mcp_servers) => {
                 res.map_err(acp_failure)?
             }
         }
     };
+
+    save_opened_catalogue(
+        input.receipts,
+        &input.launch,
+        &child.connection,
+        &redact_options(&opened.config_options, &redactor),
+        &redactor,
+    )
+    .await;
 
     // A fresh session starts with a preamble: the guardrails when the agent cannot take them as
     // its system prompt, and a handoff of the prior turns. A slash command goes alone, and the
@@ -617,6 +697,7 @@ async fn execute_on_child(
         runtime_fingerprint: input.launch.runtime_fingerprint().to_owned(),
         warm_owner: Some(current_warm_owner),
         handoff_owed,
+        mcp: Some(mcp),
     };
     // A failed CAS means the binding changed since this turn read it, a target change among
     // others: the session it opened is not this Chat's any more, so nothing is prompted on it.
@@ -628,6 +709,7 @@ async fn execute_on_child(
         Ok(true) => {
             child.bind_state(&opened.session_id);
             if !used_load
+                && !was_prepared
                 && input
                     .receipts
                     .record_agent_state(
@@ -775,6 +857,7 @@ async fn execute_on_child(
     cas_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut remaining_budget = CHAT_TURN_TIMEOUT;
     let prompt_started = StdInstant::now();
+    relay.admit(cancel);
     let prompt_req_id = {
         let start =
             child
@@ -1255,9 +1338,13 @@ fn display_permission_options(
                 option_id: shown,
                 name: redactor.redact_all(&option.name),
                 kind: option.kind,
-                // ACP sends only the exact option the user selects, not a persistence policy.
-                // Native agents may remember any choice regardless of its advertised kind.
-                persists_in_agent_settings: true,
+                // An always option is the one ACP describes as remembered: the agent may save
+                // it in its own settings. A once option answers this request alone.
+                persists_in_agent_settings: matches!(
+                    option.kind,
+                    artifactize_acp::PermissionOptionKind::AllowAlways
+                        | artifactize_acp::PermissionOptionKind::RejectAlways
+                ),
             }
         })
         .collect();
@@ -1373,6 +1460,18 @@ async fn process_pending_permissions(
         else {
             continue;
         };
+        // Revalidating the agent for the reply re-verifies its launch and workspace, which
+        // takes longer the busier the host is. Pay it only once a choice exists, and before the
+        // delivery holds the store's write lock: that lock's bound is for writing the reply.
+        if input
+            .receipts
+            .chat_permission_waits(input.session_id, &input.owner.token, &perm_id)
+            .await
+            .map_err(Failure::from)?
+        {
+            continue;
+        }
+        let rechecked = conn.recheck_permission_reply().await;
         let mut problem = None;
         let delivery = input
             .receipts
@@ -1386,7 +1485,14 @@ async fn process_pending_permissions(
                         .into_iter()
                         .find(|(shown, _)| *shown == option_id)
                         .map_or(option_id, |(_, agent)| agent);
-                    match conn.send_permission_selected(rpc_id, &agent_id).await {
+                    let sent = match rechecked {
+                        Ok(rechecked) => {
+                            conn.send_rechecked_permission_selected(rechecked, rpc_id, &agent_id)
+                                .await
+                        }
+                        Err(error) => Err(error),
+                    };
+                    match sent {
                         Ok(()) => true,
                         Err(error) => {
                             problem = Some(error);
@@ -2222,7 +2328,7 @@ mod tests {
     use artifactize_acp::{PermissionOption, PermissionOptionKind::*};
 
     #[test]
-    fn all_permission_choices_disclose_possible_agent_persistence() {
+    fn only_always_choices_disclose_possible_agent_persistence() {
         let reported = [AllowOnce, RejectOnce, AllowAlways, RejectAlways]
             .into_iter()
             .enumerate()
@@ -2234,11 +2340,12 @@ mod tests {
             .collect();
         let redactor = StreamRedactor::new(Vec::<String>::new());
         let (options, _) = display_permission_options(reported, &redactor);
-        assert_eq!(options.len(), 4);
-        assert!(
+        assert_eq!(
             options
                 .iter()
-                .all(|option| option.persists_in_agent_settings)
+                .map(|option| option.persists_in_agent_settings)
+                .collect::<Vec<_>>(),
+            [false, false, true, true]
         );
     }
 }

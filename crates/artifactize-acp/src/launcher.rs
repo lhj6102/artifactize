@@ -2,7 +2,7 @@
 //! native image and every launch input are attested before consent and rebuilt at admission.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
     fs::File,
     io::{self, Read, Seek, SeekFrom, Write},
@@ -10,10 +10,11 @@ use std::{
 };
 
 use artifactize_foundation::platform::executable::Executable;
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    catalog::AgentSpec,
+    catalog::{AgentSpec, AgentTier},
     platform::{self, launch_source::open_absolute},
     redactor::StreamRedactor,
     trust::{self, LauncherFingerprint},
@@ -79,7 +80,9 @@ pub(crate) struct Sources {
 
 impl Sources {
     pub(crate) fn discover(workspace: Option<&Path>) -> io::Result<Self> {
-        let identity = workspace.map(workspace::identify).unwrap_or_default();
+        let identity = workspace
+            .map(workspace::launch_identity)
+            .unwrap_or_default();
         Self::new(workspace, &identity)
     }
 
@@ -87,16 +90,31 @@ impl Sources {
         let workspace = workspace
             .map(platform::paths::canonical_target)
             .transpose()?;
-        let toplevel = match (&identity.worktree_path, &workspace) {
-            (Some(path), _) => Some(path.clone()),
-            // Keep the enclosing checkout excluded even when Git is unavailable.
-            (None, Some(path)) => platform::launch_source::checkout_root(path)?,
-            _ => None,
+        let enclosing = workspace
+            .as_deref()
+            .map(platform::launch_source::checkout_root)
+            .transpose()?
+            .flatten();
+        if identity.worktree_path.is_none() && enclosing.is_some() {
+            return Err(io::Error::other(
+                "Cannot verify launch inputs inside the workspace’s repository without trusted Git metadata.",
+            ));
+        }
+        let mut repository = Vec::new();
+        let mut add = |path| {
+            if workspace.as_ref() != Some(&path) && !repository.contains(&path) {
+                repository.push(path);
+            }
         };
-        let repository = toplevel
-            .into_iter()
-            .chain(identity.common_dir.clone())
-            .collect();
+        for path in enclosing.into_iter().chain(identity.worktree_path.clone()) {
+            add(path);
+        }
+        if let Some(common) = &identity.common_dir {
+            add(common.clone());
+            for checkout in workspace::launch_worktrees(common)? {
+                add(platform::canonicalize(&checkout.path)?);
+            }
+        }
         Ok(Self {
             workspace,
             repository,
@@ -104,17 +122,46 @@ impl Sources {
     }
 
     pub(crate) fn check(&self, path: &Path) -> Result<(), LaunchError> {
+        self.check_with(path, platform::is_within)
+    }
+
+    fn check_with(
+        &self,
+        path: &Path,
+        mut is_within: impl FnMut(&Path, &Path) -> bool,
+    ) -> Result<(), LaunchError> {
         let mut roots = self
             .workspace
             .iter()
             .map(|root| ("workspace", root))
             .chain(self.repository.iter().map(|root| ("repository", root)));
-        if let Some((kind, root)) = roots.find(|(_, root)| platform::is_within(path, root)) {
+        if let Some((kind, root)) = roots.find(|(_, root)| is_within(path, root)) {
             return Err(LaunchError::RepositorySource(format!(
                 "Refusing ACP launch input {} located inside the {kind} {}. Configure an agent installed outside the workspace and its repository.",
                 platform::path_text(path),
                 platform::path_text(root)
             )));
+        }
+        Ok(())
+    }
+
+    /// PATH often contains many entries with the same prefixes. Inspect each distinct
+    /// spelling once while still rejecting a repository anywhere in its alias chain.
+    fn check_search_path(&self, search: &OsStr) -> Result<(), LaunchError> {
+        let mut inspected = platform::paths::PathInspection::default();
+        let mut aliases = platform::launch_source::PathAliases::default();
+        let mut check =
+            |path: &Path| self.check_with(path, |path, root| inspected.is_within(path, root));
+        let mut checked = BTreeSet::new();
+        for directory in std::env::split_paths(search).filter(|directory| directory.is_absolute()) {
+            if !checked.insert(directory.as_os_str().to_owned()) {
+                continue;
+            }
+            check(&directory)?;
+            let target = aliases.target(&directory, &mut check)?;
+            if target.as_os_str() != directory.as_os_str() {
+                check(&target)?;
+            }
         }
         Ok(())
     }
@@ -153,9 +200,8 @@ impl Sources {
                 None => continue,
             };
             self.check(&path)?;
-            if platform::entry_exists(&path).map_err(|error| error.to_string())? {
-                self.resolve(&path)?;
-            }
+            self.check(&platform::paths::resolve_target(&path)?)?;
+            platform::launch_source::check_aliases(&path, |alias| self.check(alias))?;
         }
         Ok(())
     }
@@ -189,12 +235,20 @@ impl Sources {
     fn check_operand(&self, cwd: &Path, path: &Path) -> Result<(), LaunchError> {
         let absolute = cwd.join(path);
         let exists = platform::entry_exists(&absolute).map_err(|error| error.to_string())?;
-        if exists {
-            self.resolve(&absolute)?;
-        } else if path.is_absolute() || path.components().count() > 1 {
-            self.check(&absolute)?;
+        if !exists && !path.is_absolute() && path.components().count() <= 1 {
+            return Ok(());
         }
-        Ok(())
+        self.check(&absolute)?;
+        let resolved = platform::paths::resolve_target(&absolute)?;
+        self.check(&resolved)?;
+        // An MCP operand is handed to a separate client as text, not opened by us. Do not
+        // forward aliases that could resolve somewhere else when that client invokes it.
+        platform::launch_source::check_aliases(&absolute, |_| {
+            Err(LaunchError::Other(
+                "Refusing an aliased ACP MCP path operand. Configure its resolved path instead."
+                    .into(),
+            ))
+        })
     }
 
     /// Check both the declaration (a link can itself select code) and the actual target.
@@ -230,18 +284,20 @@ fn operands(value: &str) -> impl Iterator<Item = &str> {
 
 /// The local path a `file:` URL names. Other URLs, and text that is not a URL, are not paths.
 fn file_url(operand: &str) -> Result<Option<PathBuf>, LaunchError> {
-    if !operand.contains("://") {
-        return Ok(None);
-    }
-    let Ok(url) = url::Url::parse(operand) else {
+    let Some((scheme, _)) = operand.split_once(':') else {
         return Ok(None);
     };
-    if url.scheme() != "file" {
+    if !scheme.eq_ignore_ascii_case("file") {
         return Ok(None);
     }
-    url.to_file_path().map(Some).map_err(|()| {
-        format!("An ACP launch input names a file URL that is not a local path: {operand}.").into()
-    })
+    url::Url::parse(operand)
+        .ok()
+        .and_then(|url| url.to_file_path().ok())
+        .map(Some)
+        .ok_or_else(|| {
+            format!("An ACP launch input names a file URL that is not a local path: {operand}.")
+                .into()
+        })
 }
 
 /// Version probes of an explicitly declared interpreter keep its script operand, but replace
@@ -283,7 +339,20 @@ pub(crate) struct Launcher {
     pub executable: Executable,
     pub args: Vec<OsString>,
     pub stage: Option<platform::script_stage::Stage>,
-    pub codex_images: Vec<String>,
+    node: Option<NodeCatalogs>,
+}
+
+// Tests count actual plans on the requesting thread, not time or host subprocesses.
+#[cfg(test)]
+std::thread_local! {
+    static PLANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn count_plans<T>(operate: impl FnOnce() -> T) -> (T, usize) {
+    let previous = PLANS.replace(0);
+    let result = operate();
+    (result, PLANS.replace(previous))
 }
 
 impl Launcher {
@@ -295,13 +364,27 @@ impl Launcher {
         env: &Environment,
         stage: bool,
     ) -> Result<Self, LaunchError> {
+        #[cfg(test)]
+        PLANS.set(PLANS.get() + 1);
         let worktree = sources.workspace.as_deref();
         let resolution = crate::workspace::isolated_probe("artifactize-resolve-", worktree)
             .map_err(|error| format!("Cannot create executable resolution tempdir: {error}."))?;
         let declared = resolve_program(&spec.program, resolution.path(), env)
             .map_err(|error| format!("Cannot find ACP executable {:?}: {error}.", spec.program))?;
         let command = sources.resolve(&declared)?;
+        for value in spec
+            .extra_env
+            .values()
+            .map(String::as_str)
+            .chain(spec.secret_env.values().map(|secret| secret.expose()))
+        {
+            sources.check_explicit_operands(value)?;
+        }
+        if let Some(search) = platform::environment::lookup(env, "PATH") {
+            sources.check_search_path(search)?;
+        }
         Self::open(
+            spec,
             (declared, command),
             arguments,
             cwd,
@@ -311,7 +394,19 @@ impl Launcher {
         )
     }
 
+    pub(crate) fn add_stage(
+        &mut self,
+        stage: &platform::script_stage::Stage,
+    ) -> Result<(), LaunchError> {
+        if let Some(node) = &mut self.node {
+            node.catalogs.push(stage.catalog().clone());
+            self.args[node.arg] = node.preload()?;
+        }
+        Ok(())
+    }
+
     fn open(
+        spec: &AgentSpec,
         (declared, command): (PathBuf, PathBuf),
         arguments: Arguments<'_>,
         cwd: &Path,
@@ -371,14 +466,24 @@ impl Launcher {
             if platform::image::unresolved_runner(&command, args) {
                 return Err(UNSUPPORTED.into());
             }
-            let executable =
-                Executable::from_file(&command, image).map_err(|error| error.to_string())?;
+            let executable = platform::runtime_inputs::snapshot(&command, image, stage.is_some())?;
+            // Catalog presets name the provider's direct CLI; other native entries must
+            // name an independently pinned native artifact. Do not bless an arbitrary
+            // launcher merely because it does not match one of the recognized wrappers.
+            if spec.tier != AgentTier::Preset {
+                let digest = spec.entrypoint_sha256.as_deref().ok_or(
+                    "Cannot verify this agent launcher. Configure a supported script launcher or supply the SHA-256 of the agent's direct native executable.",
+                )?;
+                if !digest.eq_ignore_ascii_case(&executable.sha256()) {
+                    return Err("Cannot verify this agent launcher. The direct executable differs from its configured SHA-256; confirm the installed artifact before replacing its pin.".into());
+                }
+            }
             return Ok(Self {
                 fingerprint: LauncherFingerprint::for_image(&executable, args),
                 executable,
                 args: args.iter().map(Into::into).collect(),
                 stage: None,
-                codex_images: Vec::new(),
+                node: None,
             });
         }
         let mut bytes = Vec::new();
@@ -481,6 +586,7 @@ impl Script<'_> {
             }
         };
         if matches!(self.runtime, Runtime::Python) {
+            platform::runtime_inputs::python(&runtime_path)?;
             platform::image::reject_python_path_override(&runtime_path)
                 .map_err(|error| error.to_string())?;
         }
@@ -488,10 +594,14 @@ impl Script<'_> {
         if !platform::image::native(&mut image).map_err(|error| error.to_string())? {
             return Err(UNSUPPORTED.into());
         }
-        let executable = snapshot(&runtime_path, image)?;
+        let executable = platform::runtime_inputs::snapshot(&runtime_path, image, stage.is_some())?;
         let draft = stage.map(platform::script_stage::Draft::new).transpose()?;
         let mut snapshot = Snapshot::new(draft, sources);
-        snapshot.field(b"acp-script-launch-v2");
+        snapshot.field(b"acp-script-launch-v3");
+        snapshot.field(match self.runtime {
+            Runtime::Node => NODE_RESOLVER.as_bytes(),
+            Runtime::Python => PYTHON_ENTRY.as_bytes(),
+        });
         snapshot.field(platform::path_text(&self.interpreter).as_bytes());
         snapshot.field(platform::path_text(&runtime_path).as_bytes());
         snapshot.field(executable.sha256().as_bytes());
@@ -559,6 +669,22 @@ impl Script<'_> {
             Some(stage) => stage.path().join(path),
             None => path,
         };
+        let node = match (&self.runtime, &stage) {
+            (Runtime::Node, Some(stage)) => {
+                let node = NodeCatalogs {
+                    arg: launch_args.len(),
+                    catalogs: vec![stage.catalog().clone()],
+                };
+                launch_args.push(node.preload()?);
+                Some(node)
+            }
+            (Runtime::Python, Some(stage)) => {
+                launch_args.push(stage.catalog().path.clone().into_os_string());
+                launch_args.push(stage.catalog().digest.clone().into());
+                None
+            }
+            _ => None,
+        };
         if let Some(libraries) = libraries {
             launch_args.push(
                 platform::paths::join_search_path(libraries.into_iter().map(staged_path))
@@ -578,14 +704,39 @@ impl Script<'_> {
             executable,
             args: launch_args,
             stage,
-            codex_images: snapshot.codex_images,
+            node,
         })
     }
 }
 
-/// Use the staged script and pinned third-party libraries rather than re-reading startup
-/// configuration from a virtualenv, system site directory or workspace.
-const PYTHON_ENTRY: &str = "import os, runpy, sys; libs, entry, *args = sys.argv[1:]; sys.path[:0] = [os.path.dirname(entry), *filter(None, libs.split(os.pathsep))]; sys.argv[:] = [entry, *args]; runpy.run_path(entry, run_name='__main__')";
+const NODE_RESOLVER: &str = include_str!("launcher/node-loader.mjs");
+const PYTHON_ENTRY: &str = include_str!("launcher/python-loader.py");
+
+struct NodeCatalogs {
+    arg: usize,
+    catalogs: Vec<platform::script_stage::Catalog>,
+}
+
+impl NodeCatalogs {
+    fn preload(&self) -> Result<OsString, LaunchError> {
+        let catalogs = self
+            .catalogs
+            .iter()
+            .map(|catalog| {
+                platform::os_unicode(catalog.path.as_os_str())
+                    .map(|path| (path, &catalog.digest))
+                    .ok_or("Cannot verify a staged Node path that is not Unicode.")
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let catalogs = serde_json::to_string(&catalogs).expect("a list of strings serializes");
+        let source = format!("const sealedCatalogs = {catalogs};\n{NODE_RESOLVER}");
+        Ok(format!(
+            "--import=data:text/javascript;base64,{}",
+            STANDARD.encode(source)
+        )
+        .into())
+    }
+}
 
 fn open_image(path: &Path) -> Result<File, LaunchError> {
     let file = open_absolute(path).map_err(|error| {
@@ -638,7 +789,6 @@ struct Snapshot<'a> {
     files: usize,
     bytes: u64,
     digest: Sha256,
-    codex_images: Vec<String>,
 }
 
 impl<'a> Snapshot<'a> {
@@ -649,7 +799,6 @@ impl<'a> Snapshot<'a> {
             files: 0,
             bytes: 0,
             digest: Sha256::new(),
-            codex_images: Vec::new(),
         }
     }
 
@@ -761,12 +910,23 @@ impl<'a> Snapshot<'a> {
         self.field(platform::paths::fingerprint_bytes(target));
         let executable = platform::image::executable(&file).map_err(|e| e.to_string())?;
         self.field(&[u8::from(executable)]);
+        // Compiled helpers cannot be re-checked by the source loader at execution time.
+        // A Python self-extracting entry is the exception: its pinned ZIP bytes are read
+        // as data by the loader, and the native stub is never run.
+        if platform::image::native(&mut file)? && !target.starts_with("script") {
+            if target.starts_with("lib") {
+                // Unrelated Python site packages can contain native extensions. Omit
+                // those files; the loader will refuse a non-source import that needs one.
+                self.field(b"excluded native Python extension");
+                return Ok(());
+            }
+            return Err("Cannot verify a native helper in the staged agent package. Use the provider's direct native executable or a source-only launcher.".into());
+        }
         let mut output = self
             .draft
             .as_mut()
-            .map(|draft| draft.create(target, executable))
-            .transpose()
-            .map_err(|e| e.to_string())?;
+            .map(|draft| draft.create(target, false))
+            .transpose()?;
         let before = self.bytes;
         let mut hash = Sha256::new();
         let mut bytes = [0; CHUNK_BYTES];
@@ -787,27 +947,11 @@ impl<'a> Snapshot<'a> {
         }
         let digest: [u8; 32] = hash.finalize().into();
         self.field(&digest);
-        // An installed npm wrapper may ship its native Codex image inside the package.
-        // Record only a native image whose bytes already entered this consent fingerprint.
-        if platform::image::program_name(target).as_deref() == Some("codex")
-            && platform::image::native(&mut file)?
-        {
-            self.codex_images.push(trust::hex_digest(&digest));
-        }
         if let Some(draft) = &mut self.draft {
-            draft.record(target, digest, self.bytes - before, executable);
+            draft.record(target, digest, self.bytes - before, false);
         }
         Ok(())
     }
-}
-
-fn snapshot(path: &Path, file: File) -> Result<Executable, String> {
-    Executable::from_file(path, file).map_err(|error| {
-        format!(
-            "Cannot read ACP executable {}: {error}.",
-            platform::path_text(path)
-        )
-    })
 }
 
 #[cfg(test)]

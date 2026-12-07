@@ -44,17 +44,106 @@ pub(crate) fn open_absolute(path: &Path) -> io::Result<File> {
 /// repository link which in turn points back outside. A package cannot supply that hop.
 pub(crate) fn check_aliases<E: From<io::Error>>(
     path: &Path,
-    check: impl Fn(&Path) -> Result<(), E>,
+    check: impl FnMut(&Path) -> Result<(), E>,
 ) -> Result<(), E> {
+    check_aliases_with(path, check, alias_at, super::canonicalize).map(|_| ())
+}
+
+/// Share native prefix metadata across the entries of one PATH check. Every link that was
+/// found still has its target read and visited, under the same hop limit as a single path.
+#[derive(Default)]
+pub(crate) struct PathAliases {
+    prefixes: BTreeMap<OsString, bool>,
+    canonical: BTreeMap<OsString, PathBuf>,
+}
+
+impl PathAliases {
+    /// Check all alias declarations and resolve the search entry. Linux's realpath leaves an
+    /// absolute, plain, link-free spelling unchanged; the prefix walk already proved it.
+    pub(crate) fn target<E: From<io::Error>>(
+        &mut self,
+        path: &Path,
+        check: impl FnMut(&Path) -> Result<(), E>,
+    ) -> Result<PathBuf, E> {
+        let linked = self.check_with(path, check, alias_at)?;
+        #[cfg(target_os = "linux")]
+        if !linked && plain_absolute(path) {
+            return Ok(path.to_owned());
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = linked;
+        canonical_once(&mut self.canonical, path)
+            .or_else(|_| super::paths::resolve_target(path))
+            .map_err(E::from)
+    }
+
+    fn check_with<E: From<io::Error>>(
+        &mut self,
+        path: &Path,
+        check: impl FnMut(&Path) -> Result<(), E>,
+        mut read_alias: impl FnMut(&Path) -> io::Result<bool>,
+    ) -> Result<bool, E> {
+        use std::collections::btree_map::Entry;
+        let Self {
+            prefixes,
+            canonical,
+        } = self;
+        check_aliases_with(
+            path,
+            check,
+            |prefix| {
+                Ok(*match prefixes.entry(prefix.as_os_str().to_owned()) {
+                    Entry::Occupied(previous) => previous.into_mut(),
+                    Entry::Vacant(entry) => entry.insert(read_alias(prefix)?),
+                })
+            },
+            |path| canonical_once(canonical, path),
+        )
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn plain_absolute(path: &Path) -> bool {
+    use std::path::Component;
+    path.is_absolute()
+        && path
+            .components()
+            .all(|part| matches!(part, Component::RootDir | Component::Normal(_)))
+        && path.components().collect::<PathBuf>().as_os_str() == path.as_os_str()
+}
+
+fn canonical_once(paths: &mut BTreeMap<OsString, PathBuf>, path: &Path) -> io::Result<PathBuf> {
+    use std::collections::btree_map::Entry;
+    Ok(match paths.entry(path.as_os_str().to_owned()) {
+        Entry::Occupied(previous) => previous.get().clone(),
+        Entry::Vacant(entry) => entry.insert(super::canonicalize(path)?).clone(),
+    })
+}
+
+fn check_aliases_with<E: From<io::Error>>(
+    path: &Path,
+    mut check: impl FnMut(&Path) -> Result<(), E>,
+    mut read_alias: impl FnMut(&Path) -> io::Result<bool>,
+    mut canonical: impl FnMut(&Path) -> io::Result<PathBuf>,
+) -> Result<bool, E> {
     // Refuse unusually indirect paths or a cycle introduced after canonicalization.
     const MAX_ALIAS_HOPS: usize = 128;
     let mut remaining = MAX_ALIAS_HOPS;
-    visit_aliases(path, &check, &mut remaining)
+    visit_aliases(
+        path,
+        &mut check,
+        &mut read_alias,
+        &mut canonical,
+        &mut remaining,
+    )?;
+    Ok(remaining != MAX_ALIAS_HOPS)
 }
 
 fn visit_aliases<E: From<io::Error>>(
     path: &Path,
-    check: &impl Fn(&Path) -> Result<(), E>,
+    check: &mut impl FnMut(&Path) -> Result<(), E>,
+    read_alias: &mut impl FnMut(&Path) -> io::Result<bool>,
+    canonical: &mut impl FnMut(&Path) -> io::Result<PathBuf>,
     hops: &mut usize,
 ) -> Result<(), E> {
     let prefixes: Vec<_> = path.ancestors().collect();
@@ -62,12 +151,7 @@ fn visit_aliases<E: From<io::Error>>(
         let Some((parent, name)) = prefix.parent().zip(prefix.file_name()) else {
             continue;
         };
-        let metadata = match prefix.symlink_metadata() {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error.into()),
-        };
-        if !is_alias(&metadata) {
+        if !read_alias(prefix)? {
             continue;
         }
         *hops = hops.checked_sub(1).ok_or_else(|| {
@@ -76,14 +160,22 @@ fn visit_aliases<E: From<io::Error>>(
                 "Too many ACP launch path aliases",
             )
         })?;
-        let parent = super::canonicalize(parent)?;
+        let parent = canonical(parent)?;
         let link = parent.join(name);
         check(&link)?;
         let target = parent.join(super::files::link_target(&link)?);
         check(&target)?;
-        visit_aliases(&target, check, hops)?;
+        visit_aliases(&target, check, read_alias, canonical, hops)?;
     }
     Ok(())
+}
+
+fn alias_at(prefix: &Path) -> io::Result<bool> {
+    match prefix.symlink_metadata() {
+        Ok(metadata) => Ok(is_alias(&metadata)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 #[cfg(unix)]

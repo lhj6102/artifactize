@@ -35,7 +35,7 @@ pub(super) fn declaration_of(kind: ArtifactKind, target: &Target) -> PathBuf {
     match kind {
         ArtifactKind::Live => PathBuf::new(),
         ArtifactKind::Graph => PathBuf::from(".artf"),
-        ArtifactKind::Folder => logical_join(path, std::ffi::OsStr::new(CONFIG_FILE)),
+        ArtifactKind::Folder => path.join(CONFIG_FILE),
         ArtifactKind::File | ArtifactKind::Aspect => {
             let mut path = path.as_os_str().to_owned();
             path.push(".artf");
@@ -92,8 +92,11 @@ impl DeclarationScope {
         let files = self
             .files
             .iter()
-            .map(|file| PathBuf::from(file.as_str()))
-            .collect();
+            .map(|file| {
+                crate::platform::path_from_text(file.as_str())
+                    .map_err(|error| ConfigError::new(repo, error))
+            })
+            .collect::<Result<_, _>>()?;
         let config = discovery::read_subset(repo, &self.names, &files, evals, environment)?;
         if let Some(name) = self
             .names

@@ -299,8 +299,16 @@ impl Daemon {
                     sessions: sessions(listed.sessions)?,
                 })
             }
-            Request::Sessions { worktree, query } => Reply::Sessions(sessions(
-                chat.list(worktree.as_deref(), query.as_deref()).await?,
+            Request::OpenProject { folder } => {
+                Reply::Project(cast(chat.open_project(&folder).await?)?)
+            }
+            Request::Sessions {
+                worktree,
+                query,
+                with_archived,
+            } => Reply::Sessions(sessions(
+                chat.list(worktree.as_deref(), query.as_deref(), with_archived)
+                    .await?,
             )?),
             Request::AgentSessions { workspace } => {
                 Reply::AgentSessions(chat.agent_sessions(&workspace).await?)
@@ -333,12 +341,32 @@ impl Daemon {
                 )
                 .await?,
             )?)),
+            Request::CreateDefault { workspace, branch } => Reply::Session(Box::new(session(
+                chat.create_default(&workspace, optional_place(branch)?.as_ref())
+                    .await?,
+            )?)),
+            Request::Prespawn { id } => {
+                chat.prespawn(&parse_id(&id)?);
+                Reply::Accepted
+            }
             Request::Move { id, workspace } => Reply::Session(Box::new(session(
                 chat.set_worktree(&parse_id(&id)?, &workspace, Some(workspace.as_path()))
                     .await
                     .map_err(string)?,
             )?)),
             Request::Remove { id } => Reply::Flag(chat.remove(&parse_id(&id)?).await?),
+            Request::Rename { id, name } => Reply::Session(Box::new(session(
+                chat.rename(&parse_id(&id)?, name.as_deref()).await?,
+            )?)),
+            Request::CreateSide { id } => {
+                Reply::Session(Box::new(session(chat.create_side(&parse_id(&id)?).await?)?))
+            }
+            Request::SideChats { id } => {
+                Reply::Sessions(sessions(chat.side_chats(&parse_id(&id)?).await?)?)
+            }
+            Request::Shelve { id, shelf } => Reply::Session(Box::new(session(
+                chat.shelve(&parse_id(&id)?, cast(shelf)?).await?,
+            )?)),
             Request::Choose { id, target } => Reply::Session(Box::new(session(
                 chat.set_target(&parse_id(&id)?, cast(target)?).await?,
             )?)),
@@ -410,13 +438,35 @@ impl Daemon {
                 answers,
             } => Reply::Flag(chat.answer_question(&parse_id(&id)?, &request, answers)?),
             Request::Catalog => Reply::AgentCatalog(cast(catalog::list_catalog(state, None)?)?),
-            Request::Probe { agent, refresh } => {
-                let agent = cast(agent)?;
-                let _access = chat.agent_read(&agent).await;
-                Reply::AgentAvailability(cast(
-                    catalog::probe_agent(&agent, state, None, refresh).await,
-                )?)
+            Request::CachedAgentCatalogues => {
+                Reply::AgentCatalogues(cast(chat.agent_catalogues().await?)?)
             }
+            Request::McpSettings { plugin, project } => {
+                Reply::McpSettings(chat.receipts().mcp_settings(plugin, project).await?)
+            }
+            Request::McpAdd { server } => {
+                Reply::McpServer(chat.receipts().save_mcp(None, server).await?)
+            }
+            Request::McpEdit { name, server } => {
+                Reply::McpServer(chat.receipts().save_mcp(Some(name), server).await?)
+            }
+            Request::McpRemove { name } => Reply::Flag(chat.receipts().remove_mcp(name).await?),
+            Request::McpSetEnabled { name, enabled } => {
+                Reply::McpServer(chat.receipts().enable_mcp(name, enabled).await?)
+            }
+            Request::McpSetPluginEnabled {
+                name,
+                project,
+                enabled,
+            } => {
+                chat.receipts()
+                    .enable_mcp_plugin(name, project, enabled)
+                    .await?;
+                Reply::Accepted
+            }
+            Request::Probe { agent, refresh } => Reply::AgentAvailability(cast(
+                chat.probe_agent(&cast(agent)?, None, refresh).await,
+            )?),
             Request::AgentSave {
                 agent,
                 secrets,
@@ -518,6 +568,25 @@ impl Daemon {
             }
             Request::PluginPipe { .. } => unreachable!("MCP plugin pipe owns its stream"),
             Request::Plugins => Reply::Plugins(crate::plugins::load(chat.owner())?),
+            Request::Usage => {
+                let names: std::collections::BTreeMap<String, String> =
+                    catalog::list_catalog(state, None)?
+                        .into_iter()
+                        .map(|entry| (entry.id.as_str().to_owned(), entry.name))
+                        .collect();
+                Reply::Usage(Box::new(
+                    chat.usage(|agent| {
+                        names
+                            .get(agent)
+                            .cloned()
+                            .unwrap_or_else(|| agent.to_owned())
+                    })
+                    .await?,
+                ))
+            }
+            Request::SessionUsage { id } => {
+                Reply::SessionUsage(Box::new(chat.session_usage(&parse_id(&id)?).await?))
+            }
             Request::ConfigurePlugins { plugins } => {
                 crate::plugins::save(chat.owner(), &plugins)?;
                 Reply::Accepted
@@ -642,13 +711,18 @@ fn sessions(saved: Vec<chat::Session>) -> Result<Vec<client::Session>, String> {
     saved.into_iter().map(session).collect()
 }
 fn session(saved: chat::Session) -> Result<client::Session, String> {
+    let mcp = saved.acp_binding.as_ref()
+        .filter(|binding| binding.worktree == saved.worktree && matches!(&saved.target, Some(chat::ChatTarget::Acp { agent, .. }) if agent == &binding.agent_id))
+        .and_then(|binding| binding.mcp.clone());
     Ok(client::Session {
         id: saved.id.as_str().parse()?,
         branch: cast(saved.branch())?,
         label: cast(saved.label())?,
         outcome: cast(saved.outcome())?,
         unseen: saved.unseen(),
-        title: saved.title,
+        title: saved.shown_title().to_owned(),
+        name: saved.name,
+        shelf: cast(saved.shelf)?,
         worktree: saved.worktree,
         repository: cast(saved.repository)?,
         target: cast(saved.target)?,
@@ -658,6 +732,11 @@ fn session(saved: chat::Session) -> Result<client::Session, String> {
         running: saved.running,
         waiting_permission: saved.waiting_permission,
         unavailable: saved.unavailable,
+        mcp,
+        side_of: saved
+            .side_of
+            .map(|main| main.as_str().parse())
+            .transpose()?,
     })
 }
 fn view(saved: chat::View) -> Result<client::View, String> {

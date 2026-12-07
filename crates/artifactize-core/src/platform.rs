@@ -51,7 +51,7 @@ pub use os::stop_requested;
 pub(crate) use os::{
     CRLF_LINE_ENDINGS, Child, ENV_NAMES_IGNORE_CASE, TEMP_VARIABLES, USER_VARIABLES,
     hide_console_window, home_directory, host_name, ipc, kill_saved_group, kill_saved_session,
-    path_from_bytes, release_free_memory, resolve_system_aliases, spawn_gated,
+    open_workspace_dir, path_from_bytes, release_free_memory, resolve_system_aliases, spawn_gated,
     transient_file_access,
 };
 
@@ -88,6 +88,7 @@ pub use artifactize_tools::launch::{ProcessEnd, ProcessOutcome};
 pub(crate) const FILE_LOCK_RETRY_INTERVAL: std::time::Duration =
     std::time::Duration::from_millis(25);
 
+pub(crate) use artifactize_tools::files::path_from_text;
 pub(crate) use artifactize_tools::files::{
     EntryName, FileKind, canonicalize, entry_kind, link_target, open_directory, open_entry,
     open_no_follow, read_dir,
@@ -201,44 +202,8 @@ pub(crate) fn temporary_directory() -> std::path::PathBuf {
     std::env::temp_dir()
 }
 
-const STATE_HOME_OVERRIDE: &str = "ARTIFACTIZE_STATE_HOME";
-
-/// The environment variables consulted for state storage, in precedence order.
-pub(crate) fn state_home_variables() -> impl Iterator<Item = &'static str> {
-    std::iter::once(STATE_HOME_OVERRIDE)
-        .chain(os::STATE_VARIABLES.iter().copied())
-        .chain(os::HOME_VARIABLES.iter().copied())
-}
-
-/// Default state directory policy belongs with the platform's environment names.
-pub(crate) fn state_directory() -> Option<std::path::PathBuf> {
-    resolve_state_directory(
-        environment::var(STATE_HOME_OVERRIDE).map(Into::into),
-        os::STATE_VARIABLES
-            .iter()
-            .find_map(|name| environment::var(name).filter(|v| !v.is_empty()))
-            .map(Into::into),
-        home_directory(),
-    )
-}
-
-fn resolve_state_directory(
-    artifactize: Option<std::path::PathBuf>,
-    state: Option<std::path::PathBuf>,
-    home: Option<std::path::PathBuf>,
-) -> Option<std::path::PathBuf> {
-    artifactize
-        .filter(|p| !p.as_os_str().is_empty())
-        .or_else(|| {
-            state
-                .filter(|p| !p.as_os_str().is_empty())
-                .map(|p| p.join("artifactize"))
-        })
-        .or_else(|| {
-            home.filter(|p| !p.as_os_str().is_empty())
-                .map(|p| p.join(".local/state/artifactize"))
-        })
-}
+/// Standard host environment variables that can name a user's state and home directories.
+pub(crate) use os::{HOME_VARIABLES, STATE_VARIABLES};
 
 /// Printable user metadata, not an authenticated principal.
 pub(crate) fn user_name() -> Option<String> {
@@ -319,10 +284,6 @@ mod program_tests;
 #[cfg(test)]
 #[path = "platform/tests/private_directory.rs"]
 mod private_directory_tests;
-
-#[cfg(test)]
-#[path = "platform/tests/state_directory.rs"]
-mod state_directory_tests;
 
 mod console;
 pub use console::pause_after_help;

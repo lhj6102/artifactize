@@ -106,12 +106,14 @@ pub fn lookup<'a>(environment: &'a BTreeMap<OsString, OsString>, name: &str) -> 
 }
 
 #[cfg(unix)]
-pub(crate) fn same_name(left: &OsStr, right: &OsStr) -> bool {
+/// Compare two variable names using the host environment’s rules.
+pub fn same_name(left: &OsStr, right: &OsStr) -> bool {
     left == right
 }
 
 #[cfg(windows)]
-pub(crate) fn same_name(left: &OsStr, right: &OsStr) -> bool {
+/// Compare two variable names using the host environment’s rules.
+pub fn same_name(left: &OsStr, right: &OsStr) -> bool {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
     let left: Vec<_> = left.encode_wide().collect();
@@ -179,6 +181,12 @@ const STARTUP_OVERRIDE_NAMES: &[&str] = &[
     "JDK_JAVA_OPTIONS",
     "_JAVA_OPTIONS",
     "CLASSPATH",
+    "OPENSSL_CONF",
+    "OPENSSL_CONF_INCLUDE",
+    "OPENSSL_ENGINES",
+    "OPENSSL_MODULES",
+    "GCONV_PATH",
+    "GLIBC_TUNABLES",
     "DOTNET_STARTUP_HOOKS",
     "DOTNET_ADDITIONAL_DEPS",
     "DOTNET_SHARED_STORE",

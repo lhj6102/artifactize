@@ -4,7 +4,7 @@ use std::{collections::BTreeMap, path::Path, sync::Arc};
 use tokio::sync::{OwnedRwLockReadGuard, RwLock};
 use tokio_util::sync::CancellationToken;
 
-use super::{AgentId, Chat, Mutex, WarmOwner, acp, catalog};
+use super::{AgentId, Chat, Mutex, acp, catalog};
 
 #[derive(Default)]
 pub(super) struct AgentAccess {
@@ -54,26 +54,9 @@ impl Chat {
             _ = shutdown.cancelled() => return Err("Chat stopped before the agent could update.".into()),
             write = access.write() => write,
         };
-        let current_owner = WarmOwner::current().ok();
         for child in self.pool.take_agent(preset.id) {
             // Idle children keep an image in use on Windows and must not be reused after an update.
-            let session_id = child.session_id.clone();
-            let generation = child.generation;
-            let stayed_quiescent = child.connection.is_quiescent();
-            let _ = child.terminate().await;
-            if let Some(warm_owner) = current_owner {
-                if stayed_quiescent {
-                    let _ = self
-                        .receipts
-                        .clear_acp_warm_owner(&session_id, generation, warm_owner)
-                        .await;
-                } else {
-                    let _ = self
-                        .receipts
-                        .invalidate_acp_generation(&session_id, generation, warm_owner)
-                        .await;
-                }
-            }
+            self.retire_warm(child).await;
         }
         acp::sign_in::update(
             agent,

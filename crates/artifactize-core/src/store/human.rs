@@ -406,14 +406,16 @@ impl Receipts {
     ) -> Result<Request, String> {
         let mut request = request.clone();
         let reviewer = reviewer.to_owned();
-        self.connection
-            .call(move |db| -> Result<_, Error> {
+        let (request, wrote_history) = self
+            .connection
+            .call(move |db| -> Result<(Request, bool), Error> {
                 let transaction =
                     db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
                 let _ = repair_request_execution(&transaction, &request.id, crate::broker::now())?;
                 let (current, mut execution) = waiting(&transaction, &request.id)?;
                 claimant(&transaction, &current.id, &reviewer)?;
                 let settled_at = crate::broker::now();
+                let mut wrote_history = false;
                 match request.state {
                     super::RequestState::Completed { result, .. } => {
                         let latest = draft::read(&transaction, &current.id, &reviewer)?;
@@ -433,7 +435,7 @@ impl Receipts {
                         execution.reviewer = Some(reviewer.clone());
                         execution.provenance.completed_at = request.completed_at();
                         request.provenance = Some(execution.provenance.clone());
-                        executions::settle(&transaction, &execution, &request)?;
+                        wrote_history = executions::settle(&transaction, &execution, &request)?;
                         let followers = {
                             let mut statement = transaction.prepare(
                                 "SELECT data FROM requests WHERE execution_id=? AND status IN ('WAITING_HUMAN','DEFERRED')",
@@ -478,10 +480,14 @@ impl Receipts {
                     }
                 }
                 transaction.commit()?;
-                Ok(request)
+                Ok((request, wrote_history))
             })
             .await
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        if wrote_history {
+            self.note_history_grown();
+        }
+        Ok(request)
     }
 }
 

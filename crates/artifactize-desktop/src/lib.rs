@@ -1,7 +1,8 @@
 //! The artifactize desktop app: every live branch, its Runs and Current, and the waiting Human
 //! reviews in one Tauri window.
 //!
-//! The Rust side owns no state of its own beyond UI snapshots: it reads through the library's
+//! The Rust side owns no state of its own beyond UI snapshots and the schedules it keeps for
+//! scheduled verifies ([`schedule`]): it reads through the library's
 //! [`artifactize_core::monitor::live::Loader`] and acts through the same
 //! [`artifactize_core::review::Job`]s as the terminal review. Commands and events are typed with
 //! tauri-specta; [`bindings`] is the single list of what the frontend may call.
@@ -22,6 +23,7 @@ mod launch;
 mod release;
 mod request;
 mod runtimes;
+mod schedule;
 mod settings;
 mod status;
 mod tools;
@@ -52,6 +54,9 @@ pub fn bindings<R: tauri::Runtime>() -> Builder<R> {
             chat::chat_set_target,
             chat::chat_set_view,
             chat::chat_set_worktree,
+            chat::chat_rename,
+            chat::chat_shelve,
+            chat::chat_remove,
             chat::chat_latest_for_branch,
             chat::chat_default_target,
             chat::chat_list,
@@ -59,8 +64,14 @@ pub fn bindings<R: tauri::Runtime>() -> Builder<R> {
             chat::chat_open_agent_session,
             chat::chat_branches,
             chat::chat_mark_seen,
+            chat::chat_look,
             chat::chat_open,
+            chat::side::chat_side_create,
+            chat::side::chat_side_chats,
+            chat::side::chat_side_open,
+            chat::changes::chat_changes,
             chat::chat_send,
+            chat::chat_prespawn,
             chat::chat_permission_respond,
             chat::chat_question_respond,
             chat::chat_trust_grant,
@@ -68,6 +79,19 @@ pub fn bindings<R: tauri::Runtime>() -> Builder<R> {
             chat::chat_trust_revoke,
             chat::chat_stop,
             chat::chat_open_link,
+            chat::mention::chat_mentions,
+            chat::plan::chat_plan_artifacts,
+            chat::first_run::chat_open_project,
+            chat::first_run::chat_first_run,
+            chat::first_run::chat_starters,
+            chat::commit::chat_commit_offer,
+            chat::mcp::chat_mcp_list,
+            chat::mcp::chat_mcp_add,
+            chat::mcp::chat_mcp_edit,
+            chat::mcp::chat_mcp_remove,
+            chat::mcp::chat_mcp_set_enabled,
+            chat::mcp::chat_mcp_set_builtin_enabled,
+            chat::mcp::chat_mcp_capabilities,
             browse::browse,
             browse::redraw,
             browse::pane_complete,
@@ -140,6 +164,7 @@ pub fn bindings<R: tauri::Runtime>() -> Builder<R> {
             settings::agent_logout,
             settings::agent_update,
             settings::chat_agents_list,
+            settings::chat_agent_catalogues,
             settings::chat_agent_probe,
             settings::chat_agent_custom_save,
             settings::chat_agent_custom_remove,
@@ -152,12 +177,22 @@ pub fn bindings<R: tauri::Runtime>() -> Builder<R> {
             settings::remote_push,
             settings::signoff_grace,
             settings::signoff_grace_set,
+            settings::usage_report,
+            settings::chat_session_usage,
+            chat::notice::notify,
+            schedule::schedules,
+            schedule::schedule_save,
+            schedule::schedule_turn,
+            schedule::schedule_remove,
+            schedule::schedule_run,
         ])
         .events(collect_events![
             watch::StateChanged,
             watch::RunFinished,
             viewer::ActiveReviewChanged,
             watch::SessionChanged,
+            chat::ChatAttention,
+            schedule::SchedulesChanged,
             human::log::HumanToolLog,
             human::draft::HumanDraftChanged,
             graph::current::CurrentChanged
@@ -184,6 +219,7 @@ pub struct App {
     pub launch: Launch,
     chat: chat::Chat,
     chat_worktrees: watch::ChatWorktrees,
+    mentions: Arc<chat::mention::Mentions>,
     browse: browse::Browse,
     code: code::Saved,
     human: human::Reviews,
@@ -194,6 +230,8 @@ pub struct App {
     generation: generation::Generation,
     viewers: viewer::Sessions,
     windows: windows::Windows,
+    notices: chat::notice::Notices,
+    schedules: schedule::Schedules,
 }
 
 impl App {
@@ -203,6 +241,11 @@ impl App {
             code: code::Saved::default(),
             chat: chat::Chat::new(&launch.state, launch.chat_state.as_deref()),
             chat_worktrees: watch::ChatWorktrees::default(),
+            schedules: schedule::Schedules::new(
+                &launch.state,
+                std::sync::Arc::new(schedule::SystemClock),
+            ),
+            mentions: Arc::default(),
             launch,
             human: human::Reviews::default(),
             currents: Arc::default(),
@@ -212,6 +255,7 @@ impl App {
             generation: generation::Generation::default(),
             viewers: viewer::Sessions::default(),
             windows: windows::Windows::default(),
+            notices: chat::notice::Notices::default(),
         }
     }
 
@@ -265,6 +309,7 @@ impl App {
     pub fn close(&self) -> impl std::future::Future<Output = ()> + use<> {
         self.human.cancel_all();
         self.chat.close();
+        self.schedules.close();
         self.viewers.reset();
         let scans = self.currents.stop();
         let sign_ins = self.settings.close();
@@ -281,6 +326,7 @@ pub fn app<R: tauri::Runtime>(builder: tauri::Builder<R>, launch: Launch) -> tau
     let commands = specta.invoke_handler();
     builder
         .manage(App::new(launch))
+        .plugin(tauri_plugin_notification::init())
         .invoke_handler(move |invoke| {
             #[cfg(feature = "e2e")]
             if invoke.message.command() == "e2e_input" {
@@ -296,6 +342,12 @@ pub fn app<R: tauri::Runtime>(builder: tauri::Builder<R>, launch: Launch) -> tau
             app.state::<App>().chat.on_change(move |session| {
                 let _ = tauri_specta::Event::emit(&watch::SessionChanged { session }, &changed);
             });
+            let told = app.handle().clone();
+            app.state::<App>().chat.on_attention(move |attention| {
+                let _ = tauri_specta::Event::emit(&attention, &told);
+            });
+            app.state::<App>().notices.attach(app.handle().clone());
+            app.state::<App>().schedules.attach(app.handle().clone());
             let command_state = state.clone();
             tauri::async_runtime::spawn_blocking(move || {
                 if let Err(error) =

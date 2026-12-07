@@ -2,9 +2,9 @@
 // ID, a newer release, refreshing and quitting.
 import assert from "node:assert/strict";
 import { standInBrowser, browserHandoffs } from "../fixtures/browser.ts";
-import { REVIEW_FINDING, addRepository, addWorktree, addWorktrees, createEmpty, createRelease, createReviewed, declareRelease, environment, newFixture, orderRuns, removeWorktree, request, verifyWorktree } from "../fixtures/repo.ts";
+import { REVIEW_FINDING, addRepository, addWorktree, addWorktrees, createChecking, createEmpty, createRelease, createReviewed, environment, orderRuns, removeWorktree, request, verifyWorktree } from "../fixtures/repo.ts";
 import { shortcutLabel } from "../platform.ts";
-import { nativePath, readText, writeText, serveLoopbackHttp } from "../portable.ts";
+import { nativePath, readText, readTextIfExists, writeText, serveLoopbackHttp } from "../portable.ts";
 import { scenario, type Scenario } from "../scenario.ts";
 
 /** An issue drafted on a claim before Release and quit. */
@@ -244,31 +244,73 @@ export const scenarios: Scenario[] = [
   }),
 
   scenario({
+    id: "refresh-saved-state",
+    title: "the palette's Refresh reloads branch stars from disk and rescans worktrees outside Chat's Current, without changing the selected Run",
+    journeys: ["J-REFRESH"],
+    prepare: async (own) => {
+      const fixture = await createRelease(own);
+      return { fixture, args: ["--repo", fixture.repo], data: { run: request(fixture).runId } };
+    },
+    run: async (app, { fixture, data: { run } }) => {
+      const original = "repo  master";
+      const added = "repo  refreshed-worktree";
+      const stars = nativePath(fixture.state, "starred-branches.json");
+      await app.graph.titled(run);
+      await app.pane.star(original);
+      assert.equal((await app.pane.branch(original)).starred, true);
+      assert.ok(!(await app.pane.branches()).some((branch) => branch.name === added), "only the original worktree exists before Refresh");
+      // A disk-only update to the fixture's saved stars sends no Run or review event. The live
+      // branch watcher can notice the new worktree, but it does not reset the saved star state.
+      writeText(stars, "[]\n");
+      assert.equal((await app.pane.branch(original)).starred, true, "Verify still shows the old saved star");
+      addWorktree(fixture, "refreshed-worktree");
+      await app.command("Refresh");
+      await app.until(async () => (await app.pane.branches()).some((branch) => branch.name === original && !branch.starred),
+        "the manual Refresh reloads the persisted branch stars");
+      // The rescan may land after the stars reload, so the list is awaited rather than read once.
+      await app.until(async () => (await app.pane.branches()).some((branch) => branch.name === added),
+        "the refreshed branch list shows the worktree added on disk");
+      assert.equal(await app.graph.title(), run, "Refresh keeps the Run selected");
+      // The same command while Review is in front still reloads the saved state.
+      await app.pane.star(original);
+      await app.mode("Review");
+      writeText(stars, "[]\n");
+      await app.command("Refresh");
+      assert.equal(await app.currentMode(), "Review", "Refresh leaves Review in front");
+      await app.mode("Verify");
+      await app.pane.branch(original, (branch) => !branch.starred, "Refresh from Review also reloaded the persisted star");
+    },
+  }),
+
+  scenario({
     id: "refresh",
     title: "the palette's Refresh reloads the shown Current's declarations without checking content",
     journeys: ["J-REFRESH"],
     prepare: async (own) => {
-      const fixture = newFixture(own);
-      declareRelease(fixture);
-      return { fixture, args: ["graph", "--repo", fixture.repo], data: { definition: nativePath(fixture.repo, ".artifactize", "release.artf") } };
+      const fixture = createChecking(own);
+      return { fixture, args: ["graph", "--repo", fixture.repo], data: { definition: nativePath(fixture.repo, ".artifactize", "other.artf"), runs: fixture.runs } };
     },
-    run: async (app, { data: { definition } }) => {
+    run: async (app, { data: { definition, runs } }) => {
       await app.chat.createFromDialog("repo / master");
       await app.chat.show("Graph");
-      await app.graph.node("a:release");
-      await app.graph.open("a:release", "Artifact release");
-      await app.detail.openEval("release/signoff");
-      await app.graph.node("a:release", (node) => !node.label.includes("not checked"), "the selected Artifact's check finished");
-      assert.equal((await app.detail.summary()).instruction, "Read the release notes and approve them.");
+      await app.graph.node("a:slow", (node) => node.label === "slow: not checked", "slow starts unchecked");
+      await app.graph.open("a:other", "Artifact other");
+      await app.detail.openEval("other/signoff");
+      await app.graph.node("a:other", (node) => !node.label.includes("not checked"), "the selected Artifact's check finished");
+      assert.equal((await app.detail.summary()).instruction, "Approve other.");
       // What only a Refresh shows is a change in the Current's worktree. A change of the state
       // or of the branches reaches the open app without a reload too (J-LIVE, J-BRANCHES), so a
       // Run or a branch listed after a Refresh would show nothing of the Refresh itself.
-      writeText(definition, readText(definition).replace("Read the release notes and approve them.", "Read the release notes again."));
+      writeText(definition, readText(definition).replace("Approve other.", "Read the notes again."));
       const title = await app.graph.title();
-      assert.equal((await app.detail.summary()).instruction, "Read the release notes and approve them.", "the change on disk does not show before the Refresh");
+      assert.equal((await app.detail.summary()).instruction, "Approve other.", "the change on disk does not show before the Refresh");
       await app.command("Refresh");
-      await app.detail.summaryUntil((summary) => summary.instruction === "Read the release notes again.", "the Refresh read the changed definition");
+      await app.detail.summaryUntil((summary) => summary.instruction === "Read the notes again.", "the Refresh read the changed definition");
       assert.equal(await app.graph.title(), title, "on the same view");
+      assert.equal(await app.graph.scan(), "Workspace not checked", "Refresh did not start a workspace check");
+      assert.equal((await app.graph.node("a:other")).label, "other: not checked", "Refresh did not recheck the open Artifact");
+      assert.equal((await app.graph.node("a:slow")).label, "slow: not checked");
+      assert.equal(readTextIfExists(runs), null, "Refresh never ran the fixture's gated content fingerprint");
     },
   }),
 ];

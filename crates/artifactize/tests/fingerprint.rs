@@ -44,6 +44,9 @@ impl Fixture {
         let mut command = Command::new(support::os::cli());
         // Its own process group, so Ctrl-Break reaches it alone on Windows.
         support::os::new_group(&mut command)
+            .env("ARTIFACTIZE_REMOTE", "off")
+            .env_remove("ARTIFACTIZE_REMOTE_TOKEN")
+            .env_remove("ARTIFACTIZE_REMOTE_SHARE")
             .arg("--repo")
             .arg(&self.repo)
             .arg("--state-dir")
@@ -231,12 +234,17 @@ async fn fingerprint_timeout_refuses_even_a_value_printed_before_the_deadline() 
     };
     let selection = Selection::All;
     let options = VerifyOptions::default();
-    let status = artifactize_core::project::status(
+    let offline = std::collections::BTreeMap::from([(
+        std::ffi::OsString::from("ARTIFACTIZE_REMOTE"),
+        std::ffi::OsString::from("off"),
+    )]);
+    let status = artifactize_core::project::status_in(
         &fixture.repo,
         Some(&fixture.state),
         &selection,
         &options,
         CancellationToken::new(),
+        Some(&offline),
     );
     tokio::pin!(status);
     const READY_BOUND: Duration = Duration::from_secs(20);

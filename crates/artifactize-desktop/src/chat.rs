@@ -12,12 +12,23 @@ use crate::{
     ids::{RunKey, SessionKey},
 };
 
+pub(crate) mod changes;
+pub(crate) mod commit;
+pub(crate) mod first_run;
+pub(crate) mod fix;
+pub(crate) mod mcp;
+pub(crate) mod mention;
+pub(crate) mod notice;
+pub(crate) mod plan;
 pub(crate) mod plugin;
 mod run_link;
 mod service;
+pub(crate) mod side;
+mod signals;
 
 pub(crate) use crate::browse::RunOrigin;
 pub(crate) use service::{Chat, unexpected};
+pub use signals::ChatAttention;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "snake_case")]
@@ -318,12 +329,13 @@ pub enum ChatActivity {
     Idle,
     /// A turn runs.
     Running,
-    /// A turn runs and waits for an answer to a permission request.
+    /// A turn runs and waits on a person: an answer to a permission request or to a blocking
+    /// agent question, which the library reports alike as `waiting_permission`.
     WaitingPermission,
 }
 
 impl ChatActivity {
-    /// From the library's live flags; a permission waits only while its turn runs.
+    /// From the library's live flags; a permission or a question waits only while its turn runs.
     fn new(running: bool, waiting_permission: bool) -> Self {
         match (running, waiting_permission) {
             (false, _) => Self::Idle,
@@ -340,11 +352,45 @@ pub enum ChatSessionView {
     Graph,
 }
 
+/// Where a session stands among the others: listed, pinned first in its project, or archived
+/// out of the Pane's list, read-only until it is unarchived.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum ChatShelf {
+    Listed,
+    Pinned,
+    Archived,
+}
+
+impl From<client::Shelf> for ChatShelf {
+    fn from(shelf: client::Shelf) -> Self {
+        match shelf {
+            client::Shelf::Listed => Self::Listed,
+            client::Shelf::Pinned => Self::Pinned,
+            client::Shelf::Archived => Self::Archived,
+        }
+    }
+}
+
+impl From<ChatShelf> for client::Shelf {
+    fn from(shelf: ChatShelf) -> Self {
+        match shelf {
+            ChatShelf::Listed => Self::Listed,
+            ChatShelf::Pinned => Self::Pinned,
+            ChatShelf::Archived => Self::Archived,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatSession {
     pub id: SessionKey,
+    /// The name it is shown by: a person's, else the title its agent or first message gave it.
     pub title: String,
+    /// The name a person gave it, if any.
+    pub name: Option<String>,
+    pub shelf: ChatShelf,
     pub worktree: PathKey,
     pub project: String,
     pub branch: String,
@@ -358,6 +404,11 @@ pub struct ChatSession {
     pub legacy_migration_notice: bool,
     pub outcome: Option<ChatOutcome>,
     pub unseen: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mcp: Option<mcp::ChatSessionMcp>,
+    /// The session this one is a side chat of (J-CHAT-SIDE).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub side_of: Option<SessionKey>,
 }
 
 impl From<client::Session> for ChatSession {
@@ -374,6 +425,8 @@ impl From<client::Session> for ChatSession {
         Self {
             id: session_key(&session.id),
             title: session.title,
+            name: session.name,
+            shelf: session.shelf.into(),
             worktree: PathKey::new(&session.worktree),
             project: label.project,
             branch: label.branch,
@@ -390,6 +443,8 @@ impl From<client::Session> for ChatSession {
             legacy_migration_notice,
             outcome,
             unseen,
+            mcp: session.mcp.map(Into::into),
+            side_of: session.side_of.as_ref().map(session_key),
         }
     }
 }
@@ -467,6 +522,8 @@ pub enum ChatToolKind {
     Command,
     /// A tool of the Artifactize plugin: it starts, reads or cancels a Run.
     Verify,
+    /// The agent asks to change its session mode, such as leaving plan mode (ACP `switch_mode`).
+    SwitchMode,
     Other,
 }
 
@@ -476,6 +533,7 @@ impl From<client::ToolKind> for ChatToolKind {
             client::ToolKind::Read => Self::Read,
             client::ToolKind::Edit => Self::Edit,
             client::ToolKind::Command => Self::Command,
+            client::ToolKind::SwitchMode => Self::SwitchMode,
             client::ToolKind::Other => Self::Other,
         }
     }
@@ -577,6 +635,15 @@ pub enum ChatToolContent {
         output: String,
         truncated: bool,
     },
+    /// A file, folder, Artifact or Run the person named with `@` (J-CHAT-MENTION).
+    Mention {
+        mention: mention::ChatMention,
+    },
+    /// The summary of session `session`'s conversation a side chat's first message carried
+    /// (J-CHAT-SIDE).
+    Summary {
+        session: SessionKey,
+    },
 }
 
 /// Images the conversation shows inline; any other type is named, never rendered.
@@ -631,11 +698,17 @@ pub enum ChatAttachment {
     },
     /// A link, sent as it was written and never opened by the app.
     Link { uri: String },
+    /// A file, folder, Artifact or Run of the session's checkout, named with `@`; read in the
+    /// checkout when the message is sent (J-CHAT-MENTION).
+    Mention { mention: mention::ChatMention },
 }
 
-impl From<ChatAttachment> for client::ContentBlock {
-    fn from(attachment: ChatAttachment) -> Self {
-        match attachment {
+/// What the composer read goes as it is; a mention is read in the session's checkout first.
+impl TryFrom<ChatAttachment> for client::ContentBlock {
+    type Error = mention::ChatMention;
+
+    fn try_from(attachment: ChatAttachment) -> Result<Self, Self::Error> {
+        Ok(match attachment {
             ChatAttachment::Image { mime_type, data } => Self::Image {
                 mime_type,
                 data: Some(data),
@@ -654,7 +727,8 @@ impl From<ChatAttachment> for client::ContentBlock {
                 truncated: false,
             },
             ChatAttachment::Link { uri } => Self::ResourceLink(client::Link { uri, label: None }),
-        }
+            ChatAttachment::Mention { mention } => return Err(mention),
+        })
     }
 }
 
@@ -887,6 +961,10 @@ pub enum ChatBlock {
     Notice {
         text: String,
     },
+    /// A Task the agent started, how it stands and its links (CC-TYPED).
+    Task {
+        task: ChatTask,
+    },
     /// A message's image, audio, resource or link, in its place among the message's text.
     Content {
         content: ChatToolContent,
@@ -900,6 +978,85 @@ pub enum ChatBlock {
     Run {
         card: ChatRun,
     },
+}
+
+/// A Task the agent started (CC-TYPED); one that refers to a Run shows as its Run reference
+/// (DS-RUN-REFERENCE), and any other as a quiet line.
+#[derive(Debug, Clone, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatTask {
+    pub id: String,
+    pub tool: String,
+    pub status: ChatTaskStatus,
+    pub message: Option<String>,
+    pub result: Option<String>,
+    pub links: Vec<ChatLink>,
+    /// The Runs its links name, in order.
+    pub runs: Vec<RunKey>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum ChatTaskStatus {
+    Working,
+    InputRequired,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+impl From<client::TaskStatus> for ChatTaskStatus {
+    fn from(status: client::TaskStatus) -> Self {
+        match status {
+            client::TaskStatus::Working => Self::Working,
+            client::TaskStatus::InputRequired => Self::InputRequired,
+            client::TaskStatus::Completed => Self::Completed,
+            client::TaskStatus::Failed => Self::Failed,
+            client::TaskStatus::Cancelled => Self::Cancelled,
+        }
+    }
+}
+
+/// A link as the agent's server gave it, not interpreted.
+#[derive(Debug, Clone, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatLink {
+    pub uri: String,
+    pub label: Option<String>,
+}
+
+impl From<client::Task> for ChatTask {
+    fn from(task: client::Task) -> Self {
+        let runs = task
+            .links
+            .iter()
+            .filter_map(|link| run_link::linked(&link.uri))
+            .fold(Vec::new(), |mut runs, run| {
+                if !runs.contains(&run) {
+                    runs.push(run);
+                }
+                runs
+            })
+            .into_iter()
+            .map(RunKey::from)
+            .collect();
+        Self {
+            id: task.id,
+            tool: task.tool,
+            status: task.status.into(),
+            message: task.message,
+            result: task.result,
+            links: task
+                .links
+                .into_iter()
+                .map(|link| ChatLink {
+                    uri: link.uri,
+                    label: link.label,
+                })
+                .collect(),
+            runs,
+        }
+    }
 }
 
 impl From<client::Block> for ChatBlock {
@@ -999,11 +1156,7 @@ impl From<client::Block> for ChatBlock {
             client::Block::Content { content } => Self::Content {
                 content: content.into(),
             },
-            client::Block::Task { task } => Self::Notice {
-                text: task
-                    .message
-                    .unwrap_or_else(|| format!("{}: {:?}", task.tool, task.status)),
-            },
+            client::Block::Task { task } => Self::Task { task: task.into() },
             client::Block::Links { links } => Self::Notice {
                 text: links
                     .into_iter()
@@ -1048,6 +1201,9 @@ pub struct ChatTurn {
     pub attachments: Vec<ChatToolContent>,
     pub blocks: Vec<ChatBlock>,
     pub state: ChatTurnState,
+    /// What the agent reported it changed in the turn, when it changed a file (J-CHAT-CHANGES).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changes: Option<changes::ChatChangeSummary>,
 }
 
 #[derive(Debug, Clone, Serialize, Type)]
@@ -1287,7 +1443,7 @@ pub async fn chat_default_target(
     }
 }
 
-/// Create an empty Chat session for the chosen worktree; `null` leaves its target unset.
+/// Create an empty Chat session. Without an explicit selection, the daemon uses its cached default.
 #[tauri::command]
 #[specta::specta]
 pub async fn chat_create(
@@ -1296,10 +1452,15 @@ pub async fn chat_create(
     branch: Option<BranchKey>,
     selection: Option<ChatTarget>,
 ) -> Result<ChatSession, Failure> {
-    let request = Request::Create {
-        workspace: worktree.to_path(),
-        branch: branch.as_ref().map(chat_place),
-        target: selection.map(TryInto::try_into).transpose()?,
+    let workspace = worktree.to_path();
+    let branch = branch.as_ref().map(chat_place);
+    let request = match selection {
+        Some(selection) => Request::Create {
+            workspace,
+            branch,
+            target: Some(selection.try_into()?),
+        },
+        None => Request::CreateDefault { workspace, branch },
     };
     session_reply(&app, request, Failure::Action).await
 }
@@ -1323,6 +1484,46 @@ pub async fn chat_set_worktree(
     session_reply(&app, request, Failure::Action).await
 }
 
+/// Name a session; `null` or a blank name gives it back the title its agent or first message
+/// gave it.
+#[tauri::command]
+#[specta::specta]
+pub async fn chat_rename(
+    app: tauri::State<'_, App>,
+    id: SessionKey,
+    name: Option<String>,
+) -> Result<ChatSession, Failure> {
+    let request = Request::Rename {
+        id: session_id(id),
+        name,
+    };
+    session_reply(&app, request, Failure::Action).await
+}
+
+/// Pin, unpin, archive or unarchive a session. Archiving closes its agent's session; the
+/// library refuses it while a turn runs.
+#[tauri::command]
+#[specta::specta]
+pub async fn chat_shelve(
+    app: tauri::State<'_, App>,
+    id: SessionKey,
+    shelf: ChatShelf,
+) -> Result<ChatSession, Failure> {
+    let request = Request::Shelve {
+        id: session_id(id),
+        shelf: shelf.into(),
+    };
+    session_reply(&app, request, Failure::Action).await
+}
+
+/// Remove a session and its conversation from Artifactize for good. The agent's own record of
+/// its session stays: ACP has no way to delete it. `false` when it was already gone.
+#[tauri::command]
+#[specta::specta]
+pub async fn chat_remove(app: tauri::State<'_, App>, id: SessionKey) -> Result<bool, Failure> {
+    flag(&app, Request::Remove { id: session_id(id) }).await
+}
+
 /// Save the selected Chat target (ACP agent + config, or direct HTTP model + effort) for the
 /// next turn without sending a message.
 #[tauri::command]
@@ -1339,7 +1540,8 @@ pub async fn chat_set_target(
     session_reply(&app, request, Failure::Action).await
 }
 
-/// List saved sessions newest first. `null` applies no worktree or query filter.
+/// List saved sessions newest first, each project's pinned ones first. `null` applies no
+/// worktree or query filter; archived sessions are listed only for `is:archived`.
 #[tauri::command]
 #[specta::specta]
 pub async fn chat_list(
@@ -1347,11 +1549,13 @@ pub async fn chat_list(
     worktree: Option<PathKey>,
     query: Option<String>,
 ) -> Result<Vec<ChatSession>, Failure> {
+    let whole = worktree.is_none() && query.is_none();
     let Reply::Sessions(sessions) = app
         .chat
         .call(Request::Sessions {
             worktree: worktree.map(|key| key.to_path()),
             query,
+            with_archived: false,
         })
         .await
         .map_err(Failure::Read)?
@@ -1359,6 +1563,7 @@ pub async fn chat_list(
         return Err(Failure::Read(service::unexpected()));
     };
     app.chat_worktrees.watch(&sessions);
+    app.chat.observe(&sessions, whole);
     Ok(sessions.into_iter().map(Into::into).collect())
 }
 
@@ -1497,11 +1702,21 @@ pub async fn chat_set_view(
 #[tauri::command]
 #[specta::specta]
 pub async fn chat_mark_seen(app: tauri::State<'_, App>, id: SessionKey) -> Result<(), Failure> {
+    let id = session_id(id);
     app.chat
-        .call(Request::MarkSeen { id: session_id(id) })
+        .call(Request::MarkSeen { id: id.clone() })
         .await
-        .map(|_| ())
-        .map_err(Failure::Action)
+        .map_err(Failure::Action)?;
+    app.chat.seen(&id);
+    Ok(())
+}
+
+/// The session the person looks at: Chat shown with it open, or `null` while Chat is not
+/// shown. It leaves the bar's Chat count, which is told again and returned (J-CHAT-ATTENTION).
+#[tauri::command]
+#[specta::specta]
+pub fn chat_look(app: tauri::State<'_, App>, id: Option<SessionKey>) -> ChatAttention {
+    app.chat.look(id.map(session_id))
 }
 
 /// Read a session, its conversation with its Run references, and live ACP configOptions,
@@ -1509,32 +1724,44 @@ pub async fn chat_mark_seen(app: tauri::State<'_, App>, id: SessionKey) -> Resul
 #[tauri::command]
 #[specta::specta]
 pub async fn chat_open(app: tauri::State<'_, App>, id: SessionKey) -> Result<ChatView, Failure> {
+    let view = app.chat.open(session_id(id)).await.map_err(Failure::Read)?;
+    Ok(chat_view(&app, view).await)
+}
+
+/// A session as the library read it, as this app shows it.
+async fn chat_view(app: &App, view: client::View) -> ChatView {
     let client::View {
         session,
         turns,
         live_config_options,
         agent,
         handoff_from,
-    } = app.chat.open(session_id(id)).await.map_err(Failure::Read)?;
+    } = view;
     app.chat_worktrees.watch(std::slice::from_ref(&session));
     let activity = ChatActivity::new(session.running, session.waiting_permission);
-    Ok(ChatView {
+    let root = artifactize_tools::files::path_text(&session.worktree);
+    ChatView {
         session: session.into(),
         activity,
-        turns: conversation(app.chat.verify_state(), turns).await,
+        turns: conversation(app.chat.verify_state(), &root, turns).await,
         live_config_options: live_config_options.into_iter().map(Into::into).collect(),
         agent: agent.into(),
         handoff_from,
-    })
+    }
 }
 
 /// The turns as this app shows them. A Run a block refers to becomes one Run reference where
 /// the conversation first refers to it, read through the Verify library; later references to
 /// the same Run add nothing, and a Task or links with no Run read as a quiet line.
-async fn conversation(state: &std::path::Path, turns: Vec<client::Turn>) -> Vec<ChatTurn> {
+async fn conversation(
+    state: &std::path::Path,
+    root: &str,
+    turns: Vec<client::Turn>,
+) -> Vec<ChatTurn> {
     let mut referred = std::collections::BTreeSet::new();
     let mut shown = Vec::with_capacity(turns.len());
     for turn in turns {
+        let changed = changes::changes(&turn.blocks, root);
         let mut blocks = Vec::with_capacity(turn.blocks.len());
         for block in turn.blocks {
             let refers = run_link::runs(&block);
@@ -1553,7 +1780,6 @@ async fn conversation(state: &std::path::Path, turns: Vec<client::Turn>) -> Vec<
                         blocks.push(client::Block::Links { links: others }.into());
                     }
                 }
-                client::Block::Task { .. } if !refers.is_empty() => {}
                 block => blocks.push(block.into()),
             }
             for run in new {
@@ -1564,9 +1790,17 @@ async fn conversation(state: &std::path::Path, turns: Vec<client::Turn>) -> Vec<
         }
         shown.push(ChatTurn {
             user: turn.user,
-            attachments: turn.attachments.into_iter().map(Into::into).collect(),
+            attachments: turn
+                .attachments
+                .into_iter()
+                .map(|content| match mention::sent(&content) {
+                    Some(mention) => ChatToolContent::Mention { mention },
+                    None => side::summary(&content).unwrap_or_else(|| content.into()),
+                })
+                .collect(),
             blocks,
             state: turn.state.into(),
+            changes: (!changed.is_empty()).then(|| changes::summary(&changed)),
         });
     }
     shown
@@ -1583,17 +1817,34 @@ pub async fn chat_send(
     attachments: Vec<ChatAttachment>,
     selection: Option<ChatTarget>,
 ) -> Result<ChatSendResult, Failure> {
+    let id = session_id(id);
+    let attachments = mention::contents(&app, &id, attachments).await?;
     let request = Request::Send {
-        id: session_id(id),
+        id,
         text,
         target: selection.map(TryInto::try_into).transpose()?,
-        attachments: attachments.into_iter().map(Into::into).collect(),
+        attachments,
     };
     match app.chat.call(request).await.map_err(Failure::Action)? {
         Reply::Accepted => Ok(ChatSendResult::Accepted),
         Reply::TrustRequired(requirement) => Ok(ChatSendResult::TrustRequired {
             requirement: Box::new((*requirement).into()),
         }),
+        _ => Err(Failure::Action(service::unexpected())),
+    }
+}
+
+/// Prepare an unused ACP session in the background, only if Workspace Trust already allows it.
+#[tauri::command]
+#[specta::specta]
+pub async fn chat_prespawn(app: tauri::State<'_, App>, id: SessionKey) -> Result<(), Failure> {
+    match app
+        .chat
+        .call(Request::Prespawn { id: session_id(id) })
+        .await
+        .map_err(Failure::Action)?
+    {
+        Reply::Accepted => Ok(()),
         _ => Err(Failure::Action(service::unexpected())),
     }
 }
@@ -1716,6 +1967,8 @@ async fn session_reply(
     match app.chat.call(request).await.map_err(failure)? {
         Reply::Session(session) => {
             app.chat_worktrees.watch(std::slice::from_ref(&session));
+            // An archived session leaves the bar's count at once (J-CHAT-ATTENTION).
+            app.chat.observe(std::slice::from_ref(&session), false);
             Ok((*session).into())
         }
         _ => Err(failure(service::unexpected())),
@@ -1755,7 +2008,7 @@ async fn open_web_link<O: Future<Output = std::io::Result<()>>>(
         .map_err(|error| Failure::Action(format!("Cannot open link: {error}")))
 }
 
-fn session_id(key: SessionKey) -> SessionId {
+pub(crate) fn session_id(key: SessionKey) -> SessionId {
     key.into_inner()
         .as_str()
         .parse()
@@ -1912,6 +2165,7 @@ mod tests {
         };
         let shown = conversation(
             state.path(),
+            "/repo",
             vec![
                 turn(vec![task, other, links]),
                 turn(vec![Block::Links {
@@ -1926,6 +2180,15 @@ mod tests {
                 .map(|block| match block {
                     ChatBlock::Run { card } => format!("run {}", card.id.clone().into_inner()),
                     ChatBlock::Notice { text } => format!("notice {text}"),
+                    ChatBlock::Task { task } => format!(
+                        "task {} {}",
+                        task.id,
+                        task.runs
+                            .iter()
+                            .map(|run| run.clone().into_inner().to_string())
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    ),
                     _ => "other".into(),
                 })
                 .collect::<Vec<_>>()
@@ -1933,8 +2196,9 @@ mod tests {
         assert_eq!(
             kinds(&shown[0]),
             [
+                "task task run-one",
                 "run run-one",
-                "notice Working elsewhere",
+                "task other ",
                 "notice https://example.test/report"
             ]
         );

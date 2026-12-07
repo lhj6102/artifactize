@@ -346,3 +346,30 @@ async fn a_run_keeps_the_code_it_read_apart_from_its_definitions() {
     );
     drop(receipts);
 }
+
+#[tokio::test]
+async fn a_surface_reads_a_runs_code_through_the_library() {
+    let (_root, state, receipts, first) = fixture().await;
+    let repo = first.repo_path.clone();
+    let definitions = with_sources(2, 3, 200, None);
+    receipts
+        .create_run(&run("run-2", &repo, &state, definitions.clone()), &[])
+        .await
+        .unwrap();
+    let saved = crate::monitor::code::saved(&state, &"run-2".parse().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(&saved.0).unwrap(),
+        definitions["sources"]
+    );
+    // A Run saved before Runs kept their code has none.
+    assert_eq!(
+        crate::monitor::code::saved(&state, &"run-1".parse().unwrap())
+            .await
+            .unwrap(),
+        None
+    );
+    drop(receipts);
+}

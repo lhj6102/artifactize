@@ -16,6 +16,7 @@ use sha2::{Digest, Sha256};
 
 use crate::State;
 use crate::{
+    launcher::Sources,
     platform,
     storage::{Storage, Tokens},
     workspace as repository,
@@ -179,6 +180,10 @@ pub(crate) fn hex_digest(bytes: &[u8]) -> String {
 /// Read all saved Workspace Trust records.
 pub fn list_trust(state: &State, repo: Option<&Path>) -> Result<Vec<TrustRecord>, String> {
     let storage = Storage::inspect(state, repo, Tokens::Trust)?;
+    trust_records(&storage)
+}
+
+fn trust_records(storage: &Storage) -> Result<Vec<TrustRecord>, String> {
     Ok(storage
         .read::<SavedTrust>(TRUST_FILE)?
         .unwrap_or_default()
@@ -194,11 +199,49 @@ pub fn check_trust(
     scope: &TrustScope,
     fingerprint: &LauncherFingerprint,
 ) -> Result<Result<(), TrustRequirement>, String> {
-    let entries = list_trust(state, repo)?;
+    Ok(needed(
+        &list_trust(state, repo)?,
+        agent_id,
+        agent_name,
+        scope,
+        fingerprint,
+    )
+    .map_or(Ok(()), Err))
+}
+
+/// Read consent again, using the fresh source roots of this same admission operation.
+pub(crate) fn check_launch_trust(
+    state: &State,
+    repo: &Path,
+    sources: &Sources,
+    agent_id: &AgentId,
+    agent_name: &str,
+    scope: &TrustScope,
+    fingerprint: &LauncherFingerprint,
+) -> Result<Result<(), TrustRequirement>, String> {
+    let storage = Storage::inspect_launch(state, Some(repo), sources, Tokens::Trust)
+        .map_err(|error| error.to_string())?;
+    Ok(needed(
+        &trust_records(&storage)?,
+        agent_id,
+        agent_name,
+        scope,
+        fingerprint,
+    )
+    .map_or(Ok(()), Err))
+}
+
+fn needed(
+    entries: &[TrustRecord],
+    agent_id: &AgentId,
+    agent_name: &str,
+    scope: &TrustScope,
+    fingerprint: &LauncherFingerprint,
+) -> Option<TrustRequirement> {
     if entries.iter().any(|entry| {
         &entry.agent_id == agent_id && &entry.scope == scope && &entry.fingerprint == fingerprint
     }) {
-        return Ok(Ok(()));
+        return None;
     }
     let changed_binary = entries
         .iter()
@@ -212,14 +255,14 @@ pub fn check_trust(
             "{agent_name} will run natively in this workspace and can read repository settings, hooks and MCP configs before any permission prompt."
         )
     };
-    Ok(Err(TrustRequirement {
+    Some(TrustRequirement {
         agent_id: agent_id.clone(),
         agent_name: agent_name.to_owned(),
         scope: scope.clone(),
         fingerprint: fingerprint.clone(),
         disclosure: scope.disclosure().to_owned(),
         reason,
-    }))
+    })
 }
 
 /// Grant (or update) consent for `(agent_id, scope, fingerprint)` under cross-window file lock.

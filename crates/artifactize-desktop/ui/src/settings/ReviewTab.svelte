@@ -1,6 +1,7 @@
 <script lang="ts">
-  // The sign-off idle grace, as `artifactize limits` shows and sets it: one line says what it
-  // is, and the seconds field holds the grace in force; only a failure to save is said.
+  // The Review tab (J-SET-SIGNOFF-GRACE): the sign-off idle grace, as `artifactize limits` shows
+  // and sets it. One line says what it is, and the seconds field holds the grace in force; only
+  // a failure to save is said.
   import { getSettingsState } from "./settings-state.svelte";
 
   const s = getSettingsState();

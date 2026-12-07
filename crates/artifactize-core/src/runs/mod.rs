@@ -1,5 +1,6 @@
 //! Artifactize-owned verification: durable submission, observation and explicit cancellation.
 pub(crate) mod engine;
+mod evidence;
 mod follow;
 #[cfg(test)]
 #[path = "tests/lifetime.rs"]
@@ -19,6 +20,7 @@ use crate::{
 };
 #[doc(hidden)]
 pub use engine::{BeforeRunHook, serve as serve_engine, serve_with_hook as serve_engine_with_hook};
+pub use evidence::{Evidence, SignedOff, SignoffVerdict, evidence};
 pub use follow::{Follow, FollowUpdate, RunFinished, reconcile_open, workspaces};
 pub use observe::{
     Counts, RunObservation, State, reconcile_interrupted, status, view, wait, wait_for_change,
@@ -30,7 +32,10 @@ pub use result::{
     RunVerdict, Signoff, completion, result,
 };
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 pub use summary::{
     Action, ActionRequest, ActionStatus, ActionWaitBound, INLINE_WAIT_SECONDS, RunActionSummary,
     SignoffStatus, WaitingSignoff, summary, wait_for_action,
@@ -209,6 +214,7 @@ pub struct Context {
     pub(crate) state: PathBuf,
     executable: PathBuf,
     origin: Origin,
+    pub(crate) env_overrides: BTreeMap<String, Option<String>>,
 }
 impl Context {
     /// The canonical repository this endpoint serves.
@@ -228,7 +234,20 @@ impl Context {
                 .map_err(|e| e.to_string())?,
             executable: executable.to_path_buf(),
             origin: Origin::Cli,
+            env_overrides: BTreeMap::new(),
         })
+    }
+
+    /// Disable remote review cache lookups for isolated test runs.
+    #[doc(hidden)]
+    pub fn without_remote(mut self) -> Self {
+        self.env_overrides
+            .insert("ARTIFACTIZE_REMOTE".into(), Some("off".into()));
+        self.env_overrides
+            .insert("ARTIFACTIZE_REMOTE_TOKEN".into(), None);
+        self.env_overrides
+            .insert("ARTIFACTIZE_REMOTE_SHARE".into(), None);
+        self
     }
     /// Resolve a Run reference on this state directory, including its owning repository.
     pub async fn for_run(
@@ -380,9 +399,16 @@ pub(crate) async fn reconcile(
     state: &Path,
     view: store::RunView,
 ) -> Result<store::RunView, String> {
-    if owner_died(view.run.status(), view.run.control.as_ref())? {
-        worker::recover(state, &view).await?;
-        return store::read_run(state, &view.run.id).await;
+    if !owner_died(view.run.status(), view.run.control.as_ref())? {
+        return Ok(view);
     }
-    Ok(view)
+    // The worker may have committed its verdict or handed off ownership after this
+    // snapshot but before we observed its exit. Only recover the same, still-open Run.
+    let fresh = store::read_run(state, &view.run.id).await?;
+    let owner = |view: &store::RunView| view.run.control.as_ref().map(|control| control.worker);
+    if fresh.run.status().is_open() && owner(&fresh) == owner(&view) {
+        worker::recover(state, &fresh).await?;
+        return store::read_run(state, &fresh.run.id).await;
+    }
+    Ok(fresh)
 }

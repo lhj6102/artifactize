@@ -14,9 +14,8 @@ use super::{
     VerifiedAcpLaunch, blocking, outbound, platform, process,
 };
 use crate::{
-    launcher::Sources,
     native::{self, Invocation, Kind, Link},
-    platform::codex_daemon,
+    platform::owned_codex,
 };
 
 pub(crate) struct Authority {
@@ -32,7 +31,6 @@ enum Slot {
     #[default]
     Vacant,
     Active(Box<DirectProcess>),
-    Shared(codex_daemon::Peer),
     Closed,
 }
 
@@ -46,10 +44,11 @@ impl Authority {
         redactor: &StreamRedactor,
         require_live: bool,
     ) -> Result<(), Problem> {
-        let inventory = self.launch.state.inventory();
-        let (_, directory) = self
+        let inputs = self.launch.workspace_inputs(&self.cwd)?;
+        let inventory = inputs.inventory.clone();
+        let (_, directory, _) = self
             .launch
-            .open_and_reverify_before_exec(&self.cwd, &self.environment, false, &inventory)
+            .open_and_reverify_before_exec(&self.cwd, inputs, &self.environment, false, &inventory)
             .map_err(|problem| match problem {
                 Problem::Failed(message) => Problem::Failed(redactor.redact_all(&message)),
                 other => other,
@@ -60,9 +59,6 @@ impl Authority {
                 .authority
                 .check_live()
                 .map_err(|error| Problem::Failed(redactor.redact_all(&error.to_string())))?,
-            Slot::Shared(peer) if require_live => peer
-                .check()
-                .map_err(|error| Problem::Failed(error.to_string()))?,
             Slot::Closed => {
                 return Err(Problem::Failed(
                     "The bundled ACP bridge has stopped.".into(),
@@ -109,51 +105,6 @@ impl Authority {
         *active = slot;
         Ok(())
     }
-
-    async fn connect_codex(self: Arc<Self>, inventory: &Inventory) -> Result<Link, String> {
-        let (endpoint, digests) = blocking({
-            let this = self.clone();
-            let inventory = inventory.clone();
-            move || {
-                let (launcher, directory) = this
-                    .launch
-                    .open_and_reverify_before_exec(&this.cwd, &this.environment, false, &inventory)
-                    .map_err(|error| error.to_string())?;
-                this.require_directory(&directory)
-                    .map_err(|error| error.to_string())?;
-                let digest = launcher.executable.sha256();
-                let digests = if digest == this.launch.fingerprint.executable_sha256 {
-                    vec![digest]
-                } else {
-                    launcher.codex_images
-                };
-                if digests.is_empty() {
-                    return Err(
-                        "The admitted launcher has no verified native Codex image.".to_owned()
-                    );
-                }
-                let endpoint = codex_daemon::endpoint(&this.environment)
-                    .ok_or("No local Codex daemon socket.")?;
-                let sources =
-                    Sources::discover(Some(&this.cwd)).map_err(|error| error.to_string())?;
-                sources
-                    .check(&endpoint)
-                    .map_err(|error| error.to_string())?;
-                let parent = endpoint
-                    .parent()
-                    .ok_or("No local Codex daemon socket directory.")?;
-                sources.resolve(parent).map_err(|error| error.to_string())?;
-                Ok((endpoint, digests))
-            }
-        })
-        .await
-        .map_err(|error| error.to_string())??;
-        let (socket, peer) = codex_daemon::connect(&endpoint, digests)
-            .await
-            .map_err(|error| error.to_string())?;
-        self.install(Slot::Shared(peer))?;
-        Ok(Link::Shared(socket))
-    }
 }
 
 pub(super) struct Process {
@@ -172,11 +123,6 @@ impl Process {
         }
         match &mut *self.authority.active.lock().expect("bundled child lock") {
             Slot::Active(process) => process.reusable(launch, workspace),
-            Slot::Shared(peer) => {
-                workspace == self.authority.workspace
-                    && self.authority.launch.runtime_fingerprint() == launch.runtime_fingerprint()
-                    && peer.check().is_ok()
-            }
             _ => false,
         }
     }
@@ -206,30 +152,36 @@ pub(super) async fn start<R: Send + 'static>(
     kind: Kind,
     register: impl Fn(process::ChildIdentity) -> std::io::Result<R> + Send + Sync + 'static,
 ) -> Result<(Connection, AgentProcess), Problem> {
-    let mut inventory = inventory.clone();
-    inventory.merge(launch.state.inventory());
-    let redactor = launch.redactor(&inventory);
-    let authority = blocking({
+    let (authority, inventory, redactor) = blocking({
         let launch = launch.clone();
         let cwd = cwd.to_owned();
-        let inventory = inventory.clone();
+        let mut inventory = inventory.clone();
         move || {
-            let environment = launch.spec.managed_env(&inventory);
-            let (_, directory) =
-                launch.open_and_reverify_before_exec(&cwd, &environment, false, &inventory)?;
+            let inputs = launch.workspace_inputs(&cwd)?;
+            let environment = launch.spec.managed_env(&inputs.inventory);
+            inventory.merge(inputs.inventory.clone());
+            let redactor = launch.redactor(&inventory);
+            let (_, directory, _) = launch.open_and_reverify_before_exec(
+                &cwd,
+                inputs,
+                &environment,
+                false,
+                &inventory,
+            )?;
             let workspace = platform::file_identity(&directory)
                 .map_err(|error| Problem::Failed(error.to_string()))?;
-            Ok::<_, Problem>(Arc::new(Authority {
+            let authority = Arc::new(Authority {
                 launch,
                 cwd,
                 workspace,
                 environment,
                 active: Mutex::default(),
-            }))
+            });
+            Ok::<_, Problem>((authority, inventory, redactor))
         }
     })
     .await
-    .map_err(|error| Problem::Failed(redactor.redact_all(&error.to_string())))??;
+    .map_err(|error| Problem::Failed(error.to_string()))??;
     let open_authority = authority.clone();
     let register = Arc::new(register);
     let (stdout, stdin, task) = native::start(
@@ -243,8 +195,36 @@ pub(super) async fn start<R: Send + 'static>(
                 if let Some(process) = authority.take_child()? {
                     let _ = process.terminate().await;
                 }
-                if invocation.shared_codex {
-                    return Ok(authority.connect_codex(&inventory).await?);
+                if kind == Kind::Codex
+                    && let Some(endpoint) = owned_codex::Endpoint::create(&authority.cwd)
+                    && let Some(address) = endpoint.listen_arg()
+                {
+                    let mut bootstrap = kind.invocation(None)?;
+                    bootstrap.args.extend(["--listen".into(), address]);
+                    match authority
+                        .launch
+                        .admit(
+                            &authority.cwd,
+                            &inventory,
+                            Some((bootstrap, authority.workspace)),
+                            |owner| register(owner),
+                        )
+                        .await
+                    {
+                        Ok((io, process, _)) => {
+                            match endpoint.connect(process.authority.live.clone(), io).await {
+                                Ok(socket) => {
+                                    authority.install(Slot::Active(Box::new(process)))?;
+                                    return Ok(Link::OwnedSocket(socket));
+                                }
+                                Err(_) => {
+                                    let _ = process.terminate().await;
+                                }
+                            }
+                        }
+                        Err(Problem::Failed(_)) => {} // Older Codex versions may reject --listen.
+                        Err(problem) => return Err(native::Error::from(problem)),
+                    }
                 }
                 let (io, process, _) = authority
                     .launch
@@ -257,7 +237,7 @@ pub(super) async fn start<R: Send + 'static>(
                     .await
                     .map_err(native::Error::from)?;
                 authority.install(Slot::Active(Box::new(process)))?;
-                Ok(Link::Cli(io))
+                Ok(Link::Stdio(io))
             }
         },
         None,

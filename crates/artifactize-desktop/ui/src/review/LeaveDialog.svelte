@@ -45,7 +45,7 @@
 <AlertDialog.Root open={held !== null} onOpenChange={(open) => !open && onstay()}>
   <AlertDialog.Portal>
     <AlertDialog.Overlay class="overlay" />
-    <AlertDialog.Content class="dialog" onkeydown={keydown}>
+    <AlertDialog.Content class="dialog leave-review" onkeydown={keydown}>
       <AlertDialog.Title class="dialog-title">{taken.length > 0 ? "Leave the review?" : "Quit while the agent works?"}</AlertDialog.Title>
       <div class="dialog-body">
         <AlertDialog.Description class="held">
@@ -67,6 +67,10 @@
 </AlertDialog.Root>
 
 <style>
+  /* As narrow as the overlays' figure draws it. */
+  :global(.dialog.leave-review) {
+    width: min(420px, 92vw);
+  }
   .error {
     color: var(--red);
   }

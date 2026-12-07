@@ -192,8 +192,9 @@ pub(super) fn read(directory: &Path) -> Result<Plugin, ConfigError> {
             "This plugin.toml is from before 0.27: it names its `namespace` now and declares its tools in an .artf file. Run artifactize config migrate in a project that has it installed, or update the plugin.",
         ));
     }
-    let manifest: Manifest =
-        toml::from_str(&source).map_err(|error| ConfigError::new(&manifest_path, error))?;
+    let manifest: Manifest = table
+        .try_into()
+        .map_err(|error| ConfigError::new(&manifest_path, error))?;
     super::validation::text(&manifest.title, "Plugin title")
         .map_err(|error| ConfigError::new(&manifest_path, error))?;
     let viewer = manifest
@@ -528,6 +529,18 @@ pub(super) fn migrate(root: &Path) -> Result<(Catalog, Vec<(PathBuf, String)>), 
             })
             .transpose()?;
         let file = PathBuf::from(format!("{namespace}.artf"));
+        let name = file.as_os_str();
+        let destination = path.join(&file);
+        platform::paths::portable_component(name)
+            .map_err(|error| ConfigError::new(&destination, error))?;
+        if platform::paths::conflicting_entry(&path, name, None)
+            .map_err(|error| ConfigError::new(&path, error))?
+        {
+            return Err(ConfigError::new(
+                &destination,
+                "A plugin file of this name already exists; rename it before migrating.",
+            ));
+        }
         let plugin = Plugin {
             info: PluginInfo {
                 name: namespace.clone(),
@@ -543,7 +556,7 @@ pub(super) fn migrate(root: &Path) -> Result<(Catalog, Vec<(PathBuf, String)>), 
             manifest_path.clone(),
             toml::to_string(&manifest).expect("a manifest is TOML"),
         ));
-        writes.push((path.join(file), tools));
+        writes.push((destination, tools));
         plugins.insert(namespace, Arc::new(plugin));
     }
     Ok((plugins, writes))

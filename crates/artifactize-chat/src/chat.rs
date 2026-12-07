@@ -6,14 +6,16 @@
 //! `C-ONE-TURN-OWNERSHIP`, `C-ACP-EDGE-ISOLATION`).
 
 mod details;
+mod prespawn;
 pub(crate) mod questions;
 mod saved;
+mod shelf;
 pub(crate) mod tools;
 mod transcript;
 mod updating;
 
 use std::{
-    collections::{BTreeMap, btree_map::Entry as Slot},
+    collections::{BTreeMap, BTreeSet, btree_map::Entry as Slot},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
@@ -34,7 +36,7 @@ use crate::{
         WarmOwner,
         catalog::{self, AgentAvailability},
         engine::AcpTurnInput,
-        pool::{IDLE_TTL, Pool},
+        pool::{IDLE_TTL, Pool, WarmChild},
         transport::{VerifiedAcpLaunch, verify_launch},
         trust::{TrustRecord, TrustRequirement, TrustScope},
     },
@@ -50,6 +52,7 @@ use crate::{
 };
 
 pub use details::ToolKind;
+pub use shelf::Shelf;
 pub use transcript::{Block, Turn};
 #[cfg(test)]
 pub(crate) use transcript::{ToolResult, TurnState};
@@ -70,6 +73,10 @@ pub struct BranchListing {
 
 /// A description comes from the first nonempty prompt line, not another provider call.
 pub(crate) const TITLE_CHARS: usize = 72;
+/// Why a session cannot be archived now: its agent's session would close under a running turn.
+pub(crate) const ARCHIVE_DURING_TURN: &str = "Stop the running turn to archive the chat.";
+/// Why an archived session takes no message, until it is unarchived.
+pub(crate) const ARCHIVED: &str = "This chat is archived. Unarchive it to continue.";
 /// Limit one prompt so a caller cannot overwhelm the transcript and model request at once.
 const PROMPT_BYTES: usize = 256 * 1024;
 /// A turn checks for a durable stop from another app even when the provider sends no data.
@@ -134,6 +141,13 @@ impl ChatTarget {
                 config: Vec::new(),
             },
             other => other,
+        }
+    }
+
+    pub(crate) fn agent_id(&self) -> Option<&AgentId> {
+        match self {
+            Self::Acp { agent, .. } => Some(agent),
+            _ => None,
         }
     }
 
@@ -275,6 +289,10 @@ pub(crate) struct NextWorkspace {
 struct SessionWire {
     id: SessionId,
     title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    #[serde(default, skip_serializing_if = "Shelf::is_listed")]
+    shelf: Shelf,
     #[serde(with = "crate::platform::path_serde")]
     worktree: PathBuf,
     #[serde(default)]
@@ -307,6 +325,8 @@ struct SessionWire {
     legacy_migration_notice: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     previous_engine: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    side_of: Option<SessionId>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -376,7 +396,11 @@ impl LegacyModelWire {
 #[derive(Debug, Clone)]
 pub struct Session {
     pub id: SessionId,
+    /// The title its agent or its first message gave it.
     pub title: String,
+    /// The name a person gave it, shown instead of `title` until it is cleared.
+    pub name: Option<String>,
+    pub shelf: Shelf,
     pub worktree: PathBuf,
     pub repository: Option<repository::Identity>,
     pub target: Option<ChatTarget>,
@@ -389,7 +413,8 @@ pub struct Session {
     pub(crate) acp_binding: Option<AcpBinding>,
     /// Live ownership of a turn, read separately from the saved session.
     pub running: bool,
-    /// Derived live from `running && has_pending_permission`; never persisted in `Activity`.
+    /// Derived live while a turn runs and waits on a person: a pending permission request or a
+    /// blocking agent question (CC-TYPED); never persisted in `Activity`.
     pub waiting_permission: bool,
     /// Live ACP `configOptions` snapshot while a turn is running.
     pub live_config_options: Vec<ConfigOption>,
@@ -404,6 +429,9 @@ pub struct Session {
     /// `Kind::Send` events predate `Send.engine` (`C-NO-SILENT-REGRESSION`).
     pub(crate) previous_engine: Option<String>,
     pub unavailable: Option<String>,
+    /// The session this one is a side chat of: left out of the list, its first message
+    /// carrying a summary of that session's conversation.
+    pub side_of: Option<SessionId>,
 }
 
 impl From<SessionWire> for Session {
@@ -428,6 +456,8 @@ impl From<SessionWire> for Session {
         Self {
             id: wire.id,
             title: wire.title,
+            name: wire.name,
+            shelf: wire.shelf,
             worktree: wire.worktree,
             repository: wire.repository,
             target,
@@ -446,6 +476,7 @@ impl From<SessionWire> for Session {
             legacy_migration_notice,
             previous_engine,
             unavailable: None,
+            side_of: wire.side_of,
         }
     }
 }
@@ -455,6 +486,8 @@ impl From<Session> for SessionWire {
         Self {
             id: session.id,
             title: session.title,
+            name: session.name,
+            shelf: session.shelf,
             worktree: session.worktree,
             repository: session.repository,
             target: session.target,
@@ -470,6 +503,7 @@ impl From<Session> for SessionWire {
             agent_state: session.agent_state,
             legacy_migration_notice: session.legacy_migration_notice,
             previous_engine: session.previous_engine,
+            side_of: session.side_of,
         }
     }
 }
@@ -502,6 +536,11 @@ impl Session {
             &self.worktree,
             &self.repository.clone().unwrap_or_default(),
         )
+    }
+
+    /// The name it is shown by: a person's, else the title its agent or first message gave it.
+    pub fn shown_title(&self) -> &str {
+        self.name.as_deref().unwrap_or(&self.title)
     }
 
     pub fn outcome(&self) -> Option<Outcome> {
@@ -568,19 +607,17 @@ impl Session {
             .is_some_and(|activity| std::mem::take(&mut activity.unseen))
     }
 
-    fn matches(&self, words: &[String]) -> bool {
-        if words.is_empty() {
-            return true;
+    /// A side chat is listed only in a lookup across every session (`with_archived`).
+    fn listed_by(&self, query: &shelf::Query, with_archived: bool) -> bool {
+        if self.side_of.is_some() && !with_archived {
+            return false;
         }
         let label = self.label();
-        let fields = [
-            self.title.to_lowercase(),
-            label.project.to_lowercase(),
-            label.branch.to_lowercase(),
-        ];
-        words
-            .iter()
-            .all(|word| fields.iter().any(|field| field.contains(word)))
+        query.admits(
+            self.shelf,
+            &[self.shown_title(), &label.project, &label.branch],
+            with_archived,
+        )
     }
 
     fn check_checkout(&self) -> Result<(), String> {
@@ -656,6 +693,7 @@ pub struct Chat {
     acp_state: acp::State,
     active: Arc<ActiveTurns>,
     agent_access: Arc<updating::AgentAccess>,
+    discovery: Arc<saved::DiscoveryCache>,
     importing: Arc<tokio::sync::Mutex<()>>,
     pool: Arc<Pool>,
     permission_notify: Arc<Notify>,
@@ -675,6 +713,8 @@ struct ActiveTurns {
 struct Turns {
     closed: bool,
     turns: BTreeMap<SessionId, ActiveEntry>,
+    warming: BTreeMap<SessionId, prespawn::Warming>,
+    closing_agent: BTreeSet<SessionId>,
 }
 
 #[derive(Clone)]
@@ -718,12 +758,46 @@ impl Chat {
         StateOwner::take(&state, profile).map_err(|e| e.to_string())
     }
 
+    pub(crate) fn receipts(&self) -> &Receipts {
+        &self.receipts
+    }
+
     pub(crate) fn owner(&self) -> &StateOwner {
         &self.receipts.owner
     }
 
     pub(crate) fn acp_state(&self) -> &acp::State {
         &self.acp_state
+    }
+
+    /// What Chat's agents reported they cost (CC-USAGE); `name` gives an agent's display name.
+    pub(crate) async fn usage(
+        &self,
+        name: impl Fn(&str) -> String,
+    ) -> Result<artifactize_chat_client::UsageReport, String> {
+        let rows = self.receipts.usage_rows().await?;
+        Ok(crate::store::usage::report(
+            &rows,
+            crate::store::usage::Day::today(),
+            name,
+        ))
+    }
+
+    /// What session `id`, today and the session's project cost, as its popover sums them.
+    pub(crate) async fn session_usage(
+        &self,
+        id: &SessionId,
+    ) -> Result<artifactize_chat_client::SessionUsage, String> {
+        let session = crate::store::chat::load(&self.receipts, id).await?;
+        let project =
+            crate::store::usage::Project::of(&session).map_err(|error| error.to_string())?;
+        let rows = self.receipts.usage_rows().await?;
+        Ok(crate::store::usage::session_usage(
+            &rows,
+            id,
+            &project,
+            crate::store::usage::Day::today(),
+        ))
     }
 
     pub(crate) fn authorize(&self, caller: &Caller) -> std::io::Result<()> {
@@ -741,6 +815,7 @@ impl Chat {
             receipts: Receipts::new(owner),
             active: Arc::default(),
             agent_access: Arc::default(),
+            discovery: Arc::default(),
             importing: Arc::default(),
             pool: Arc::new(Pool::default()),
             permission_notify: Arc::new(Notify::new()),
@@ -777,27 +852,8 @@ impl Chat {
         }
         self.permission_notify.notify_waiters();
         self.work.wait().await;
-        // Terminate all warm ACP children and clear their warm_owner references.
-        let drained = self.pool.drain_all();
-        let current_owner = WarmOwner::current().ok();
-        for child in drained {
-            let session_id = child.session_id.clone();
-            let generation = child.generation;
-            let stayed_quiescent = child.connection.is_quiescent();
-            let _ = child.terminate().await;
-            if let Some(warm_owner) = current_owner {
-                if stayed_quiescent {
-                    let _ = self
-                        .receipts
-                        .clear_acp_warm_owner(&session_id, generation, warm_owner)
-                        .await;
-                } else {
-                    let _ = self
-                        .receipts
-                        .invalidate_acp_generation(&session_id, generation, warm_owner)
-                        .await;
-                }
-            }
+        for child in self.pool.drain_all() {
+            self.retire_warm(child).await;
         }
         self.receipts.close().await
     }
@@ -836,67 +892,104 @@ impl Chat {
         self.starting_target(&worktree, &identity).await
     }
 
+    /// Read the cached target before doing any discovery. The reply is for the dialog only;
+    /// CreateDefault uses the same cache, without waiting for discovery to finish.
     async fn starting_target(
         &self,
         worktree: &Path,
         identity: &repository::Identity,
     ) -> Result<Option<ChatTarget>, String> {
-        if let Some(target) = self.last_target(worktree, identity).await?
-            && !target.is_legacy_claude_agent()
-            && let Ok(resolved) = self.resolve_target(worktree, target, None).await
-        {
-            return Ok(Some(resolved));
+        if let Some(target) = self.cached_target(worktree, identity).await? {
+            return Ok(Some(target));
         }
-
-        // Prefer ready ACP Chat agents in catalog order.
-        if let Ok(entries) = catalog::list_catalog(self.acp_state(), Some(worktree)) {
-            let probes = futures_util::future::join_all(entries.iter().map(|entry| async {
-                let _access = self.agent_read(&entry.id).await;
-                catalog::probe_agent(&entry.id, self.acp_state(), Some(worktree), false).await
-            }))
-            .await;
-            for (entry, availability) in entries.into_iter().zip(probes) {
-                if let AgentAvailability::Ready { config_options, .. } = availability {
-                    let config = default_config_selections(&config_options);
-                    return Ok(Some(ChatTarget::Acp {
-                        agent: entry.id,
-                        config,
-                    }));
-                }
-            }
-        }
-
-        // Fall back to the API providers (OpenAI, Anthropic, Gemini + HTTP custom); Codex runs
-        // Chat as an agent, above.
-        let providers = providers::list(&crate::credentials(&self.state)?)?;
-        let mut direct_backends: Vec<DirectBackend> = HttpProvider::ALL
-            .into_iter()
-            .filter(|provider| *provider != HttpProvider::Codex)
-            .map(|provider| DirectBackend::Builtin { provider })
-            .collect();
-        direct_backends.extend(
-            providers
-                .custom
-                .into_keys()
-                .map(|name| DirectBackend::Custom { name }),
-        );
-        let listings = futures_util::future::join_all(
-            direct_backends
-                .iter()
-                .map(|backend| llm::models(backend, &self.state)),
-        )
-        .await;
-        Ok(direct_backends
-            .into_iter()
-            .zip(listings)
-            .find_map(|(backend, listing)| {
-                let listing = listing.ok()?;
-                listing.into_iter().next().map(|model| ChatTarget::Direct {
+        let agents = catalog::list_catalog(self.acp_state(), Some(worktree)).unwrap_or_default();
+        let backends = self.direct_backends()?;
+        // Persist each group as it arrives. Create can use a ready group even while this first
+        // discovery is waiting for other agents/providers.
+        let (agents, direct) = tokio::join!(
+            futures_util::future::join_all(agents.into_iter().map(|entry| async move {
+                let availability = self.probe_agent(&entry.id, Some(worktree), false).await;
+                catalog_target(entry.id, &availability)
+            })),
+            futures_util::future::join_all(backends.into_iter().map(|backend| async move {
+                let model = llm::models(&backend, &self.state)
+                    .await
+                    .ok()?
+                    .into_iter()
+                    .next()?;
+                let target = ChatTarget::Direct {
                     backend,
                     model: model.slug,
                     effort: model.default_effort,
-                })
-            }))
+                };
+                let _ = self.receipts.save_direct_default(target.clone()).await;
+                Some(target)
+            })),
+        );
+        Ok(agents.into_iter().chain(direct).flatten().next())
+    }
+
+    async fn cached_target(
+        &self,
+        worktree: &Path,
+        identity: &repository::Identity,
+    ) -> Result<Option<ChatTarget>, String> {
+        if let Some(target) = self.last_target(worktree, identity).await? {
+            return Ok(Some(target));
+        }
+        let cached = self.agent_catalogues().await?;
+        let agents = catalog::list_catalog(self.acp_state(), Some(worktree)).unwrap_or_default();
+        if let Some(target) = agents
+            .into_iter()
+            .find_map(|entry| catalog_target(entry.id.clone(), cached.get(&entry.id)?))
+        {
+            return Ok(Some(target));
+        }
+        for backend in self.direct_backends()? {
+            if let Some(target) = self.receipts.direct_default(backend).await? {
+                return Ok(Some(target));
+            }
+        }
+        Ok(None)
+    }
+
+    fn direct_backends(&self) -> Result<Vec<DirectBackend>, String> {
+        let listed = providers::list(&crate::credentials(&self.state)?)?;
+        Ok(listed
+            .keys
+            .into_iter()
+            .filter(|status| status.source() != providers::KeySource::Absent)
+            .map(|status| status.provider())
+            .filter(|provider| *provider != HttpProvider::Codex)
+            .map(|provider| DirectBackend::Builtin { provider })
+            .chain(
+                listed
+                    .custom
+                    .into_keys()
+                    .map(|name| DirectBackend::Custom { name }),
+            )
+            .collect())
+    }
+
+    pub(crate) async fn agent_catalogues(
+        &self,
+    ) -> Result<BTreeMap<AgentId, AgentAvailability>, String> {
+        self.receipts.agent_catalogues().await
+    }
+
+    pub(crate) async fn probe_agent(
+        &self,
+        agent: &AgentId,
+        worktree: Option<&Path>,
+        refresh: bool,
+    ) -> AgentAvailability {
+        let _access = self.agent_read(agent).await;
+        let availability = catalog::probe_agent(agent, self.acp_state(), worktree, refresh).await;
+        let _ = self
+            .receipts
+            .save_agent_catalogue(agent.clone(), availability.clone())
+            .await;
+        availability
     }
 
     async fn last_target(
@@ -905,14 +998,7 @@ impl Chat {
         checkout: &repository::Identity,
     ) -> Result<Option<ChatTarget>, String> {
         let branch = Place::for_checkout(workspace, checkout);
-        Ok(store::chat::for_branch(&self.receipts, &branch)
-            .await?
-            .into_iter()
-            .find_map(|session| {
-                session
-                    .target
-                    .filter(|target| !target.is_legacy_claude_agent())
-            }))
+        self.receipts.last_target(branch).await
     }
 
     /// Create only on the checkout the person selected, not a branch switched in meanwhile.
@@ -934,6 +1020,70 @@ impl Chat {
         } else {
             None
         };
+        self.save_new_chat(workspace, repository, target, None)
+            .await
+    }
+
+    /// Create with the branch's previously chosen target or a cached default, with no probes or
+    /// network model validation on the Create path. Send still validates the launch each time.
+    pub(crate) async fn create_default(
+        &self,
+        workspace: &Path,
+        branch: Option<&Place>,
+    ) -> Result<Session, String> {
+        let (workspace, repository) = checkout_for(workspace, branch).await?;
+        crate::workspace::check_state(&self.state, &workspace)?;
+        let target = self.cached_target(&workspace, &repository).await?;
+        self.save_new_chat(workspace, repository, target, None)
+            .await
+    }
+
+    /// Start a side chat of session `id`: a session of its own on `id`'s checkout with its
+    /// agent, linked to it and left out of the list. Its first message carries a summary of
+    /// `id`'s conversation, and its turns stay its own, so it can start while `id` runs a turn.
+    pub async fn create_side(&self, id: &SessionId) -> Result<Session, String> {
+        let main = self.available(id).await?;
+        if main.side_of.is_some() {
+            return Err("A side chat has no side chat of its own.".into());
+        }
+        if main.shelf == Shelf::Archived {
+            return Err("Unarchive this chat to open a side chat.".into());
+        }
+        let target = match &main.target {
+            Some(target @ ChatTarget::Acp { .. }) => target.clone(),
+            Some(_) => {
+                return Err(
+                    "A side chat runs on an agent; this chat uses an API provider's model.".into(),
+                );
+            }
+            None => return Err("Choose an agent for this chat to open a side chat.".into()),
+        };
+        let repository = main.repository.unwrap_or_default();
+        self.save_new_chat(main.worktree, repository, Some(target), Some(main.id))
+            .await
+    }
+
+    /// Session `id`'s side chats, newest first.
+    pub async fn side_chats(&self, id: &SessionId) -> Result<Vec<Session>, String> {
+        let sessions = store::chat::list(&self.receipts, None).await?;
+        let id = id.clone();
+        crate::task::blocking(move || {
+            sessions
+                .into_iter()
+                .filter(|session| session.side_of.as_ref() == Some(&id))
+                .map(Session::with_checkout)
+                .collect()
+        })
+        .await
+    }
+
+    async fn save_new_chat(
+        &self,
+        workspace: PathBuf,
+        repository: repository::Identity,
+        target: Option<ChatTarget>,
+        side_of: Option<SessionId>,
+    ) -> Result<Session, String> {
         let now = crate::broker::now();
         let legacy_migration_notice = target
             .as_ref()
@@ -941,7 +1091,9 @@ impl Chat {
         let session = Session {
             id: format!("chat-{}", agent::uuid()?).parse()?,
             title: "New chat".into(),
-            worktree: worktree.into(),
+            name: None,
+            shelf: Shelf::Listed,
+            worktree: workspace,
             repository: Some(repository),
             target,
             view: SessionView::default(),
@@ -959,6 +1111,7 @@ impl Chat {
             legacy_migration_notice,
             previous_engine: None,
             unavailable: None,
+            side_of,
         };
         let session = crate::task::blocking(move || session.with_checkout()).await?;
         if let Some(reason) = &session.unavailable {
@@ -968,14 +1121,42 @@ impl Chat {
         Ok(session)
     }
 
-    /// Discover the live choices used by the Chat branch picker, from saved sessions and the launch workspace.
+    /// Keep `folder` as a project from now on, and return the branch a new Chat in it uses. A
+    /// folder inside a Git checkout opens that checkout; any other folder is a project of its own.
+    pub async fn open_project(&self, folder: &Path) -> Result<Branch, String> {
+        let unreadable = || {
+            format!(
+                "{} is not a folder this computer can open.",
+                crate::platform::path_text(folder)
+            )
+        };
+        let folder = crate::workspace::canonical_target(folder).map_err(|_| unreadable())?;
+        if !artifactize_chat_client::platform::is_directory(&folder) {
+            return Err(unreadable());
+        }
+        let branch = crate::task::blocking(move || {
+            let identity = repository::identify(&folder);
+            let checkout = identity.worktree_path.clone().unwrap_or(folder);
+            Branch::at(checkout, &identity)
+        })
+        .await?;
+        crate::workspace::check_state(&self.state, &branch.workspace)?;
+        self.receipts.open_project(branch.workspace.clone()).await?;
+        Ok(branch)
+    }
+
+    /// Discover the live choices used by the Chat branch picker, from the launch workspace, the
+    /// folders opened as projects and saved sessions.
     pub async fn branches(&self, launch: Option<&Path>) -> Result<BranchListing, String> {
-        let sessions = self.list(None, None).await?;
+        // An archived session's checkout is still one of Chat's branches.
+        let sessions = self.list(None, None, true).await?;
+        let opened = self.receipts.projects().await?;
         let launch = launch.map(Path::to_owned);
         crate::task::blocking(move || {
             let mut branches = Vec::new();
             for path in launch
                 .into_iter()
+                .chain(opened)
                 .chain(sessions.iter().map(|s| s.worktree.clone()))
             {
                 if !artifactize_chat_client::platform::is_directory(&path) {
@@ -1052,24 +1233,23 @@ impl Chat {
             .map_err(MoveError::Failed)
     }
 
-    /// Keep the catalog's activity order while matching every word across its displayed labels.
+    /// Keep the catalog's activity order, each project's pinned sessions first, while matching
+    /// every word across its displayed labels. Archived sessions are listed only for
+    /// `is:archived`, or with the others for `with_archived`.
     pub async fn list(
         &self,
         worktree: Option<&Path>,
         query: Option<&str>,
+        with_archived: bool,
     ) -> Result<Vec<Session>, String> {
-        let words = query
-            .unwrap_or_default()
-            .split_whitespace()
-            .map(str::to_lowercase)
-            .collect::<Vec<_>>();
+        let query: shelf::Query = query.unwrap_or_default().parse()?;
         let sessions = store::chat::list(&self.receipts, worktree).await?;
         let waiting = self.questions.waiting_sessions();
         crate::task::blocking(move || {
             let mut identities = BTreeMap::new();
-            sessions
+            let listed = sessions
                 .into_iter()
-                .filter(|session| session.matches(&words))
+                .filter(|session| session.listed_by(&query, with_archived))
                 .map(|mut session| {
                     session.waiting_permission |= session.running && waiting.contains(&session.id);
                     let checkout =
@@ -1090,9 +1270,49 @@ impl Chat {
                             .is_some_and(ChatTarget::is_legacy_claude_agent);
                     session
                 })
-                .collect()
+                .collect();
+            shelf::pinned_first(listed, |session| {
+                (session.label().project, session.shelf == Shelf::Pinned)
+            })
         })
         .await
+    }
+
+    /// Give a session the name a person typed, or with nothing typed its own title back. A
+    /// name never reorders the list.
+    pub async fn rename(&self, id: &SessionId, typed: Option<&str>) -> Result<Session, String> {
+        let saved = self.receipts.rename_chat(id, shelf::name(typed)).await?;
+        self.changed.notify_waiters();
+        crate::task::blocking(move || saved.with_checkout()).await
+    }
+
+    /// Pin, unpin, archive or unarchive a session. Archiving is refused while a turn runs. It
+    /// joins a pending preparation and retires the session's parked agent, prepared or settled,
+    /// through the warm pool's own cleanup (closing its ACP session and ending its process),
+    /// and holds new preparation off until the archive is committed; a preparation never opens
+    /// an archived session. The next turn after unarchiving loads the agent's session again
+    /// (`session/load`).
+    pub async fn shelve(&self, id: &SessionId, shelf: Shelf) -> Result<Session, String> {
+        let _closed = if shelf == Shelf::Archived {
+            if self.turn_running(id) {
+                return Err(ARCHIVE_DURING_TURN.into());
+            }
+            Some(self.close_session_agent(id).await?)
+        } else {
+            None
+        };
+        let saved = self.receipts.shelve_chat(id, shelf).await?;
+        self.changed.notify_waiters();
+        crate::task::blocking(move || saved.with_checkout()).await
+    }
+
+    fn turn_running(&self, id: &SessionId) -> bool {
+        self.active
+            .state
+            .lock()
+            .expect("Chat active turns lock")
+            .turns
+            .contains_key(id)
     }
 
     /// Find a conversation by its former checkout, including a workspace within the worktree.
@@ -1119,6 +1339,7 @@ impl Chat {
         crate::task::blocking(move || {
             sessions
                 .into_iter()
+                .filter(|session| session.shelf != Shelf::Archived && session.side_of.is_none())
                 .filter(|session| {
                     let recorded = session
                         .repository
@@ -1140,7 +1361,10 @@ impl Chat {
         let sessions = store::chat::for_branch(&self.receipts, branch).await?;
         crate::task::blocking(move || {
             let mut fallback = None;
-            for session in sessions {
+            for session in sessions
+                .into_iter()
+                .filter(|session| session.shelf != Shelf::Archived && session.side_of.is_none())
+            {
                 let session = session.with_checkout();
                 if session.unavailable.is_none() {
                     return Some(session);
@@ -1186,25 +1410,31 @@ impl Chat {
         Ok(())
     }
 
+    /// Remove a session from Chat, and its side chats with it.
     pub(crate) async fn remove(&self, id: &SessionId) -> Result<bool, String> {
-        if self
-            .active
-            .state
-            .lock()
-            .expect("Chat active turns lock")
-            .turns
-            .contains_key(id)
-        {
-            return Err("Cannot remove a Chat session during its turn.".into());
+        let _closed = self.close_session_agent(id).await?;
+        let sides = self.side_chats(id).await?;
+        if sides.iter().any(|side| self.turn_running(&side.id)) {
+            return Err("Stop the side chat's turn first.".into());
+        }
+        for side in sides {
+            self.remove_one(&side.id).await?;
         }
         if !self.receipts.remove_chat(id).await? {
             return Ok(false);
         }
-        if let Some(child) = self.pool.take_any(id) {
-            let _ = child.terminate().await;
-        }
         crate::agent::session::remove(self.owner(), id)?;
         self.changed.notify_waiters();
+        Ok(true)
+    }
+
+    /// Remove side chat `id`, closing its agent first.
+    async fn remove_one(&self, id: &SessionId) -> Result<bool, String> {
+        let _closed = self.close_session_agent(id).await?;
+        if !self.receipts.remove_chat(id).await? {
+            return Ok(false);
+        }
+        crate::agent::session::remove(self.owner(), id)?;
         Ok(true)
     }
 
@@ -1337,7 +1567,10 @@ impl Chat {
                 name
             ));
         }
-        acp::trust::grant_trust(self.acp_state(), None, agent_id, scope, fingerprint).await
+        let granted =
+            acp::trust::grant_trust(self.acp_state(), None, agent_id, scope, fingerprint).await?;
+        self.discovery.invalidate_all();
+        Ok(granted)
     }
 
     /// List all saved machine-local ACP Workspace Trust records.
@@ -1353,30 +1586,20 @@ impl Chat {
     ) -> Result<bool, String> {
         let removed = acp::trust::revoke_trust(self.acp_state(), None, agent_id, scope).await?;
         if removed {
-            let drained = self.pool.drain_all();
-            let current_owner = WarmOwner::current().ok();
-            for child in drained {
-                if &child.agent_id == agent_id {
-                    let session_id = child.session_id.clone();
-                    let generation = child.generation;
-                    let stayed_quiescent = child.connection.is_quiescent();
-                    let _ = child.terminate().await;
-                    if let Some(warm_owner) = current_owner {
-                        if stayed_quiescent {
-                            let _ = self
-                                .receipts
-                                .clear_acp_warm_owner(&session_id, generation, warm_owner)
-                                .await;
-                        } else {
-                            let _ = self
-                                .receipts
-                                .invalidate_acp_generation(&session_id, generation, warm_owner)
-                                .await;
-                        }
-                    }
-                } else {
-                    self.pool.park(child);
-                }
+            self.discovery.invalidate_all();
+            // A pending launch must also observe revocation, before or after it parks.
+            for warming in self
+                .active
+                .state
+                .lock()
+                .expect("Chat active turns lock")
+                .warming
+                .values()
+            {
+                warming.cancel.cancel();
+            }
+            for child in self.pool.take_agent(agent_id.as_str()) {
+                self.retire_warm(child).await;
             }
         }
         Ok(removed)
@@ -1421,7 +1644,7 @@ impl Chat {
             {
                 Ok(prepared) => {
                     let _ = accepted.send(Ok(()));
-                    chat.finish(prepared, text, active).await;
+                    chat.finish(prepared, active).await;
                 }
                 Err(error) => {
                     drop(active);
@@ -1434,6 +1657,30 @@ impl Chat {
             .map_err(|_| SendError::Failed("The queued Chat turn did not start.".into()))?
     }
 
+    /// The summary of session `main`'s conversation a side chat's first message carries, as
+    /// a handoff summarizes it; none while it has no turn to summarize.
+    fn side_summary(
+        &self,
+        main: &SessionId,
+        worktree: &Path,
+    ) -> Result<Option<ContentBlock>, SendError> {
+        let summarized: artifactize_chat_client::SessionId =
+            main.as_str().parse().map_err(SendError::Failed)?;
+        let conversation = Conversation::load(self.owner(), main)?;
+        let turns = transcript::turns(conversation.as_ref(), false, &[]);
+        Ok(
+            acp::handoff::build_handoff(&turns, None, worktree).map(|text| {
+                ContentBlock::Resource {
+                    uri: artifactize_chat_client::side_summary_uri(&summarized),
+                    mime_type: Some("text/plain".into()),
+                    text: Some(text),
+                    blob: None,
+                    truncated: false,
+                }
+            }),
+        )
+    }
+
     async fn prepare(
         &self,
         id: &SessionId,
@@ -1442,12 +1689,43 @@ impl Chat {
         selection: Option<ChatTarget>,
         cancel: &CancellationToken,
     ) -> Result<Prepared, SendError> {
+        let warming = self
+            .active
+            .state
+            .lock()
+            .expect("Chat active turns lock")
+            .warming
+            .get(id)
+            .map(|warming| warming.done.clone());
+        if selection.is_none()
+            && let Some(mut warming) = warming
+        {
+            tokio::select! {
+                _ = cancel.cancelled() => return Err(SendError::Failed("Chat stopped before accepting the turn.".into())),
+                _ = warming.changed() => {}
+            }
+        }
+        // Waiting for an updater is not a running turn. Obtain access before the SQLite
+        // owner becomes visible, then check a saved choice again in the claiming transaction.
+        let target = match selection.clone() {
+            Some(selection) => Some(selection.current()),
+            None => self.receipts.chat_target(id).await?,
+        };
+        let agent = target.as_ref().and_then(ChatTarget::agent_id);
+        let agent_access = match agent {
+            Some(agent) => tokio::select! {
+                _ = cancel.cancelled() => return Err(SendError::Failed("Chat stopped before accepting the turn.".into())),
+                access = self.agent_read(agent) => access,
+            },
+            None => None,
+        };
+        let saved_agent = selection.is_none().then(|| agent.cloned());
         let owner = store::chat::Owner::current()?;
         let receipts = self.receipts.clone();
         let prepared = async {
             // Claim and read the checkout in one transaction. If a move won the race, this
             // turn starts on the newly saved workspace, never the stale path read above.
-            let session = receipts.claim_chat(id, &owner).await?;
+            let session = receipts.claim_chat(id, &owner, saved_agent).await?;
             if self.record_owner(id, owner.token.clone()) {
                 receipts
                     .stop_chat_by_token(id, &owner.token)
@@ -1474,16 +1752,6 @@ impl Chat {
                     .clone()
                     .or(previous_target.clone())
                     .ok_or(SendError::NoModel)?;
-
-                // Hold the CLI stable from trust verification through turn settlement. A Stop
-                // can cancel preparation while an updater has the CLI or is waiting for it.
-                let agent_access = match &effective_target {
-                    ChatTarget::Acp { agent, .. } => tokio::select! {
-                        _ = cancel.cancelled() => return Err(SendError::Failed("Chat stopped before accepting the turn.".into())),
-                        access = self.agent_read(agent) => access,
-                    },
-                    _ => None,
-                };
 
                 // Validate target and enforce Workspace Trust BEFORE recording Kind::Send into JSONL.
                 let conversation = Conversation::load(self.owner(), id)?;
@@ -1597,14 +1865,34 @@ impl Chat {
                     }
                 };
 
-                // Checked again with the agent's own secrets too, before anything is recorded.
-                let attachments = match &engine {
-                    _ if attachments.is_empty() => Vec::new(),
-                    ChatEngine::Acp { launch, .. } => acp::engine::accepted_attachments(
-                        attachments.to_vec(),
-                        &launch.redactor(&crate::inventory(&self.state)),
-                    )
-                    .map_err(SendError::Failed)?,
+                let (plugins, mcp) = self.project_mcp(&session.worktree, session.repository.as_ref()).await.map_err(SendError::Failed)?;
+                let mcp_secrets = mcp.secrets();
+                // Global provider keys were checked at admission. A verified ACP launch also
+                // knows the credentials private to that agent. Use the same scrubbed text in
+                // the title, durable user event, history, and eventual agent prompt.
+                // A side chat's first message starts with a summary of its session's
+                // conversation, the summary a handoff carries, as an embedded text resource.
+                let seed = match &session.side_of {
+                    Some(main) if send == 1 => self.side_summary(main, &session.worktree)?,
+                    _ => None,
+                };
+                let (text, attachments) = match &engine {
+                    ChatEngine::Acp { launch, .. } => {
+                        let mut inventory = crate::inventory(&self.state);
+                        inventory.merge(mcp_secrets.clone());
+                        let attached = acp::engine::accepted_attachments(
+                            seed.into_iter().chain(attachments.iter().cloned()).collect(),
+                            &launch.redactor(&inventory),
+                        ).map_err(SendError::Failed)?;
+                        (launch.scrub_text(&inventory, text), attached)
+                    }
+                    _ if seed.is_some() => {
+                        return Err(SendError::Failed(
+                            "A side chat runs on an agent; an API provider's model takes no summary."
+                                .into(),
+                        ));
+                    }
+                    _ if attachments.is_empty() => (mcp_secrets.scrub(text), Vec::new()),
                     _ => {
                         return Err(SendError::Failed(
                             "Images, files and links can be sent to an agent only; this model takes text."
@@ -1616,6 +1904,10 @@ impl Chat {
                     return Err(SendError::Failed(
                         "Chat stopped before accepting the turn.".into(),
                     ));
+                }
+                // The inventory withholds text if its credential source could not be opened.
+                if text.trim().is_empty() {
+                    return Err(SendError::Failed("Chat could not safely read the message text.".into()));
                 }
 
                 if send == 1 {
@@ -1629,13 +1921,14 @@ impl Chat {
                 }
                 let mut recorder = Recorder::chat(self.owner(), id, send)?;
                 recorder.observe(self.changed.clone());
+                recorder.include_inventory(mcp_secrets.clone());
                 recorder.event(Kind::Send(Send {
-                    text: Some(text.to_owned()),
+                    text: Some(text.clone()),
                     engine: Some(effective_engine_label),
                     attachments: attachments.clone(),
                     ..Send::default()
                 }));
-                let prompt = rig_core::message::Message::user(text.to_owned());
+                let prompt = rig_core::message::Message::user(text.clone());
                 recorder.message(1, &prompt, false);
                 recorder.check_saved()?;
                 session.updated_at = crate::broker::now();
@@ -1655,6 +1948,9 @@ impl Chat {
                     acp_binding,
                     agent_access,
                     attachments,
+                    text,
+                    (plugins, mcp),
+                    mcp_secrets,
                 ))
             }
             .await;
@@ -1664,16 +1960,28 @@ impl Chat {
             prepared
         }
         .await;
-        let (session, recorder, send, history, engine, acp_binding, agent_access, attachments) =
-            match prepared {
-                Ok(prepared) => prepared,
-                Err(error) => {
-                    return Err(error);
-                }
-            };
+        let (
+            session,
+            recorder,
+            send,
+            history,
+            engine,
+            acp_binding,
+            agent_access,
+            attachments,
+            text,
+            project_mcp,
+            mcp_secrets,
+        ) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                return Err(error);
+            }
+        };
         Ok(Prepared {
             session,
             send,
+            text,
             attachments,
             engine,
             acp_binding,
@@ -1682,13 +1990,16 @@ impl Chat {
             recorder,
             history,
             agent_access,
+            project_mcp,
+            mcp_secrets,
         })
     }
 
-    async fn finish(&self, prepared: Prepared, text: String, active: Active) {
+    async fn finish(&self, prepared: Prepared, active: Active) {
         let Prepared {
             mut session,
             send,
+            text,
             attachments,
             engine,
             acp_binding,
@@ -1697,133 +2008,119 @@ impl Chat {
             mut recorder,
             history,
             agent_access: _agent_access,
+            project_mcp: (plugin_definitions, session_mcp),
+            mcp_secrets,
         } = prepared;
-        let plugin_turn = crate::plugins::Turn {
-            owner: self.owner().clone(),
-            state: self.state.clone(),
-            workspace: session.worktree.clone(),
-            session: session.id.clone(),
-            send,
-            change: self.changed.clone(),
-            active: self.work.clone(),
-            shutdown: self.shutdown.clone(),
-        };
-        let plugin_definitions =
-            crate::plugins::load(&plugin_turn.owner).map_err(agent::error::Failure::from);
+        let plugin_turn = self.plugin_turn(&session.id, &session.worktree, send, mcp_secrets);
         let mut settled_acp: Option<(u64, Option<usize>, Option<WarmOwner>)> = None;
         let mut park_reaper = false;
-        let result = match plugin_definitions {
-            Ok(plugin_definitions) => {
-                let inventory = crate::inventory(&self.state);
-                let skills = crate::plugins::Skills::new(&plugin_definitions);
-                let tools = tools::Tools::new(&session.worktree, &plugin_turn.owner, &inventory)
-                    .guard_checkout(session.repository.as_ref());
-                match engine {
-                    ChatEngine::Direct {
-                        selection,
-                        engine_label,
-                        previous_engine_label,
-                        prior_turns_count,
-                    } => {
-                        if let Some(prev_label) = previous_engine_label
-                            && prior_turns_count > 0
-                        {
-                            recorder.event(Kind::Handoff(crate::agent::session::HandoffEvent {
+        let result = {
+            let mut inventory = crate::inventory(&self.state);
+            inventory.merge(plugin_turn.mcp_secrets.clone());
+            let skills = crate::plugins::Skills::new(&plugin_definitions);
+            let tools = tools::Tools::new(&session.worktree, &plugin_turn.owner, &inventory)
+                .guard_checkout(session.repository.as_ref());
+            match engine {
+                ChatEngine::Direct {
+                    selection,
+                    engine_label,
+                    previous_engine_label,
+                    prior_turns_count,
+                } => {
+                    if let Some(prev_label) = previous_engine_label
+                        && prior_turns_count > 0
+                    {
+                        recorder.event(Kind::Handoff(crate::agent::session::HandoffEvent {
                                 from: prev_label,
                                 to: engine_label.clone(),
                                 summary: format!(
                                     "Continued conversation in {engine_label} carrying {prior_turns_count} prior turn(s)."
                                 ),
                             }));
-                        }
-                        let plugins =
-                            crate::plugins::Catalog::connect(&plugin_turn, &plugin_definitions)
-                                .await;
-                        let skill_index = skills.index(&inventory);
-                        let turn = agent::chat_turn(
-                            &selection,
-                            &self.state,
-                            &tools,
-                            (&plugins, &plugin_turn, &skills),
-                            agent::ChatPrompt::new(
-                                history,
-                                text,
-                                session.moved_from.as_deref(),
-                                &session.worktree,
-                                &skill_index,
-                            ),
-                            &mut recorder,
-                            &active.cancel,
-                        );
-                        let requested = async {
-                            let mut check = tokio::time::interval(STOP_CHECK);
-                            check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                            loop {
-                                check.tick().await;
-                                if receipts.chat_stop_requested(&session.id, &owner).await
-                                    == Ok(true)
-                                {
-                                    active.cancel.cancel();
-                                    break;
-                                }
-                            }
-                        };
-                        tokio::pin!(turn);
-                        tokio::select! {
-                            answer = &mut turn => answer,
-                            () = requested => turn.await,
-                        }
                     }
-                    ChatEngine::Acp {
-                        config,
-                        launch,
-                        previous_engine_label,
-                        prior_turns,
-                        last_outcome,
-                    } => {
-                        let identity = session.repository.clone().unwrap_or_default();
-                        let outcome = acp::engine::run_turn(
-                            AcpTurnInput {
-                                session_id: &session.id,
-                                worktree: &session.worktree,
-                                identity: &identity,
-                                moved_from: session.moved_from.as_deref(),
-                                send,
-                                prior_turns: &prior_turns,
-                                last_outcome,
-                                previous_engine_label: previous_engine_label.as_deref(),
-                                user_text: &text,
-                                attachments: &attachments,
-                                requested_config: &config,
-                                binding: acp_binding,
-                                launch: *launch,
-                                state: &self.state,
-                                plugin_turn: &plugin_turn,
-                                plugins: &plugin_definitions,
-                                skills: &skills,
-                                receipts: &receipts,
-                                owner: &owner,
-                                pool: &self.pool,
-                                permission_notify: &self.permission_notify,
-                                questions: &self.questions,
-                                turn_cancel: &active.cancel,
-                            },
-                            &mut recorder,
-                        )
-                        .await;
-                        // Only a quiescent session counts as settled for `session/load`.
-                        let completed_send =
-                            (outcome.result.is_ok() && outcome.resumable).then_some(send);
-                        if outcome.warm_owner.is_some() {
-                            park_reaper = true;
+                    let plugins =
+                        crate::plugins::Catalog::connect(&plugin_turn, &plugin_definitions).await;
+                    let skill_index = skills.index(&inventory);
+                    let turn = agent::chat_turn(
+                        &selection,
+                        &self.state,
+                        &tools,
+                        (&plugins, &plugin_turn, &skills),
+                        agent::ChatPrompt::new(
+                            history,
+                            text,
+                            session.moved_from.as_deref(),
+                            &session.worktree,
+                            &skill_index,
+                        ),
+                        &mut recorder,
+                        &active.cancel,
+                    );
+                    let requested = async {
+                        let mut check = tokio::time::interval(STOP_CHECK);
+                        check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                        loop {
+                            check.tick().await;
+                            if receipts.chat_stop_requested(&session.id, &owner).await == Ok(true) {
+                                active.cancel.cancel();
+                                break;
+                            }
                         }
-                        settled_acp =
-                            Some((outcome.generation, completed_send, outcome.warm_owner));
-                        outcome.result
+                    };
+                    tokio::pin!(turn);
+                    tokio::select! {
+                        answer = &mut turn => answer,
+                        () = requested => turn.await,
                     }
                 }
+                ChatEngine::Acp {
+                    config,
+                    launch,
+                    previous_engine_label,
+                    prior_turns,
+                    last_outcome,
+                } => {
+                    let identity = session.repository.clone().unwrap_or_default();
+                    let outcome = acp::engine::run_turn(
+                        AcpTurnInput {
+                            session_id: &session.id,
+                            worktree: &session.worktree,
+                            identity: &identity,
+                            moved_from: session.moved_from.as_deref(),
+                            send,
+                            prior_turns: &prior_turns,
+                            last_outcome,
+                            previous_engine_label: previous_engine_label.as_deref(),
+                            user_text: &text,
+                            attachments: &attachments,
+                            requested_config: &config,
+                            binding: acp_binding,
+                            launch: *launch,
+                            state: &self.state,
+                            plugin_turn: &plugin_turn,
+                            plugins: &plugin_definitions,
+                            mcp: &session_mcp,
+                            skills: &skills,
+                            receipts: &receipts,
+                            owner: &owner,
+                            pool: &self.pool,
+                            permission_notify: &self.permission_notify,
+                            questions: &self.questions,
+                            turn_cancel: &active.cancel,
+                        },
+                        &mut recorder,
+                    )
+                    .await;
+                    // Only a quiescent session counts as settled for `session/load`.
+                    let completed_send =
+                        (outcome.result.is_ok() && outcome.resumable).then_some(send);
+                    if outcome.warm_owner.is_some() {
+                        park_reaper = true;
+                    }
+                    settled_acp = Some((outcome.generation, completed_send, outcome.warm_owner));
+                    outcome.result
+                }
             }
-            Err(error) => Err(error),
         };
         let answer = match result {
             Ok(text) => Answer::Completed(text),
@@ -1849,41 +2146,91 @@ impl Chat {
             .finish_chat(&session.id, &owner, Some(&session), settled_acp)
             .await;
         if park_reaper {
-            self.schedule_idle_reaper();
+            self.schedule_idle_reaper(IDLE_TTL);
         }
         drop(active);
         recorder.notify();
     }
 
-    fn schedule_idle_reaper(&self) {
-        let pool = self.pool.clone();
-        let receipts = self.receipts.clone();
-        let shutdown = self.shutdown.clone();
+    async fn project_mcp(
+        &self,
+        worktree: &Path,
+        checkout: Option<&repository::Identity>,
+    ) -> Result<
+        (
+            Vec<artifactize_chat_client::settings::Plugin>,
+            store::mcp::SessionMcp,
+        ),
+        String,
+    > {
+        let configured = crate::plugins::load(self.owner())?;
+        let settings = self
+            .receipts
+            .mcp_for_project(
+                worktree,
+                checkout.unwrap_or(&repository::Identity::default()),
+            )
+            .await?;
+        // A disabled plugin still owns its name: a configured plugin can't be replaced by
+        // a user MCP server that happens to use the same label.
+        let plugins = configured
+            .iter()
+            .filter(|plugin| settings.plugin_enabled(&plugin.name))
+            .cloned()
+            .collect();
+        let mcp = settings.select(&configured);
+        Ok((plugins, mcp))
+    }
+
+    fn plugin_turn(
+        &self,
+        session: &SessionId,
+        workspace: &Path,
+        send: usize,
+        mcp_secrets: artifactize_provider::secret::Inventory,
+    ) -> crate::plugins::Turn {
+        crate::plugins::Turn {
+            owner: self.owner().clone(),
+            state: self.state.clone(),
+            workspace: workspace.to_owned(),
+            session: session.clone(),
+            send,
+            change: self.changed.clone(),
+            active: self.work.clone(),
+            shutdown: self.shutdown.clone(),
+            mcp_secrets,
+        }
+    }
+
+    async fn retire_warm(&self, child: WarmChild) {
+        let session_id = child.session_id.clone();
+        let generation = child.generation;
+        let resumable = child.resumable();
+        let _ = child.terminate().await;
+        if let Ok(owner) = WarmOwner::current() {
+            if resumable {
+                let _ = self
+                    .receipts
+                    .clear_acp_warm_owner(&session_id, generation, owner)
+                    .await;
+            } else {
+                let _ = self
+                    .receipts
+                    .invalidate_acp_generation(&session_id, generation, owner)
+                    .await;
+            }
+        }
+    }
+
+    fn schedule_idle_reaper(&self, delay: Duration) {
+        let chat = self.clone();
         self.work.spawn(async move {
             tokio::select! {
-                _ = shutdown.cancelled() => return,
-                _ = tokio::time::sleep(IDLE_TTL + IDLE_REAP_MARGIN) => {}
+                _ = chat.shutdown.cancelled() => return,
+                _ = tokio::time::sleep(delay + IDLE_REAP_MARGIN) => {}
             }
-            let expired = pool.take_expired();
-            let current_owner = WarmOwner::current().ok();
-            for child in expired {
-                let session_id = child.session_id.clone();
-                let generation = child.generation;
-                let stayed_quiescent = child.connection.is_quiescent();
-                let _ = child.terminate().await;
-                if let Some(warm_owner) = current_owner {
-                    if stayed_quiescent {
-                        let _ = receipts
-                            .clear_acp_warm_owner(&session_id, generation, warm_owner)
-                            .await;
-                    } else {
-                        // Unsolicited frames arrived while parked: invalidate `session/load`
-                        // eligibility only if our generation/owner still matches.
-                        let _ = receipts
-                            .invalidate_acp_generation(&session_id, generation, warm_owner)
-                            .await;
-                    }
-                }
+            for child in chat.pool.take_expired() {
+                chat.retire_warm(child).await;
             }
         });
     }
@@ -2135,6 +2482,9 @@ impl Chat {
         if active.closed {
             return Err("Chat is closing.".into());
         }
+        if active.closing_agent.contains(id) {
+            return Err("This Chat session is closing its agent.".into());
+        }
         match active.turns.entry(id.clone()) {
             Slot::Occupied(_) => Err("This Chat session already has an active turn.".into()),
             Slot::Vacant(entry) => {
@@ -2172,7 +2522,14 @@ impl Chat {
 fn default_config_selections(options: &[ConfigOption]) -> Vec<ConfigSelection> {
     options
         .iter()
-        .filter(|opt| !opt.current_value.is_empty())
+        // A cached catalogue may come from a different session. Only an explicit choice
+        // or the previously chosen target can carry its approval mode into this Chat.
+        .filter(|opt| {
+            matches!(
+                opt.category,
+                ConfigCategory::Model | ConfigCategory::ThoughtLevel
+            ) && !opt.current_value.is_empty()
+        })
         .map(|opt| ConfigSelection {
             id: opt.id.clone(),
             value: opt.current_value.clone(),
@@ -2230,6 +2587,16 @@ fn handoff_from(
     }
 }
 
+fn catalog_target(agent: AgentId, availability: &AgentAvailability) -> Option<ChatTarget> {
+    let AgentAvailability::Ready { config_options, .. } = availability else {
+        return None;
+    };
+    Some(ChatTarget::Acp {
+        agent,
+        config: default_config_selections(config_options),
+    })
+}
+
 fn previous_engine_label(
     previous_target: Option<&ChatTarget>,
     binding: Option<&AcpBinding>,
@@ -2258,6 +2625,8 @@ fn previous_engine_label(
 struct Prepared {
     session: Session,
     send: usize,
+    /// The canonical user text, scrubbed for this target before acceptance or prompt delivery.
+    text: String,
     /// What the user attached, as the agent's turn may send it.
     attachments: Vec<ContentBlock>,
     engine: ChatEngine,
@@ -2267,6 +2636,11 @@ struct Prepared {
     recorder: Recorder,
     history: Vec<rig_core::message::Message>,
     agent_access: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
+    project_mcp: (
+        Vec<artifactize_chat_client::settings::Plugin>,
+        store::mcp::SessionMcp,
+    ),
+    mcp_secrets: artifactize_provider::secret::Inventory,
 }
 
 struct Active {

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, value::RawValue};
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
-    process::{ChildStdin, ChildStdout},
+    process::ChildStdout,
 };
 
 use super::{PermissionRequest, Result, conversation::Event, pi_error};
@@ -14,7 +14,7 @@ use super::{PermissionRequest, Result, conversation::Event, pi_error};
 /// Share the ACP frame bound: a Pi line may carry a full message, not just a delta.
 const MAX_LINE: usize = crate::wire::LINE_BYTES as usize;
 
-pub(super) struct Rpc<W = ChildStdin, R = ChildStdout> {
+pub(super) struct Rpc<W = crate::process::AdmittedStdin, R = ChildStdout> {
     stdin: W,
     stdout: BufReader<R>,
     line: Vec<u8>,

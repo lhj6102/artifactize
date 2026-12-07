@@ -244,12 +244,12 @@ fn gemini_reviews_with_its_key_and_thinking_level() {
     );
 
     // GEMINI_API_KEY gives the key.
-    let gemini_base = |command: &mut Command| {
+    let gemini_with_key = |command: &mut Command| {
         gemini_base(command);
         command.env("GEMINI_API_KEY", GEMINI_KEY);
     };
     let mut command = project.command(&["verify", "--wait", "--all", "--force"]);
-    gemini_base(&mut command);
+    gemini_with_key(&mut command);
     let run = project.verify(&mut command, 0);
     assert_eq!(run["requests"][0]["status"], "GREEN", "{run}");
     let review = provider
@@ -273,7 +273,7 @@ fn gemini_reviews_with_its_key_and_thinking_level() {
 
     // A set variable is the key in use, and an invalid one is refused.
     let mut command = project.command(&["models", "gemini"]);
-    gemini_base(&mut command);
+    gemini_with_key(&mut command);
     command.env("GEMINI_API_KEY", "not a key");
     let invalid = parsed(support::os::run(&mut command), 2);
     assert!(
@@ -284,7 +284,7 @@ fn gemini_reviews_with_its_key_and_thinking_level() {
     );
 
     let mut command = project.command(&["models", "gemini"]);
-    gemini_base(&mut command);
+    gemini_with_key(&mut command);
     let listing = parsed(support::os::run(&mut command), 0);
     assert_eq!(listing["models"][0]["slug"], "fake-gemini", "{listing}");
 

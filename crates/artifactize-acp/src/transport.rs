@@ -5,7 +5,7 @@ use crate::{
     launcher::{Arguments, Launcher, Sources},
     native::{self, CliIo},
     platform,
-    process::LiveChild,
+    process::{AdmittedStdin, LiveChild},
     task::blocking,
     trust::{self, LauncherFingerprint, TrustRequirement, TrustScope},
     workspace as repository,
@@ -22,18 +22,19 @@ use std::{
 
 mod bundled;
 pub(crate) mod outbound;
+pub use outbound::Rechecked;
 
 use crate::redactor::StreamRedactor;
 pub use crate::wire::{
     AUTH_LINK_MARKER, AgentCapabilities, AppliedConfig, CodexErrorDetail, CodexErrorInfo,
     Connection, DIFF_BYTES, ErrorData, FINAL_ANSWER_BYTES, IncomingPermission, IncomingQuestion,
-    LINK_BYTES, ListedSession, MAX_PENDING_PERMISSIONS, MEDIA_BYTES, McpEnv, McpServer,
-    OpenedSession, PERMISSION_DETAIL_BYTES, PROMPT_ATTACHMENTS, PROMPT_CONTEXT_BYTES,
-    PROMPT_IMAGE_TYPES, PROMPT_MEDIA_BYTES, PermissionId, PromptFrame, QuestionAnswer,
-    QuestionField, QuestionId, QuestionOption, RateLimit, ReplayedSession, RpcError, SessionEvent,
-    SessionPage, SessionState, StateFollow, StopReason, TOOL_OUTPUT_BYTES, TURN_DISPLAY_EVENTS,
-    TURN_PERSISTED_BYTES, bound_text, check_prompt_attachments, reconcile_non_mode_options,
-    valid_question_answers,
+    LINK_BYTES, ListedSession, MAX_PENDING_PERMISSIONS, MEDIA_BYTES, McpCapabilities, McpEnv,
+    McpRemoteTransport, McpServer, OpenedSession, PERMISSION_DETAIL_BYTES, PROMPT_ATTACHMENTS,
+    PROMPT_CONTEXT_BYTES, PROMPT_IMAGE_TYPES, PROMPT_MEDIA_BYTES, PermissionId, PromptFrame,
+    QuestionAnswer, QuestionField, QuestionId, QuestionOption, RateLimit, ReplayedSession,
+    RpcError, SessionEvent, SessionPage, SessionState, StateFollow, StopReason, TOOL_OUTPUT_BYTES,
+    TURN_DISPLAY_EVENTS, TURN_PERSISTED_BYTES, bound_text, check_prompt_attachments,
+    reconcile_non_mode_options, valid_question_answers,
 };
 
 /// An ACP agent launch with a checked executable and workspace consent. Both are checked again
@@ -47,33 +48,61 @@ pub struct VerifiedAcpLaunch {
     runtime_fingerprint: String,
 }
 
+/// All workspace-dependent launch inputs come from the same fresh Git inspection. The pinned
+/// directory is opened before Git runs and checked again before any traffic uses the proof.
+struct WorkspaceInputs {
+    directory: std::fs::File,
+    identity: repository::Identity,
+    sources: Sources,
+    inventory: Inventory,
+}
+
 impl VerifiedAcpLaunch {
-    /// Rebuild the native or script launch plan without following a substituted working directory.
-    /// A fresh launch carries the staged code and both verified handles to native admission.
-    fn open_and_reverify_before_exec(
-        &self,
-        worktree: &Path,
-        env: &std::collections::BTreeMap<OsString, OsString>,
-        stage: bool,
-        inventory: &Inventory,
-    ) -> Result<(Launcher, std::fs::File), Problem> {
-        let verified_cwd = platform::open_verified_worktree(worktree).map_err(|error| {
+    fn workspace_inputs(&self, worktree: &Path) -> Result<WorkspaceInputs, Problem> {
+        let directory = platform::open_verified_worktree(worktree).map_err(|error| {
             Problem::Failed(format!(
                 "Cannot open ACP worktree {}: {error}.",
                 platform::path_text(worktree)
             ))
         })?;
-        let identity = repository::identify(worktree);
+        let identity = repository::launch_identity(worktree);
         let sources = Sources::new(Some(worktree), &identity)
             .map_err(|error| Problem::Failed(error.to_string()))?;
+        let inventory = self
+            .state
+            .launch_inventory(&sources)
+            .map_err(|error| launch_problem(error, &Inventory::default().stream()))?;
+        Ok(WorkspaceInputs {
+            directory,
+            identity,
+            sources,
+            inventory,
+        })
+    }
+
+    /// Rebuild the launch plan from that same inspection, keeping the workspace pinned.
+    fn open_and_reverify_before_exec(
+        &self,
+        worktree: &Path,
+        inputs: WorkspaceInputs,
+        env: &std::collections::BTreeMap<OsString, OsString>,
+        stage: bool,
+        redact_with: &Inventory,
+    ) -> Result<(Launcher, std::fs::File, Sources), Problem> {
+        let WorkspaceInputs {
+            directory: verified_cwd,
+            identity,
+            sources,
+            inventory,
+        } = inputs;
         let active_spec = catalog::resolve_spec_with_sources(
             &self.spec.id,
             &self.state,
             Some(worktree),
-            Some(&sources),
+            &sources,
         )
-        .map_err(|error| launch_problem(error, &self.redactor(inventory)))?;
-        let redactor = inventory.stream_with(
+        .map_err(|error| launch_problem(error, &self.redactor(redact_with)))?;
+        let redactor = redact_with.stream_with(
             self.spec
                 .known_secrets()
                 .into_iter()
@@ -82,8 +111,11 @@ impl VerifiedAcpLaunch {
         let environment_digest = active_spec.environment_digest();
         // A reconfigured agent cannot use the old proof. Still validate the new declaration
         // with its own environment so an invalid source never produces a trust offer.
-        let updated_env = (environment_digest != self.spec.environment_digest())
-            .then(|| active_spec.managed_env(inventory));
+        let updated_env = if environment_digest != self.spec.environment_digest() {
+            Some(active_spec.managed_env(&inventory))
+        } else {
+            None
+        };
         let launcher = Launcher::plan(
             &active_spec,
             Arguments::Launch(&active_spec.args),
@@ -108,9 +140,10 @@ impl VerifiedAcpLaunch {
                 ),
             })));
         }
-        match trust::check_trust(
+        match trust::check_launch_trust(
             &self.state,
-            Some(worktree),
+            worktree,
+            &sources,
             &self.spec.id,
             &self.spec.name,
             &scope,
@@ -141,7 +174,7 @@ impl VerifiedAcpLaunch {
                         ),
                     })));
                 }
-                Ok((launcher, verified_cwd))
+                Ok((launcher, verified_cwd, sources))
             }
             Ok(()) => Err(Problem::TrustRequired(Box::new(TrustRequirement {
                 agent_id: self.spec.id.clone(),
@@ -174,10 +207,10 @@ pub fn verify_launch(
     worktree: &Path,
     agent_id: &AgentId,
 ) -> Result<Result<VerifiedAcpLaunch, TrustRequirement>, LaunchError> {
-    let identity = repository::identify(worktree);
+    let identity = repository::launch_identity(worktree);
     let sources = Sources::new(Some(worktree), &identity)?;
-    let inventory = state.inventory();
-    let spec = catalog::resolve_spec_with_sources(agent_id, state, Some(worktree), Some(&sources))
+    let inventory = state.launch_inventory(&sources)?;
+    let spec = catalog::resolve_spec_with_sources(agent_id, state, Some(worktree), &sources)
         .map_err(|error| error.redacted(&inventory.stream()))?;
     let environment = spec.managed_env(&inventory);
     let redactor = inventory.stream_with(spec.known_secrets());
@@ -192,9 +225,10 @@ pub fn verify_launch(
     .map_err(|error| error.redacted(&redactor))?
     .fingerprint;
     let scope = TrustScope::for_worktree(worktree, &identity)?;
-    match trust::check_trust(
+    match trust::check_launch_trust(
         state,
-        Some(worktree),
+        worktree,
+        &sources,
         &spec.id,
         &spec.name,
         &scope,
@@ -244,6 +278,19 @@ impl VerifiedAcpLaunch {
         inventory.stream_with(self.spec.known_secrets())
     }
 
+    /// Scrub a complete user-authored value, where a managed credential may have been
+    /// pasted with JSON or URL escapes. The streaming redactor alone matches literal pieces.
+    pub fn scrub_text(&self, inventory: &Inventory, text: &str) -> String {
+        let secrets = self.spec.known_secrets();
+        let mut all = inventory.clone();
+        for secret in &secrets {
+            all.include(secret.clone());
+        }
+        // The launch redactor also covers the agent's short explicitly granted values,
+        // which the general-purpose inventory does not replace in ordinary prose.
+        all.stream_with(secrets).redact_all(&all.scrub(text))
+    }
+
     /// Check consent again and bind warm reuse to the originally admitted live image, directory,
     /// and launch. `false` means retire the child rather than send another ACP prompt to it.
     pub fn recheck_reuse(
@@ -251,10 +298,11 @@ impl VerifiedAcpLaunch {
         worktree: &Path,
         process: &mut AgentProcess,
     ) -> Result<bool, Problem> {
-        let inventory = self.state.inventory();
-        let env = self.spec.managed_env(&inventory);
-        let (_, directory) =
-            self.open_and_reverify_before_exec(worktree, &env, false, &inventory)?;
+        let inputs = self.workspace_inputs(worktree)?;
+        let env = self.spec.managed_env(&inputs.inventory);
+        let inventory = inputs.inventory.clone();
+        let (_, directory, _) =
+            self.open_and_reverify_before_exec(worktree, inputs, &env, false, &inventory)?;
         let workspace = platform::file_identity(&directory)
             .map_err(|error| Problem::Failed(error.to_string()))?;
         Ok(match &mut process.kind {
@@ -309,21 +357,23 @@ impl VerifiedAcpLaunch {
     ) -> Result<(CliIo, DirectProcess, StreamRedactor), Problem> {
         let spec = &self.spec;
         let mut inventory = inventory.clone();
-        inventory.merge(self.state.inventory());
-        let environment = spec.managed_env(&inventory);
-        let redactor = inventory.stream_with(spec.known_secrets());
         let launch = self.clone();
         let candidate = worktree.to_owned();
-        let env = environment.clone();
-        let (mut launcher, directory) = blocking(move || {
-            launch.open_and_reverify_before_exec(&candidate, &env, true, &inventory)
+        let (mut launcher, directory, sources, environment, redactor) = blocking(move || {
+            let inputs = launch.workspace_inputs(&candidate)?;
+            let environment = launch.spec.managed_env(&inputs.inventory);
+            inventory.merge(inputs.inventory.clone());
+            let redactor = launch.redactor(&inventory);
+            let (launcher, directory, sources) = launch
+                .open_and_reverify_before_exec(&candidate, inputs, &environment, true, &inventory)
+                .map_err(|problem| match problem {
+                    Problem::Failed(message) => Problem::Failed(redactor.redact_all(&message)),
+                    other => other,
+                })?;
+            Ok::<_, Problem>((launcher, directory, sources, environment, redactor))
         })
         .await
-        .map_err(|error| Problem::Failed(error.to_string()))?
-        .map_err(|problem| match problem {
-            Problem::Failed(message) => Problem::Failed(redactor.redact_all(&message)),
-            other => other,
-        })?;
+        .map_err(|error| Problem::Failed(error.to_string()))??;
         let workspace = platform::file_identity(&directory)
             .map_err(|error| Problem::Failed(error.to_string()))?;
         if session
@@ -334,11 +384,16 @@ impl VerifiedAcpLaunch {
                 "ACP worktree changed before opening the bundled session.".into(),
             ));
         }
-        let mut stages: Vec<_> = launcher.stage.into_iter().map(Arc::new).collect();
+        let mut stages: Vec<_> = launcher.stage.take().into_iter().map(Arc::new).collect();
         if let Some((session, _)) = session {
             // Add only native session selectors and privately staged, host-generated configuration.
+            if let Some(stage) = session.stage {
+                launcher
+                    .add_stage(&stage)
+                    .map_err(|error| launch_problem(error, &redactor))?;
+                stages.push(Arc::new(stage));
+            }
             launcher.args.extend(session.args);
-            stages.extend(session.stage.map(Arc::new));
         }
         let launch = Launch {
             executable: launcher.executable,
@@ -354,9 +409,10 @@ impl VerifiedAcpLaunch {
                 for stage in &stages {
                     platform::script_stage::Stage::verify_async(stage).await?;
                 }
-                if trust::check_trust(
+                if trust::check_launch_trust(
                     &self.state,
-                    Some(worktree),
+                    worktree,
+                    &sources,
                     &spec.id,
                     &spec.name,
                     &self.scope,
@@ -393,6 +449,8 @@ impl VerifiedAcpLaunch {
             )
             .0
         });
+        let live = Arc::new(live);
+        let stdin = AdmittedStdin::new(stdin, &live);
         let authority = Arc::new(WorkspaceAuthority {
             launch: self.clone(),
             worktree: worktree.to_owned(),
@@ -422,7 +480,7 @@ pub(crate) struct WorkspaceAuthority {
     workspace: platform::FileIdentity,
     environment: std::collections::BTreeMap<OsString, OsString>,
     stages: Vec<Arc<platform::script_stage::Stage>>,
-    live: LiveChild,
+    live: Arc<LiveChild>,
 }
 
 impl WorkspaceAuthority {
@@ -438,10 +496,17 @@ impl WorkspaceAuthority {
     }
 
     pub(crate) fn check(&self, redactor: &StreamRedactor) -> Result<(), Problem> {
-        let inventory = self.launch.state.inventory();
-        let (_, directory) = self
+        let inputs = self.launch.workspace_inputs(&self.worktree)?;
+        let inventory = inputs.inventory.clone();
+        let (_, directory, _) = self
             .launch
-            .open_and_reverify_before_exec(&self.worktree, &self.environment, false, &inventory)
+            .open_and_reverify_before_exec(
+                &self.worktree,
+                inputs,
+                &self.environment,
+                false,
+                &inventory,
+            )
             .map_err(|problem| match problem {
                 Problem::Failed(message) => Problem::Failed(redactor.redact_all(&message)),
                 other => other,

@@ -368,22 +368,36 @@ pub async fn submit_and_publish(
     submission: &Submission,
     cancellation: CancellationToken,
 ) -> Result<Request, String> {
+    submit_and_publish_in(state, request, reviewer, submission, cancellation, None).await
+}
+
+#[doc(hidden)]
+pub async fn submit_and_publish_in(
+    state: &Path,
+    request: &crate::types::RequestId,
+    reviewer: &crate::types::ReviewerId,
+    submission: &Submission,
+    cancellation: CancellationToken,
+    caller_env: Option<&std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>>,
+) -> Result<Request, String> {
     publish_answer(
         state,
         request,
         reviewer,
         SubmittedAnswer::Explicit(submission),
         cancellation,
+        caller_env,
     )
     .await
 }
 
-pub(crate) async fn publish_explicit_without_draft(
+pub(crate) async fn publish_explicit_without_draft_in(
     state: &Path,
     request: &crate::types::RequestId,
     reviewer: &crate::types::ReviewerId,
     submission: &Submission,
     cancellation: CancellationToken,
+    caller_env: Option<&std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>>,
 ) -> Result<Request, String> {
     publish_answer(
         state,
@@ -391,21 +405,23 @@ pub(crate) async fn publish_explicit_without_draft(
         reviewer,
         SubmittedAnswer::PreparedExplicit(submission),
         cancellation,
+        caller_env,
     )
     .await
 }
 
 /// Submit the saved answer, refusing to settle if another surface changes its verdict or
 /// issues while its inputs are checked. Notes are read at settlement in either case.
-pub(crate) async fn publish_saved_draft(
+pub(crate) async fn publish_saved_draft_in(
     state: &Path,
     request: &crate::types::RequestId,
     reviewer: &crate::types::ReviewerId,
     draft: Option<crate::review::Draft>,
     cancellation: CancellationToken,
+    caller_env: Option<&std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>>,
 ) -> Result<Request, String> {
     let answer = draft.map_or(SubmittedAnswer::SavedDraft, SubmittedAnswer::PreparedDraft);
-    publish_answer(state, request, reviewer, answer, cancellation).await
+    publish_answer(state, request, reviewer, answer, cancellation, caller_env).await
 }
 
 async fn publish_answer(
@@ -414,10 +430,11 @@ async fn publish_answer(
     reviewer: &crate::types::ReviewerId,
     answer: SubmittedAnswer<'_>,
     cancellation: CancellationToken,
+    caller_env: Option<&std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>>,
 ) -> Result<Request, String> {
     let (receipts, repo) = open(state, request).await?;
     let result = async {
-        let remote = Session::open(Some(state), Some(&repo))?;
+        let remote = Session::open_with_env(Some(state), Some(&repo), caller_env)?;
         let request = submit_answer(&receipts, request, reviewer, answer, cancellation).await?;
         if let Some(remote) = remote {
             remote

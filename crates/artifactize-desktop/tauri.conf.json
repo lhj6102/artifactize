@@ -13,7 +13,8 @@
         "width": 1440,
         "height": 900,
         "minWidth": 760,
-        "minHeight": 480
+        "minHeight": 480,
+        "backgroundColor": "#26272e"
       }
     ],
     "security": {

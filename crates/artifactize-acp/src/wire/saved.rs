@@ -6,6 +6,8 @@ use super::*;
 #[derive(Debug, Clone)]
 pub struct ListedSession {
     pub id: String,
+    /// The agent's reported directory, retained only when it equals the admitted directory.
+    pub cwd: PathBuf,
     pub title: Option<String>,
     pub updated_at: Option<time::OffsetDateTime>,
 }
@@ -93,6 +95,7 @@ impl Connection {
                     });
                     Some(ListedSession {
                         id: entry.session_id,
+                        cwd: entry.cwd,
                         title: entry.title.map(|title| safe_label(&self.redactor, &title)),
                         updated_at,
                     })
@@ -117,8 +120,9 @@ impl Connection {
         &mut self,
         id: &str,
         cwd: &Path,
+        servers: &[McpServer],
     ) -> Result<ReplayedSession, Problem> {
-        self.reopen(Open::Replay, id, cwd, &[]).await
+        self.reopen(Open::Replay, id, cwd, servers).await
     }
 
     /// Continue a session on agents that can avoid replaying the history.
@@ -154,17 +158,10 @@ impl Connection {
         {
             return Ok(());
         }
-        tokio::time::timeout(
-            PROMPT_CANCEL_GRACE,
-            self.request_with_timeout(Request::Close, json!({"sessionId":id}), PROMPT_CANCEL_GRACE),
-        )
-        .await
-        .map_err(|_| {
-            Problem::Failed(format!(
-                "{} timed out closing the ACP session.",
-                self.agent_name
-            ))
-        })??;
+        // As with open, the reply window starts only once the checked request was sent.
+        // In particular, rechecking workspace trust can involve rehashing the executable.
+        self.request_with_timeout(Request::Close, json!({"sessionId":id}), PROMPT_CANCEL_GRACE)
+            .await?;
         Ok(())
     }
 

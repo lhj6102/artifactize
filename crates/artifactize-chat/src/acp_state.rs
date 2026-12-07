@@ -101,6 +101,9 @@ pub(crate) struct AcpBinding {
     /// handoff and preamble a fresh session starts with go with its next ordinary prompt.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) handoff_owed: bool,
+    /// Non-secret snapshot of what the last ACP open offered or skipped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) mcp: Option<artifactize_chat_client::mcp::Session>,
 }
 
 /// What a session's agent last reported about it besides the conversation.
@@ -112,6 +115,10 @@ pub struct AgentState {
     pub commands: Vec<artifactize_acp::AgentCommand>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<artifactize_acp::ContextUsage>,
+    /// The session's running cost as last counted into the usage sums, kept while a report
+    /// without a cost comes between two that name one, so each rise is counted once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counted: Option<artifactize_acp::UsageCost>,
 }
 
 impl AgentState {

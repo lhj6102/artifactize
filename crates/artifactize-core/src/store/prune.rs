@@ -306,6 +306,15 @@ pub fn prune(
     if !directory(&runs_dir)? {
         return Ok(report);
     }
+    let mut known_run_identities = std::collections::BTreeSet::new();
+    for id in &known_runs {
+        let path = runs_dir.join(id.as_str());
+        if directory(&path)? {
+            let handle = platform::open_directory(&path).map_err(|e| e.to_string())?;
+            known_run_identities
+                .insert(platform::file_identity(&handle).map_err(|e| e.to_string())?);
+        }
+    }
     let mut targets = Vec::new();
     for id in eligible {
         let path = runs_dir.join(id.as_str());
@@ -320,6 +329,11 @@ pub fn prune(
         }
         let path = runs_dir.join(id.as_str());
         if !directory(&path)? {
+            continue;
+        }
+        let handle = platform::open_directory(&path).map_err(|e| e.to_string())?;
+        let identity = platform::file_identity(&handle).map_err(|e| e.to_string())?;
+        if known_run_identities.contains(&identity) {
             continue;
         }
         if let Some(cutoff) = cutoff {

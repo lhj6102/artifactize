@@ -33,7 +33,11 @@ async fn workspace_launch() -> (tempfile::TempDir, VerifiedAcpLaunch) {
             env: Default::default(),
             secret_env_keys: vec![],
             registry: None,
-            entrypoint_sha256: None,
+            entrypoint_sha256: Some(
+                artifactize_foundation::platform::executable::Executable::open(&source)
+                    .unwrap()
+                    .sha256(),
+            ),
         },
         Default::default(),
         &[],
@@ -85,7 +89,7 @@ async fn workspace_send_requires_current_image_and_owner() {
             workspace,
             environment: environment.clone(),
             stages: Vec::new(),
-            live: LiveChild::test_binding(image, owner),
+            live: Arc::new(LiveChild::test_binding(image, owner)),
         };
         let (stdin, mut receiver) = duplex(256);
         let mut outbound = Outbound::new(stdin, Authority::Workspace(Arc::new(authority)));
@@ -128,7 +132,7 @@ fn cancel_reaches_the_agent_after_slow_workspace_revalidation() {
             let authority = WorkspaceAuthority {
                 environment: launch.spec.build_env(true),
                 workspace: platform::file_identity(&platform::open_verified_worktree(&cwd).unwrap()).unwrap(),
-                live: LiveChild::test_binding(&image, owner),
+                live: Arc::new(LiveChild::test_binding(&image, owner)),
                 worktree: cwd,
                 launch: launch.clone(),
                 stages: Vec::new(),
@@ -168,4 +172,75 @@ fn cancel_reaches_the_agent_after_slow_workspace_revalidation() {
                 serde_json::json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": "fixture"}}),
             );
         });
+}
+
+#[tokio::test]
+async fn a_checked_frame_can_only_be_written_to_its_own_pipe_before_another_check() {
+    let (root, launch) = workspace_launch().await;
+    let cwd = root.path().join("workspace");
+    let authority = Arc::new(WorkspaceAuthority {
+        environment: launch.spec.build_env(true),
+        workspace: platform::file_identity(&platform::open_verified_worktree(&cwd).unwrap())
+            .unwrap(),
+        live: Arc::new(LiveChild::test_binding(
+            &test_os::current_executable(),
+            child_identity(std::process::id()).unwrap(),
+        )),
+        worktree: cwd,
+        launch,
+        stages: Vec::new(),
+    });
+    let redactor = StreamRedactor::new(Vec::<String>::new());
+    let frame = serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": {}});
+    let (first, _) = duplex(256);
+    let (second, mut receiver) = duplex(256);
+    let mut first = Outbound::new(first, Authority::Workspace(authority.clone()));
+    let mut second = Outbound::new(second, Authority::Workspace(authority));
+    let foreign = first.recheck(None, &redactor).await.unwrap();
+    let old = second.recheck(None, &redactor).await.unwrap();
+    let next = second.recheck(None, &redactor).await.unwrap();
+    for proof in [foreign, old] {
+        assert!(
+            second
+                .send_rechecked(proof, &frame, "Test agent", STDIN_WRITE_TIMEOUT, || {
+                    panic!(
+                        "a check from a different pipe or earlier frame must not consume a grant"
+                    )
+                })
+                .await
+                .is_err()
+        );
+    }
+    second
+        .send_rechecked(next, &frame, "Test agent", STDIN_WRITE_TIMEOUT, || Ok(()))
+        .await
+        .unwrap();
+    drop(second);
+    let mut output = String::new();
+    receiver.read_to_string(&mut output).await.unwrap();
+    assert_eq!(output, format!("{frame}\n"));
+}
+
+#[tokio::test]
+async fn each_workspace_wire_authority_check_builds_exactly_one_fresh_plan() {
+    let (root, launch) = workspace_launch().await;
+    let cwd = root.path().join("workspace");
+    let authority = WorkspaceAuthority {
+        environment: launch.spec.build_env(true),
+        workspace: platform::file_identity(&platform::open_verified_worktree(&cwd).unwrap())
+            .unwrap(),
+        live: Arc::new(LiveChild::test_binding(
+            &test_os::current_executable(),
+            child_identity(std::process::id()).unwrap(),
+        )),
+        worktree: cwd,
+        launch,
+        stages: Vec::new(),
+    };
+    let redactor = StreamRedactor::new(Vec::<String>::new());
+    for _ in 0..2 {
+        let (checked, plans) = crate::launcher::count_plans(|| authority.check(&redactor));
+        checked.unwrap();
+        assert_eq!(plans, 1);
+    }
 }

@@ -9,12 +9,59 @@ use windows_sys::Win32::{
         WinLocalSystemSid,
     },
     Storage::FileSystem::{
-        DELETE, FILE_DELETE_CHILD, FILE_WRITE_ATTRIBUTES, WRITE_DAC, WRITE_OWNER,
+        DELETE, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_DELETE_CHILD, FILE_WRITE_ATTRIBUTES,
+        FILE_WRITE_EA, WRITE_DAC, WRITE_OWNER,
     },
     System::SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE},
 };
 
+use crate::platform::runtime_inputs::{self, RuntimePath};
+
+#[derive(Clone, Copy)]
+enum Entry {
+    StagingParent,
+    Runtime(RuntimePath),
+}
+
+impl Entry {
+    fn write_rights(self) -> u32 {
+        // An ancestor must not let another user remove, replace, or retarget the named
+        // entry. Creating a sibling alone (as Windows allows at the system drive root)
+        // does not change its identity. At the runtime directory itself, adding a file
+        // or directory could change the code the runtime loads.
+        const REPLACE: u32 = DELETE
+            | FILE_DELETE_CHILD
+            | FILE_WRITE_ATTRIBUTES
+            | WRITE_DAC
+            | WRITE_OWNER
+            | GENERIC_ALL
+            | GENERIC_WRITE;
+        match self {
+            Self::Runtime(RuntimePath::Input) => {
+                REPLACE | FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY | FILE_WRITE_EA
+            }
+            Self::Runtime(RuntimePath::VolumeAncestor) => REPLACE | FILE_WRITE_EA,
+            Self::StagingParent => REPLACE,
+        }
+    }
+
+    fn refused(self) -> io::Error {
+        match self {
+            Self::StagingParent => super::unprotected(),
+            Self::Runtime(_) => runtime_inputs::refused(),
+        }
+    }
+}
+
 pub(super) fn verify(directory: &File) -> io::Result<()> {
+    verify_owner(directory, Entry::StagingParent)
+}
+
+pub(in crate::platform) fn verify_runtime(file: &File, kind: RuntimePath) -> io::Result<()> {
+    verify_owner(file, Entry::Runtime(kind))
+}
+
+fn verify_owner(directory: &File, entry: Entry) -> io::Result<()> {
     let mut owner: PSID = ptr::null_mut();
     let mut acl: *mut ACL = ptr::null_mut();
     let mut descriptor = Local(ptr::null_mut());
@@ -44,15 +91,20 @@ pub(super) fn verify(directory: &File) -> io::Result<()> {
         // SAFETY: all SIDs come from a live descriptor or a validated string conversion.
         !candidate.is_null()
             && unsafe {
-                EqualSid(candidate, sid.0) != 0
+                (matches!(entry, Entry::StagingParent) && EqualSid(candidate, sid.0) != 0)
                     || EqualSid(candidate, installer.0) != 0
                     || IsWellKnownSid(candidate, WinBuiltinAdministratorsSid) != 0
                     || IsWellKnownSid(candidate, WinLocalSystemSid) != 0
             }
     };
     if !trusted(owner) || acl.is_null() {
-        return Err(super::unprotected());
+        return Err(entry.refused());
     }
+    verify_acl(acl, entry, trusted)
+}
+
+/// Check a non-null ACL borrowed from a live security descriptor.
+fn verify_acl(acl: *mut ACL, entry: Entry, trusted: impl Fn(PSID) -> bool) -> io::Result<()> {
     let mut info = ACL_SIZE_INFORMATION::default();
     // SAFETY: the descriptor owns a valid ACL; info is initialized and has the exact ABI size.
     if unsafe {
@@ -82,21 +134,13 @@ pub(super) fn verify(directory: &File) -> io::Result<()> {
             ACCESS_ALLOWED_ACE_TYPE => {
                 // SAFETY: an ACCESS_ALLOWED_ACE has a mask and an inline SID.
                 let ace = unsafe { &*ace.cast::<ACCESS_ALLOWED_ACE>() };
-                // Creating a sibling alone cannot replace an existing child. Delete,
-                // reparse-point mutation and changes to the ACL/owner can.
-                const REPLACE: u32 = DELETE
-                    | FILE_DELETE_CHILD
-                    | FILE_WRITE_ATTRIBUTES
-                    | WRITE_DAC
-                    | WRITE_OWNER
-                    | GENERIC_ALL
-                    | GENERIC_WRITE;
-                if ace.Mask & REPLACE != 0 && !trusted((&raw const ace.SidStart).cast_mut().cast())
+                if ace.Mask & entry.write_rights() != 0
+                    && !trusted((&raw const ace.SidStart).cast_mut().cast())
                 {
-                    return Err(super::unprotected());
+                    return Err(entry.refused());
                 }
             }
-            _ => return Err(super::unprotected()),
+            _ => return Err(entry.refused()),
         }
     }
     Ok(())
@@ -120,3 +164,6 @@ impl Drop for Local {
         unsafe { LocalFree(self.0) };
     }
 }
+
+#[cfg(test)]
+mod tests;

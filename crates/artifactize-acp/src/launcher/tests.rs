@@ -226,15 +226,17 @@ fn the_workspace_git_common_directory_cannot_supply_an_executable() {
             linked.to_str().unwrap(),
         ],
     );
-    let command = test_os::executable_named(&main.join(".git"), "agent");
-    fs::write(&command, "not an executable image").unwrap();
-    test_os::make_executable(&command);
-    assert_refused(
-        &custom(&command, vec![]),
-        &linked,
-        &Environment::new(),
-        &command,
-    );
+    for dir in [main.join(".git"), main] {
+        let command = test_os::executable_named(&dir, "agent");
+        fs::write(&command, "not an executable image").unwrap();
+        test_os::make_executable(&command);
+        assert_refused(
+            &custom(&command, vec![]),
+            &linked,
+            &Environment::new(),
+            &command,
+        );
+    }
 }
 
 #[test]
@@ -269,7 +271,25 @@ fn a_command_wrapper_is_not_pinned_as_the_agent() {
     };
     let refused = plan(&wrapper, vec!["-n".into(), platform::path_text(&agent)]).unwrap_err();
     assert!(refused.to_string().contains(UNSUPPORTED), "{refused}");
-    plan(&agent, vec![]).unwrap();
+    assert!(
+        plan(&agent, vec![])
+            .unwrap_err()
+            .to_string()
+            .contains("Cannot verify this agent launcher")
+    );
+    let mut spec = custom(&agent, vec![]);
+    spec.entrypoint_sha256 = Some(Executable::open(&agent).unwrap().sha256());
+    assert!(
+        Launcher::plan(
+            &spec,
+            Arguments::Launch(&[]),
+            &workspace,
+            &sources,
+            &Environment::new(),
+            false
+        )
+        .is_ok()
+    );
 }
 
 #[test]
@@ -284,13 +304,15 @@ fn a_file_url_operand_is_checked_as_the_path_it_names() {
     fs::write(&script, "repository controlled").unwrap();
     let sources = Sources::discover(Some(&workspace)).unwrap();
     let url = url::Url::from_file_path(&script).unwrap();
-    let refused = sources
-        .check_operands(&workspace, &format!("--import={url}"))
-        .unwrap_err();
-    assert!(
-        matches!(refused, LaunchError::RepositorySource(_)),
-        "{refused}"
-    );
+    for url in [url.as_str().to_owned(), format!("file:{}", url.path())] {
+        let refused = sources
+            .check_operands(&workspace, &format!("--import={url}"))
+            .unwrap_err();
+        assert!(
+            matches!(refused, LaunchError::RepositorySource(_)),
+            "{refused}"
+        );
+    }
     sources
         .check_operands(&workspace, "--endpoint=https://example.invalid/mcp")
         .unwrap();
@@ -324,10 +346,11 @@ fn an_agent_argument_cannot_name_workspace_code_by_an_explicit_location() {
         );
     }
     let sources = Sources::discover(Some(&workspace)).unwrap();
-    let spec = custom(
+    let mut spec = custom(
         &agent,
         vec!["acp".into(), "--endpoint=https://example.invalid".into()],
     );
+    spec.entrypoint_sha256 = Some(Executable::open(&agent).unwrap().sha256());
     Launcher::plan(
         &spec,
         Arguments::Launch(&spec.args),
@@ -337,4 +360,133 @@ fn an_agent_argument_cannot_name_workspace_code_by_an_explicit_location() {
         false,
     )
     .unwrap();
+}
+
+#[tokio::test]
+async fn staged_code_is_checked_when_the_runtime_loads_it() {
+    use tokio::io::AsyncReadExt;
+    let base = test_os::tempdir();
+    let workspace = base.path().join("workspace");
+    let package = base.path().join("package");
+    fs::create_dir(&workspace).unwrap();
+    fs::create_dir(&package).unwrap();
+    fs::write(package.join("package.json"), r#"{"type":"module"}"#).unwrap();
+    for (runtime, entry, original, changed, staged) in [
+        (
+            "node",
+            "agent.mjs",
+            "import './dependency.mjs';",
+            "console.log('replacement executed')",
+            "package/dependency.mjs",
+        ),
+        (
+            "python",
+            "agent.py",
+            "print('original')",
+            "print('replacement executed')",
+            "script/agent.py",
+        ),
+    ] {
+        let entry_path = package.join(entry);
+        fs::write(&entry_path, original).unwrap();
+        fs::write(package.join("dependency.mjs"), "console.log('original');").unwrap();
+        let installed = platform::program::resolve(Path::new(runtime), &workspace)
+            .or_else(|error| {
+                if runtime == "python" {
+                    platform::program::resolve(Path::new("python3"), &workspace)
+                } else {
+                    Err(error)
+                }
+            })
+            .expect("the installed test runtime");
+        let spec = custom(&installed, vec![platform::path_text(&entry_path)]);
+        let sources = Sources::discover(Some(&workspace)).unwrap();
+        let env = spec.build_env(true);
+        let launcher = Launcher::plan(
+            &spec,
+            Arguments::Launch(&spec.args),
+            &workspace,
+            &sources,
+            &env,
+            true,
+        )
+        .unwrap();
+        let stage = launcher.stage.unwrap();
+        stage.verify().unwrap();
+        // Simulate a changed source after pre-exec admission verified the entire stage.
+        fs::write(stage.path().join(staged), changed).unwrap();
+        let mut child = artifactize_foundation::platform::process::spawn_verified(
+            artifactize_foundation::platform::executable::Launch {
+                executable: launcher.executable,
+                directory: platform::open_verified_worktree(&workspace).unwrap(),
+                cwd: &workspace,
+                args: &launcher.args,
+                environment: &env,
+            },
+        )
+        .await
+        .unwrap();
+        let (stdout, stderr) = (
+            child.stdout().take().unwrap(),
+            child.stderr().take().unwrap(),
+        );
+        let stdout = async {
+            let mut text = String::new();
+            let _ = stdout.take(16_384).read_to_string(&mut text).await.unwrap();
+            text
+        };
+        let stderr = async {
+            let mut text = String::new();
+            let _ = stderr.take(16_384).read_to_string(&mut text).await.unwrap();
+            text
+        };
+        let (stdout, stderr, status) =
+            tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                tokio::join!(stdout, stderr, child.wait())
+            })
+            .await
+            .unwrap();
+        assert!(
+            stdout.is_empty() && !status.unwrap().success(),
+            "{runtime} ran the changed source: {stdout}"
+        );
+        assert!(
+            stderr.contains("import changed since consent"),
+            "{runtime}: {stderr}"
+        );
+    }
+}
+
+// Creating symlinks on Windows can require privileges the native test suite does not have.
+#[cfg(unix)]
+#[test]
+fn a_fresh_path_check_refuses_a_repository_alias_even_if_its_final_target_is_outside() {
+    let fixture = test_os::tempdir();
+    let outside = platform::canonicalize(fixture.path()).unwrap();
+    let workspace = outside.join("workspace");
+    let bin = outside.join("bin");
+    fs::create_dir(&workspace).unwrap();
+    fs::create_dir(&bin).unwrap();
+    let alias = outside.join("alias");
+    test_os::link_file(&bin, &alias);
+    let path = std::env::join_paths([bin.as_path(), alias.as_path(), alias.as_path()]).unwrap();
+    Sources::discover(Some(&workspace))
+        .unwrap()
+        .check_search_path(&path)
+        .unwrap();
+
+    fs::remove_file(&alias).unwrap();
+    let repository_hop = workspace.join("repository-hop");
+    test_os::link_file(&bin, &repository_hop);
+    test_os::link_file(&repository_hop, &alias);
+    // The final target is unchanged. Only checking the resolved path would allow the new hop.
+    assert_eq!(platform::canonicalize(&alias).unwrap(), bin);
+    let refused = Sources::discover(Some(&workspace))
+        .unwrap()
+        .check_search_path(&path)
+        .unwrap_err();
+    assert!(
+        matches!(refused, LaunchError::RepositorySource(_)),
+        "{refused}"
+    );
 }

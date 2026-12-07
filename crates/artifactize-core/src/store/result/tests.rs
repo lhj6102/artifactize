@@ -15,6 +15,9 @@ fn tagged_results_round_trip_and_reject_unknown_fields() {
         json!({"verdict":"GREEN","kind":"human","issues":[],"approved":true}),
         json!({"verdict":"GREEN","kind":"robot","issues":[]}),
         json!({"verdict":"RED","kind":"runtime","issues":[{"exitCode":"2","reason":"x"}]}),
+        json!({"verdict":"GREEN","kind":"runtime","issues":[{"exitCode":1,"reason":"boom"}]}),
+        json!({"verdict":"RED","kind":"runtime","issues":[]}),
+        json!({"verdict":"RED","kind":"runtime","issues":[{"exitCode":0,"reason":"ok"}]}),
     ] {
         assert!(ExecutionResult::try_from(invalid).is_err());
     }
@@ -64,8 +67,8 @@ fn summaries_keep_exit_codes_and_drop_output() {
         json!({"verdict":"RED","kind":"runtime","issues":[{"exitCode":3,"reason":"Process exited with code 3."}],"durationMs":9})
     );
     assert_eq!(
-        RuntimeResult::exited(0, || unreachable!(), Duration::ZERO).issues,
-        Vec::new()
+        RuntimeResult::exited(0, || unreachable!(), Duration::ZERO).issues(),
+        &[]
     );
 }
 

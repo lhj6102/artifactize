@@ -1,7 +1,8 @@
 <script lang="ts">
   // The window's one bar, along its bottom in every mode (D-BAR-1), as the reference screens draw
   // it: the brand at its left, which opens the command palette; Chat, Verify and Review in its
-  // middle, Review with the count of Human reviews waiting for a person; Settings at its right.
+  // middle, Chat with the count of sessions that need a look (J-CHAT-ATTENTION) and Review with
+  // the count of Human reviews waiting for a person, both drawn alike; Settings at its right.
   // Showing a mode changes only the workspace above it.
   import brandMark from "@brand/artifactize-icon-mark.svg";
   import { getAppState, MODES, type WindowMode } from "./app.svelte";
@@ -23,7 +24,7 @@
   <nav class="modes" aria-label="Modes">
     {#each MODES as item (item.mode)}
       {@const on = app.mode === item.mode}
-      {@const count = item.mode === "review" ? app.waiting : 0}
+      {@const count = item.mode === "review" ? app.waiting : item.mode === "chat" ? app.chatCount : 0}
       {@const overflow = count > 99}
       <button
         class="mode"
@@ -139,7 +140,7 @@
   .settings {
     width: 44px;
   }
-  /* The count sits beside Review's icon without moving the icon or the label. */
+  /* The count sits beside its mode's icon without moving the icon or the label. */
   .count {
     position: absolute;
     top: 0;

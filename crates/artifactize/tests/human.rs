@@ -2,6 +2,8 @@
 mod owned_run;
 
 use std::{
+    collections::BTreeMap,
+    ffi::OsString,
     fs,
     path::{Path, PathBuf},
     process::Command,
@@ -25,6 +27,10 @@ use support::runs::RecordOutput;
 
 const DRAFT_FIXTURE: &str = "ARTIFACTIZE_HUMAN_DRAFT_FIXTURE";
 const DRAFT_REQUEST: &str = "ARTIFACTIZE_HUMAN_DRAFT_REQUEST";
+
+fn offline_env() -> BTreeMap<OsString, OsString> {
+    BTreeMap::from([(OsString::from("ARTIFACTIZE_REMOTE"), OsString::from("off"))])
+}
 
 #[tokio::test]
 async fn draft_fixture_writer() {
@@ -169,11 +175,12 @@ async fn draft_is_shared_across_processes_and_cleared_on_submission() {
         answer: Answer::SavedDraft,
         claim: false,
     }
-    .run(
+    .run_in(
         state.clone(),
         alice.clone(),
         CancellationToken::new(),
         review::log::channel().0,
+        Some(&offline_env()),
     )
     .await;
     assert!(
@@ -303,11 +310,12 @@ async fn a_draft_saved_with_reasons_keeps_them_as_issues_and_submits_them() {
         answer: Answer::SavedDraft,
         claim: false,
     }
-    .run(
+    .run_in(
         fixture.state.clone(),
         alice.clone(),
         CancellationToken::new(),
         review::log::channel().0,
+        Some(&offline_env()),
     )
     .await;
     assert!(
@@ -573,6 +581,9 @@ impl Fixture {
 
     fn cli_verify(&self) -> Value {
         let recorded = Command::new(support::os::cli())
+            .env("ARTIFACTIZE_REMOTE", "off")
+            .env_remove("ARTIFACTIZE_REMOTE_TOKEN")
+            .env_remove("ARTIFACTIZE_REMOTE_SHARE")
             .arg("--repo")
             .arg(&self.repo)
             .arg("--state-dir")
@@ -1277,12 +1288,13 @@ async fn human_actions_never_read_the_runs_saved_definitions() {
             assert!(!tool.is_error());
         })
         .await;
-    let submitted = human::submit_and_publish(
+    let submitted = human::submit_and_publish_in(
         &fixture.state,
         &id,
         &alice,
         &green(),
         CancellationToken::new(),
+        Some(&offline_env()),
     )
     .await
     .unwrap();
@@ -1399,7 +1411,8 @@ async fn an_open_run_reads_running_again_once_its_last_signoff_is_submitted() {
         Some(&fixture.state),
         &support::os::cli(),
     )
-    .unwrap();
+    .unwrap()
+    .without_remote();
     let id = artifactize_core::runs::start(&context, &Selection::All, &returning(), None)
         .await
         .unwrap()
@@ -1912,12 +1925,13 @@ async fn human_forwarding_settlement_and_status_are_scoped_to_the_definition() {
     assert_eq!(saved.requests[0].status().as_str(), "GREEN");
     assert_eq!(saved.requests[1].status().as_str(), "GREEN");
     assert_eq!(saved.requests[2].status().as_str(), "DEFERRED");
-    let status = project::status(
+    let status = project::status_in(
         &fixture.repo,
         Some(&fixture.state),
         &Selection::All,
         &returning(),
         CancellationToken::new(),
+        Some(&offline_env()),
     )
     .await
     .unwrap();
@@ -1961,12 +1975,13 @@ async fn human_forwarding_settlement_and_status_are_scoped_to_the_definition() {
         2,
         "the two distinct definitions publish independent review evidence"
     );
-    let status = project::status(
+    let status = project::status_in(
         &fixture.repo,
         Some(&fixture.state),
         &Selection::All,
         &returning(),
         CancellationToken::new(),
+        Some(&offline_env()),
     )
     .await
     .unwrap();
@@ -2214,12 +2229,13 @@ async fn existing_inconsistent_error_owner_and_deferred_followers_are_repaired_o
     human::claim_request(&fixture.state, &listed_view.request.id, &reviewer)
         .await
         .unwrap();
-    human::submit_and_publish(
+    human::submit_and_publish_in(
         &fixture.state,
         &listed_view.request.id,
         &reviewer,
         &green(),
         CancellationToken::new(),
+        Some(&offline_env()),
     )
     .await
     .unwrap();
@@ -2269,12 +2285,13 @@ async fn review_search_repairs_existing_inconsistent_error_owner_before_next_ver
     human::claim_request(&fixture.state, &rid(&follower_id), &reviewer)
         .await
         .unwrap();
-    human::submit_and_publish(
+    human::submit_and_publish_in(
         &fixture.state,
         &rid(&follower_id),
         &reviewer,
         &green(),
         CancellationToken::new(),
+        Some(&offline_env()),
     )
     .await
     .unwrap();
@@ -2444,12 +2461,13 @@ async fn direct_read_and_claim_on_unrepaired_follower_repairs_on_demand() {
         .await
         .unwrap();
     assert_eq!(claim.request_id.as_str(), f2);
-    human::submit_and_publish(
+    human::submit_and_publish_in(
         &fixture2.state,
         &rid(&f2),
         &reviewer,
         &green(),
         CancellationToken::new(),
+        Some(&offline_env()),
     )
     .await
     .unwrap();

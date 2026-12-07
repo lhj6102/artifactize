@@ -27,5 +27,39 @@ pub(super) async fn finish<T>(
     result.and_then(|value| closed.map(|()| value))
 }
 
+/// Snapshot an existing state on one blocking worker. Keep open, query and drop on
+/// that worker so a one-shot forecast leaves no detached SQLite thread behind it.
+pub(super) async fn read_existing<T: Default + Send + 'static>(
+    state: &std::path::Path,
+    read: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, super::receipts::Error> + Send + 'static,
+) -> Result<T, String> {
+    let state = state.to_owned();
+    crate::task::blocking(move || {
+        let state =
+            crate::workspace::canonical_target(&state).map_err(|error| error.to_string())?;
+        super::receipts::check_files(&state)?;
+        let database = state.join(super::DATABASE);
+        if !crate::platform::paths::target_exists(&database).map_err(|error| error.to_string())? {
+            return Ok(T::default());
+        }
+        let query = || -> Result<T, super::receipts::Error> {
+            let mut db = rusqlite::Connection::open_with_flags(
+                database,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )?;
+            super::wait_when_busy(&db)?;
+            let snapshot = db.transaction()?;
+            if !super::receipts::schema_initialized(&snapshot)? {
+                return Ok(T::default());
+            }
+            let value = read(&snapshot)?;
+            snapshot.commit()?;
+            Ok(value)
+        };
+        query().map_err(|error| error.to_string())
+    })
+    .await?
+}
+
 #[cfg(test)]
 mod tests;

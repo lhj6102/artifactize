@@ -13,6 +13,8 @@ mod waiting;
 mod tests;
 
 pub use crate::store::Unreadable;
+#[cfg(test)]
+pub(crate) use current::scan_scope_in;
 pub use current::{
     Current, CurrentArtifact, CurrentEdge, CurrentEval, CurrentRun, Plan, current_run, outline,
     scan, scan_scope,

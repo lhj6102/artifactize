@@ -1,6 +1,6 @@
 // The frontend's only door to the backend: typed commands that throw a typed failure, and
 // event subscriptions that always clean up.
-import type { BranchKey, Failure, KeyedLog } from "./bindings";
+import type { BranchKey, ChatAttention, Failure, KeyedLog, SchedulesChanged } from "./bindings";
 import { commands as bindings, events } from "./bindings";
 import { getActivity, observeCommands } from "./activity.svelte";
 
@@ -42,9 +42,10 @@ type Listen<T> = (callback: (event: { payload: T }) => void) => Promise<() => vo
 
 /**
  * Listen for an event until the returned function is called. Tauri registers listeners
- * asynchronously; a cleanup that runs first still removes the listener once it exists.
+ * asynchronously; `ready` lets a consumer reconcile changes before the listener existed.
+ * A cleanup that runs first still removes the listener once it exists.
  */
-export function subscribe<T>(listen: Listen<T>, callback: (payload: T) => void): () => void {
+export function subscribe<T>(listen: Listen<T>, callback: (payload: T) => void, ready?: () => void): () => void {
   let stop: (() => void) | undefined;
   let stopped = false;
   listen((event) => {
@@ -52,7 +53,10 @@ export function subscribe<T>(listen: Listen<T>, callback: (payload: T) => void):
   }).then(
     (unlisten) => {
       if (stopped) unlisten();
-      else stop = unlisten;
+      else {
+        stop = unlisten;
+        ready?.();
+      }
     },
     // Outside Tauri (component tests) there is nothing to listen to.
     () => {},
@@ -70,10 +74,18 @@ export const onStateChanged = (callback: (resync: boolean) => void) =>
 export const onHumanToolLog = (callback: (logs: KeyedLog[]) => void) =>
   subscribe(events.humanToolLog.listen, (payload) => callback(payload.logs));
 
-export const onSessionChanged = (callback: (session: string) => void) =>
-  subscribe(events.sessionChanged.listen, (payload) => callback(payload.session));
+export const onSessionChanged = (callback: (session: string) => void, ready?: () => void) =>
+  subscribe(events.sessionChanged.listen, (payload) => callback(payload.session), ready);
+
+/** The bar's Chat count changed, or turns ended or began to wait (J-CHAT-ATTENTION). */
+export const onChatAttention = (callback: (attention: ChatAttention) => void) =>
+  subscribe(events.chatAttention.listen, callback);
 
 /** A review's draft changed, here, in another process or through a viewer's Point: read it again. */
+/** The schedules changed, or scheduled Runs ended RED or ERROR (J-SET-SCHEDULE-RUNS). */
+export const onSchedulesChanged = (callback: (changed: SchedulesChanged) => void) =>
+  subscribe(events.schedulesChanged.listen, callback);
+
 export const onHumanDraftChanged = (callback: (id: string) => void) =>
   subscribe(events.humanDraftChanged.listen, (payload) => callback(payload.id));
 

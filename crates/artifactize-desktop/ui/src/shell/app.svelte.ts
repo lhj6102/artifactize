@@ -3,7 +3,7 @@
 // Shared with createContext.
 import { createContext } from "svelte";
 import { SvelteSet } from "svelte/reactivity";
-import { call, commands as bindings, message, type BranchKey, type KeyedLog, type LaunchView } from "../ipc/client";
+import { call, commands as bindings, message, type BranchKey, type ChatAttention, type KeyedLog, type LaunchView, type SchedulesChanged } from "../ipc/client";
 import { ArtifactStarState } from "../monitor/artifact-star-state.svelte";
 import { Activity, observeCommands } from "../ipc/activity.svelte";
 import { Browse } from "../monitor/browse.svelte";
@@ -17,9 +17,12 @@ import { Jobs } from "../ipc/jobs.svelte";
 import { Review } from "../review/review.svelte";
 import { ReviewModeState } from "../review/review-mode-state.svelte";
 import { ChatModeState } from "../chat/chat-state.svelte";
+import { ChatUsage } from "../chat/usage.svelte";
 import { Leaving } from "./leaving.svelte";
+import { Notices } from "./notices.svelte";
 import { Release } from "./release.svelte";
 import { Sections } from "./sections.svelte";
+import { ScheduleState } from "../settings/schedules-state.svelte";
 
 /** The three modes the bottom bar switches between, each a workspace of its own. */
 export type WindowMode = "chat" | "verify" | "review";
@@ -53,7 +56,9 @@ export class AppState {
   /** Review's chosen review and what its main area shows. */
   readonly reviewMode = new ReviewModeState();
   /** Chat's sessions and the one shown. */
-  readonly chat: ChatModeState = new ChatModeState(this.ipc, () => this.mode === "chat");
+  readonly chat: ChatModeState = new ChatModeState(this.ipc, () => this.mode === "chat", (told) => this.chatAttention(told));
+  /** What each Chat session, today and the session's project cost, for the usage popover. */
+  readonly chatUsage = new ChatUsage(this.ipc);
   settingsTab = $state<SettingsTab>("agents");
 
   openSettings(tab?: SettingsTab) {
@@ -101,6 +106,16 @@ export class AppState {
   help = $state(false);
   /** The Human reviews waiting for a person, whatever Review's filter shows: the bar's count. */
   waiting = $state(0);
+  /** The Chat sessions that need a look, as the library counts them: the bar's Chat count. */
+  chatCount = $state(0);
+  /** The newest telling of the Chat count taken in. */
+  #told = 0;
+  #chatAttentionRead = Promise.resolve();
+  /** Whether Chat's signals and failed scheduled verifies reach the system's notifications
+   * while the window is behind. */
+  readonly notices = new Notices();
+  /** The scheduled verifies, as Settings' Schedules tab shows them. */
+  readonly schedules = new ScheduleState(this.ipc);
   /** The Open by ID dialog. */
   asking = $state(false);
   wanted = $state("");
@@ -184,6 +199,41 @@ export class AppState {
     this.#registered = null;
   }
 
+  /** The library told the Chat count, and what just ended or began to wait: the bar shows the
+   * count, and each signal becomes a notification while the setting is on and the window is
+   * not in front (J-CHAT-ATTENTION, J-SET-NOTIFY). A signal about the session Chat holds is
+   * read into Chat first, shown or not, so the bar never tells of a turn Chat does not show
+   * yet (J-MODES). */
+  chatAttention(told: ChatAttention): void {
+    // A telling that arrives after a newer one changes nothing.
+    if (told.sequence <= this.#told) return;
+    this.#told = told.sequence;
+    const selected = this.chat.selected;
+    // A tally may overtake the event that carried its signal. It still cannot put a new
+    // badge ahead of the held conversation, or skip a read already waiting on that turn.
+    if (selected !== null && (told.count > this.chatCount || told.signals.some((signal) => signal.session === selected))) {
+      this.#chatAttentionRead = this.chat.readForAttention();
+    }
+    void this.#chatAttentionRead.then(() => {
+      if (this.#told === told.sequence) this.chatCount = told.count;
+    });
+    for (const { title, body } of this.notices.due(told.signals, this.focused)) {
+      // A system that cannot show it leaves nothing to say in the window.
+      void call(this.ipc.notify(title, body)).catch(() => {});
+    }
+  }
+
+  /** The app told of changed schedules, and of scheduled Runs that ended RED or ERROR: the
+   * Schedules tab reads them again, and each failure becomes a notification while the setting
+   * is on and the window is not in front (J-SET-SCHEDULE-RUNS, J-SET-NOTIFY). */
+  schedulesChanged(told: SchedulesChanged): void {
+    if (!this.schedules.changed(told)) return;
+    for (const { title, body } of this.notices.dueScheduled(told.signals, this.focused)) {
+      // A system that cannot show it leaves nothing to say in the window.
+      void call(this.ipc.notify(title, body)).catch(() => {});
+    }
+  }
+
   /** Read the count of Human reviews waiting for a person again. */
   async countWaiting(): Promise<void> {
     try {
@@ -261,9 +311,11 @@ export class AppState {
     void this.chat.newChat(branch ?? (shown.kind === "none" ? null : shown.branch), branch !== undefined);
   }
 
-  /** Show a branch's Current in its most recent Chat session, or start New chat there. */
-  async showBranchGraph(branch: BranchKey): Promise<void> {
-    this.monitor.settings = false;
+  /** Show a branch's Current in its most recent Chat session, or start New chat there. The
+   * launch's own graph (`launched`) leaves Settings as it is: onboarding may already have opened
+   * it over the mode, and stays over the graph beneath (J-ONBOARD). */
+  async showBranchGraph(branch: BranchKey, launched = false): Promise<void> {
+    if (!launched) this.monitor.settings = false;
     this.mode = "chat";
     await this.chat.openBranchGraph(branch, () => {
       if (this.mode === "chat") this.newChat(branch);
@@ -302,7 +354,8 @@ export class AppState {
     }
     m.runRead = null;
     m.shown = { kind: "run", branch, run };
-    m.opened = node === null ? null : { source: { kind: "run", run }, node, tab };
+    if (node !== null) m.opened = { source: { kind: "run", run }, node, tab };
+    else if (m.opened?.source.kind !== "run" || m.opened.source.run !== run) m.opened = null;
   }
 
   /** The backend's launch arrived: remember it; the first snapshot opens what it asks for. */
@@ -314,4 +367,4 @@ export class AppState {
 export const [getAppState, setAppState] = createContext<AppState>();
 
 /** Settings' tabs (J-SETTINGS). */
-export type SettingsTab = "agents" | "limits" | "remote";
+export type SettingsTab = "agents" | "mcp" | "usage" | "review" | "notifications" | "schedules" | "remote";

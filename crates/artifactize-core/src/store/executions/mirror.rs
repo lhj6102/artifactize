@@ -13,8 +13,9 @@ impl Receipts {
         execution: &Execution,
     ) -> Result<Option<Execution>, String> {
         let execution = execution.clone();
-        self.connection
-            .call(move |db| -> Result<Option<Execution>, Error> {
+        let (mirrored, wrote_history) = self
+            .connection
+            .call(move |db| -> Result<(Option<Execution>, bool), Error> {
                 let (Some(key), Some(_), Some(_)) =
                     (&execution.key, &execution.origin, execution.verdict())
                 else {
@@ -34,7 +35,7 @@ impl Receipts {
                     .is_some_and(|local| !execution.completed_after(&local))
                 {
                     transaction.commit()?;
-                    return Ok(None);
+                    return Ok((None, false));
                 }
                 // A mirror kept after `cache rm` or GC is reused for the same remote execution.
                 transaction.execute(
@@ -63,19 +64,25 @@ impl Receipts {
                     })?;
                 let Some(mirrored) = store::unreadable::evidence::<Execution>("execution", &data) else {
                     transaction.commit()?;
-                    return Ok(None);
+                    return Ok((None, false));
                 };
+                let mut wrote_history = false;
                 if let Some((completed_at, bytes)) = history::columns(&mirrored, data.len())? {
-                    transaction.execute(
+                    let changed = transaction.execute(
                         "UPDATE executions SET completed_at=?,bytes=?,last_used=? WHERE id=? AND completed_at IS NULL",
                         params![completed_at, bytes, crate::broker::now(), mirrored.id],
                     )?;
+                    wrote_history = changed > 0;
                 }
                 store::human::settle_waiting(&transaction, &mirrored)?;
                 transaction.commit()?;
-                Ok(Some(mirrored))
+                Ok((Some(mirrored), wrote_history))
             })
             .await
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        if wrote_history {
+            self.note_history_grown();
+        }
+        Ok(mirrored)
     }
 }

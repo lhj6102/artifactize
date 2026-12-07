@@ -47,19 +47,29 @@ pub fn checked_out_branch(path: &Path) -> Option<String> {
     })
 }
 
+/// Read the repository and worktree that bind a launch. Consent covers the repository, not
+/// a branch; only callers displaying or binding a Chat branch need to ask for HEAD too.
+pub(crate) fn launch_identity(path: &Path) -> Identity {
+    match (
+        git_path(path, "--git-common-dir"),
+        git_path(path, "--show-toplevel"),
+    ) {
+        (Some(common_dir), Some(worktree_path)) => Identity {
+            common_dir: Some(common_dir),
+            worktree_path: Some(worktree_path),
+            branch: None,
+        },
+        _ => Identity::default(),
+    }
+}
+
 /// Missing paths and non-Git workspaces have no inferred Git identity.
 pub fn identify(path: &Path) -> Identity {
-    let common_dir = git_path(path, "--git-common-dir");
-    let worktree_path = git_path(path, "--show-toplevel");
-    if common_dir.is_none() || worktree_path.is_none() {
-        return Identity::default();
+    let mut identity = launch_identity(path);
+    if identity.worktree_path.is_some() {
+        identity.branch = checked_out_branch(path);
     }
-    let branch = checked_out_branch(path);
-    Identity {
-        common_dir,
-        worktree_path,
-        branch,
-    }
+    identity
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,15 +82,24 @@ pub struct Worktree {
 /// was removed) or whose folder is gone is not a worktree any more. NUL-delimited porcelain does
 /// not quote spaces, tabs or newlines in paths.
 pub fn worktrees(common_dir: &Path) -> Vec<Worktree> {
+    launch_worktrees(common_dir).unwrap_or_default()
+}
+
+/// Admission cannot silently fall back to a partial set of repository source roots.
+pub(crate) fn launch_worktrees(common_dir: &Path) -> std::io::Result<Vec<Worktree>> {
     let args = [OsStr::new("--git-dir"), common_dir.as_os_str()]
         .into_iter()
         .chain(["worktree", "list", "--porcelain", "-z"].map(OsStr::new));
-    crate::platform::program::git_output(args, common_dir)
-        .map(|output| parse_worktrees(&output))
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|tree| crate::platform::paths::target_exists(&tree.path).unwrap_or(false))
-        .collect()
+    let output = crate::platform::program::git_output(args, common_dir).ok_or_else(|| {
+        std::io::Error::other("Could not verify the repository's worktree locations.")
+    })?;
+    let mut trees = parse_worktrees(&output);
+    for i in (0..trees.len()).rev() {
+        if !crate::platform::paths::target_exists(&trees[i].path)? {
+            trees.remove(i);
+        }
+    }
+    Ok(trees)
 }
 
 fn parse_worktrees(bytes: &[u8]) -> Vec<Worktree> {

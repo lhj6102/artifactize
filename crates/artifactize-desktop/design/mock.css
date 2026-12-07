@@ -59,6 +59,8 @@
   --i-command: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='currentColor' stroke-width='1.0' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M2.5 3.25 5 5.75 2.5 8.25M6.5 8.75h3'/%3E%3C/svg%3E");
   --i-new-chat: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='currentColor' stroke-width='1.0' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 2.25H3a.75.75 0 0 0-.75.75v6a.75.75 0 0 0 .75.75h6a.75.75 0 0 0 .75-.75V6'/%3E%3Cpath d='M8.5 1.75l1.75 1.75L6.5 7.25H4.75V5.5z'/%3E%3C/svg%3E");
   --i-move: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='currentColor' stroke-width='1.0' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4.5 9.5H2.5a.75.75 0 0 1-.75-.75v-5.5a.75.75 0 0 1 .75-.75h2.25l1 1.25h3.75a.75.75 0 0 1 .75.75v1.5'/%3E%3Cpath d='M6.25 8.25h4.25M8.75 6.5l1.75 1.75L8.75 10'/%3E%3C/svg%3E");
+  --i-more: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='currentColor' stroke-width='1.0' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='2.5' cy='6' r='0.8' fill='currentColor' stroke='none'/%3E%3Ccircle cx='6' cy='6' r='0.8' fill='currentColor' stroke='none'/%3E%3Ccircle cx='9.5' cy='6' r='0.8' fill='currentColor' stroke='none'/%3E%3C/svg%3E");
+  --i-pin: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='currentColor' stroke-width='1.0' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4.25 1.75h3.5M5 1.75v3L3.25 6.75h5.5L7 4.75v-3M6 6.75v3.5'/%3E%3C/svg%3E");
   --i-folder-closed: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='currentColor' stroke-width='1.0' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M1.75 3.25a.75.75 0 0 1 .75-.75h2.25l1 1.25h3.75a.75.75 0 0 1 .75.75v4.75a.75.75 0 0 1-.75.75h-7a.75.75 0 0 1-.75-.75z'/%3E%3Cpath d='M1.75 5.25h8.5'/%3E%3C/svg%3E");
   --i-folder-open: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='currentColor' stroke-width='1.0' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M1.75 9.25V3.25a.75.75 0 0 1 .75-.75h2.25l1 1.25h3.25a.75.75 0 0 1 .75.75v1.25'/%3E%3Cpath d='M1.75 9.5l1.6-3.75h7.4l-1.6 3.75z'/%3E%3C/svg%3E");
 }
@@ -113,6 +115,8 @@
 .i-command { --icon-src: var(--i-command); }
 .i-new-chat { --icon-src: var(--i-new-chat); }
 .i-move { --icon-src: var(--i-move); }
+.i-more { --icon-src: var(--i-more); }
+.i-pin { --icon-src: var(--i-pin); }
 .i-folder-closed { --icon-src: var(--i-folder-closed); }
 .i-folder-open { --icon-src: var(--i-folder-open); }
 .m-light {
@@ -1271,6 +1275,27 @@
 .m-radio.on::before {
   background: radial-gradient(circle, var(--current-mark) 0 2.5px, var(--surface-input) 3px);
 }
+/* A checkbox before its label, as Settings draws one: a small square box, filled while on. */
+.m-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--label);
+}
+.m-check::before {
+  content: "";
+  flex: none;
+  box-sizing: border-box;
+  width: 12px;
+  height: 12px;
+  border: 1px solid var(--line-input);
+  border-radius: 2px;
+  background: var(--surface-input);
+}
+.m-check.on::before {
+  border-color: var(--current-mark);
+  background: var(--current-mark);
+}
 /* Running work in a review's action row: its icon, its seconds and Cancel. */
 .m-busy {
   display: inline-flex;
@@ -2333,6 +2358,83 @@
 .m-branch-head.kfocus,
 .m-entry.kfocus {
   box-shadow: inset 0 0 0 2px var(--focus);
+}
+/* A Permission card and the Plan card a request to leave plan mode is (D-CHAT-13, D-CHAT-22):
+   the panel surface in a panel line, its head the title and its state, the plan as Markdown,
+   its steps after a group line, the Artifacts it may touch, then a row of small buttons. */
+.m-perm {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--line-panel);
+  border-radius: var(--radius-control);
+  background: var(--surface-panel);
+  font-size: var(--text-small);
+}
+.m-perm.kfocus {
+  box-shadow: 0 0 0 2px var(--focus);
+}
+.m-perm-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.m-perm-title {
+  font-weight: 600;
+  color: var(--ink);
+}
+.m-perm-status {
+  color: var(--ink-2);
+}
+.m-perm-status.waiting {
+  color: var(--yellow);
+}
+.m-perm-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.m-plan-text ol,
+.m-plan-steps {
+  margin: 0;
+  padding-left: 20px;
+}
+.m-plan-text code {
+  padding: 0 4px;
+  border-radius: var(--radius-control);
+  background: var(--surface-group);
+  font: var(--text-small) var(--mono);
+}
+.m-plan-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 0 0;
+  border-top: 1px solid var(--line-group);
+  list-style: none;
+}
+.m-plan-steps li,
+.m-touched {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.m-plan-steps .m-icon,
+.m-touched .m-icon {
+  color: var(--ink-3);
+}
+.m-plan-touches {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  margin: 0;
+  color: var(--ink-2);
+}
+.m-touched {
+  color: var(--ink);
 }
 /* A Run reference: a row inside a group line, the Run's status icon, Verify, the Run ID, its
    status word and what needs attention, then Open in Verify. */
@@ -3471,4 +3573,80 @@
   padding: 8px 0 4px;
   color: var(--ink-2);
   font-size: var(--text-small);
+}
+
+/* Chat's first-run path (D-CHAT-23..25): Open folder… after the projects, the Get started
+   checklist in the plan's look where the main area says how to start, and an empty session's
+   starters as quiet cards above the composer. */
+.m-chat-project.m-open-folder .m-item-name {
+  color: var(--ink-2);
+}
+.m-firstrun {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-width: var(--measure);
+  margin: 6px var(--pad);
+  padding: 8px 10px;
+  border: 1px solid var(--line-group);
+  border-radius: var(--radius-control);
+  background: var(--surface-panel);
+  font-size: var(--text-small);
+}
+.m-firstrun > .m-label {
+  padding: 0;
+}
+.m-step {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.m-step > .m-icon {
+  flex: none;
+  color: var(--ink-3);
+}
+.m-step-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.m-step-name {
+  color: var(--ink);
+}
+.m-step.done .m-step-name,
+.m-step-detail {
+  color: var(--ink-2);
+}
+.m-step > .m-button {
+  margin-left: auto;
+}
+.m-starters {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 8px;
+}
+.m-starter {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--line-panel);
+  border-radius: var(--radius-control);
+  background: var(--surface-panel);
+  color: var(--ink);
+}
+.m-starter.hover {
+  border-color: var(--line-input);
+}
+.m-starter > .m-icon {
+  flex: none;
+  margin-top: 1px;
+  color: var(--ink-3);
+}
+.m-starter .m-step-detail {
+  font-size: var(--text-small);
+}
+.m-composer > .m-starters {
+  margin-bottom: 8px;
 }

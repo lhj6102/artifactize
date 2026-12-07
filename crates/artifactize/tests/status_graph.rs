@@ -36,6 +36,9 @@ impl Fixture {
     fn command(&self) -> Command {
         let mut command = Command::new(support::os::cli());
         command
+            .env("ARTIFACTIZE_REMOTE", "off")
+            .env_remove("ARTIFACTIZE_REMOTE_TOKEN")
+            .env_remove("ARTIFACTIZE_REMOTE_SHARE")
             .arg("--repo")
             .arg(&self.repo)
             .arg("--state-dir")

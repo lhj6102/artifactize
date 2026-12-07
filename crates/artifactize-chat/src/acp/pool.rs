@@ -14,7 +14,7 @@ use std::{
 use super::{
     AcpBinding, AgentId, Inventory, Problem, WarmOwner,
     follow::Follower,
-    transport::{AgentProcess, Connection, VerifiedAcpLaunch},
+    transport::{AgentProcess, Connection, OpenedSession, VerifiedAcpLaunch},
 };
 use crate::children::Registration;
 use crate::{store::Receipts, types::SessionId};
@@ -22,6 +22,9 @@ use tokio::sync::Notify;
 
 /// Bound idle warm child lifetime so Windows CWD locks do not outlive inactive sessions (`P-FILES`).
 pub const IDLE_TTL: Duration = Duration::from_secs(5 * 60);
+/// Speculative children have not done any user work: release their resources and checkout
+/// locks after a short typing window, sooner than children that have already served a prompt.
+pub(crate) const PRESPAWN_IDLE_TTL: Duration = Duration::from_secs(60);
 /// Maximum number of idle warm ACP children retained concurrently across sessions (LRU).
 pub const MAX_WARM_SESSIONS: usize = 4;
 /// One supervised ACP child process and its active JSON-RPC wire connection.
@@ -37,6 +40,16 @@ pub struct WarmChild {
     last_used: Instant,
     quiescent: bool,
     follower: Option<Follower>,
+    pub(crate) prepared: Option<PreparedSession>,
+    pub(crate) mcp: crate::store::mcp::SessionMcp,
+}
+
+/// An opened session and the exact MCP routes it advertised, owned by the warm child until
+/// its first prompt or cleanup. Routes have not been admitted to call tools yet.
+pub(crate) struct PreparedSession {
+    pub opened: OpenedSession,
+    pub relays: crate::plugins::relay::Relays,
+    pub plugins: Vec<artifactize_chat_client::settings::Plugin>,
 }
 
 impl WarmChild {
@@ -49,6 +62,7 @@ impl WarmChild {
         generation: u64,
         worktree: &Path,
         (managed, owner): (&Inventory, &artifactize_chat_client::platform::Owner),
+        mcp: crate::store::mcp::SessionMcp,
     ) -> Result<Self, Problem> {
         let owner = owner.clone();
         let (connection, child) = launch
@@ -70,6 +84,8 @@ impl WarmChild {
             last_used: Instant::now(),
             quiescent: false,
             follower: None,
+            prepared: None,
+            mcp,
         })
     }
 
@@ -100,9 +116,23 @@ impl WarmChild {
         self.connection.mark_quiescent();
     }
 
+    fn expired(&self) -> bool {
+        self.last_used.elapsed()
+            >= if self.prepared.is_some() {
+                PRESPAWN_IDLE_TTL
+            } else {
+                IDLE_TTL
+            }
+    }
+
+    /// Only a settled turn, not an unused speculative session, is eligible for cold load.
+    pub(crate) fn resumable(&self) -> bool {
+        self.prepared.is_none() && self.connection.is_quiescent()
+    }
+
     /// Terminate the process tree via `platform`/`process` (`P-ONE-LAYER`) and return captured stderr.
     pub async fn terminate(mut self) -> String {
-        if self.quiescent
+        if (self.quiescent || self.prepared.is_some())
             && let Some(id) = self.remote_session_id.as_deref()
         {
             let _ = self.connection.session_close(id).await;
@@ -155,7 +185,7 @@ impl Pool {
             && !digest_mismatch
             && child.agent_id == *agent_id
             && child.runtime_fingerprint == runtime_fingerprint
-            && child.last_used.elapsed() < IDLE_TTL
+            && !child.expired()
             && binding
                 .is_some_and(|b| b.generation == child.generation && b.warm_owner == Some(owner));
         if matches {
@@ -170,6 +200,13 @@ impl Pool {
         }
     }
 
+    pub(crate) fn contains(&self, id: &SessionId) -> bool {
+        self.entries
+            .lock()
+            .expect("ACP warm pool lock")
+            .contains_key(id)
+    }
+
     /// Park a quiescent warm child and return any LRU/expired victims that must be terminated
     /// and have their `warm_owner` cleared in SQLite.
     pub fn park(&self, mut child: WarmChild) -> Vec<WarmChild> {
@@ -182,7 +219,7 @@ impl Pool {
         // Evict any TTL-expired entries first.
         let expired_ids: Vec<SessionId> = entries
             .iter()
-            .filter(|(_, entry)| entry.last_used.elapsed() >= IDLE_TTL)
+            .filter(|(_, entry)| entry.expired())
             .map(|(id, _)| id.clone())
             .collect();
         for id in expired_ids {
@@ -219,7 +256,7 @@ impl Pool {
         let mut entries = self.entries.lock().expect("ACP warm pool lock");
         let expired: Vec<SessionId> = entries
             .iter()
-            .filter(|(_, entry)| entry.last_used.elapsed() >= IDLE_TTL)
+            .filter(|(_, entry)| entry.expired())
             .map(|(id, _)| id.clone())
             .collect();
         expired

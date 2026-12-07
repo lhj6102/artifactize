@@ -74,7 +74,7 @@ function backend(entry: ViewerEntry, files: Record<string, string | (() => Promi
       case "viewer_point":
         return null;
       case "human_open":
-        return { id: given.id, target: { run: "run-a", node: "e:checkout/signoff" }, read: 0 };
+        return { id: given.id, target: { run: "run-a", node: "e:checkout/signoff", artifact: "a:checkout" }, read: 0 };
       default:
         return null;
     }

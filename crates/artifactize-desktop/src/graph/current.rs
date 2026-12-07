@@ -374,6 +374,24 @@ pub struct CurrentView {
     /// Outstanding fingerprints once the scope is known.
     pub checking: Option<u32>,
     pub artifacts: u32,
+    /// The evals verify would run again as the last check found them, in the graph's order:
+    /// none before a check (J-CHAT-CHANGES).
+    pub would_run: Vec<WouldRun>,
+}
+
+/// An eval of the Current that verify would run again: its result cannot be reused.
+#[derive(Debug, Clone, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct WouldRun {
+    /// Its node, as the graph's Detail opens it.
+    pub node: crate::ids::NodeKey,
+    pub artifact: String,
+    /// Its id within its Artifact.
+    pub name: String,
+    pub title: String,
+    pub profile: Profile,
+    /// Why its result cannot be reused.
+    pub reason: String,
 }
 
 /// How the branch's scan is doing.
@@ -474,6 +492,24 @@ fn view(currents: &Currents, branch: BranchKey) -> Result<CurrentView, Failure> 
         scan,
         checking: scanning.flatten(),
         artifacts: count(current.artifacts.len()),
+        would_run: current
+            .artifacts
+            .iter()
+            .flat_map(|artifact| {
+                artifact
+                    .evals
+                    .iter()
+                    .filter(|eval| eval.plan == live::Plan::Run)
+                    .map(|eval| WouldRun {
+                        node: NodeId::eval(eval.id.clone()).into(),
+                        artifact: artifact.name.to_string(),
+                        name: eval.name.clone(),
+                        title: eval.title.clone(),
+                        profile: Profile::from(eval.kind),
+                        reason: eval.reason.clone(),
+                    })
+            })
+            .collect(),
     })
 }
 

@@ -1,3 +1,5 @@
+import { readAgentCatalogues } from "../chat/model-providers";
+import { McpState } from "./mcp-state.svelte";
 import { createContext } from "svelte";
 import { SvelteMap } from "svelte/reactivity";
 import {
@@ -25,6 +27,7 @@ import {
   type Share,
   type SignoffGrace,
   type Target,
+  type UsageReport,
 } from "../ipc/client";
 
 /** What the Agents tab shows at its right (J-SET-AGENTS): an agent (built-in, from the
@@ -201,17 +204,25 @@ export class SettingsState {
   graceSeconds = $state<number | null>(null);
   graceError = $state<string | null>(null);
   graceSaving = $state(false);
+  /** What Chat and Agent evals cost, read whenever the Usage tab is shown; replaced whole. */
+  usage = $state.raw<UsageReport | null>(null);
+  usageError = $state<string | null>(null);
+  usageReading = $state(false);
+
+  /** The MCP tab's servers and the built-in Artifactize server (J-SET-MCP). */
+  readonly mcp: McpState;
 
   readonly #commands: Commands;
 
   constructor(commands: Commands) {
     this.#commands = commands;
+    this.mcp = new McpState(commands);
   }
 
   /** Read everything again: another process may have signed in, saved a key or changed a
    * custom provider. */
   async load() {
-    await Promise.all([this.loadAgents(), this.loadProviders(), this.loadRemote(), this.loadGrace()]);
+    await Promise.all([this.loadAgents(), this.loadProviders(), this.loadRemote(), this.loadGrace(), this.mcp.load()]);
   }
 
   /** The chosen built-in agent, from the agent catalog. */
@@ -243,16 +254,25 @@ export class SettingsState {
     } catch (failure) {
       this.error = message(failure);
     }
+    const selectedId = this.choice.kind === "agent" ? this.choice.id : null;
+    const orderedInfos = selectedId
+      ? [
+          ...this.agentInfos.filter((agent) => agent.id === selectedId),
+          ...this.agentInfos.filter((agent) => agent.id !== selectedId),
+        ]
+      : this.agentInfos;
     await Promise.all([
-      ...this.agentInfos.map((agent) => this.readStatus(agent.id)),
+      ...orderedInfos.map((agent) => this.readStatus(agent.id)),
       ...this.otherAgents.map((agent) => this.probe(agent.id, false)),
     ]);
   }
 
-  /** Ask an agent's CLI again whether it is signed in. */
-  async readStatus(id: string) {
+  /** Ask an agent's CLI again whether it is signed in, keeping any previous status shown meanwhile. */
+  async readStatus(id: string, refresh = false) {
     if (this.signingIn?.agent === id) return;
-    this.agentStatuses.set(id, LOADING);
+    if (refresh || !this.agentStatuses.has(id)) {
+      this.agentStatuses.set(id, LOADING);
+    }
     try {
       this.agentStatuses.set(id, await call(this.#commands.agentStatus(id)));
     } catch (failure) {
@@ -261,7 +281,9 @@ export class SettingsState {
   }
 
   async probe(id: string, refresh: boolean) {
-    this.chatAgentProbes.set(id, LOADING);
+    if (refresh || !this.chatAgentProbes.has(id)) {
+      this.chatAgentProbes.set(id, LOADING);
+    }
     try {
       this.chatAgentProbes.set(id, await call(this.#commands.chatAgentProbe(id, refresh)));
     } catch (failure) {
@@ -320,7 +342,7 @@ export class SettingsState {
   async checkAgain(id: string) {
     this.error = null;
     this.notice = null;
-    await Promise.all([this.agentInfos.some((agent) => agent.id === id) ? this.readStatus(id) : null, this.probe(id, true)]);
+    await Promise.all([this.agentInfos.some((agent) => agent.id === id) ? this.readStatus(id, true) : null, this.probe(id, true)]);
   }
 
   /** The library queues the update until idle; show the fresh status when it settles. */
@@ -334,7 +356,7 @@ export class SettingsState {
       await this.checkAgain(info.id);
       if (this.info?.id === info.id) this.notice = `${info.name} installed version: ${version}.`;
     } catch (failure) {
-      await this.readStatus(info.id);
+      await this.readStatus(info.id, true);
       if (this.info?.id === info.id) this.error = message(failure);
     } finally {
       this.updatingAgent = null;
@@ -374,9 +396,10 @@ export class SettingsState {
     } finally {
       this.signingIn = null;
     }
-    // Signed in or not, the CLI's Chat may answer differently now.
+    // When sign-in was stopped, show the freshly checked status before refreshing the
+    // separate model catalogue. Neither probe needs to compete with the other for startup.
+    if (this.error !== null) await this.readStatus(info.id, true);
     void this.probe(info.id, true);
-    if (this.error !== null) await this.readStatus(info.id);
   }
 
   /** Ask a Registry or custom agent to sign itself in with a method it offers over ACP; it
@@ -567,6 +590,19 @@ export class SettingsState {
     }
   }
 
+  /** Read what Chat and Agent evals cost; what was read before stays shown meanwhile. */
+  async loadUsage() {
+    this.usageReading = true;
+    try {
+      this.usage = await call(this.#commands.usageReport());
+      this.usageError = null;
+    } catch (failure) {
+      this.usageError = message(failure);
+    } finally {
+      this.usageReading = false;
+    }
+  }
+
   async saveGrace() {
     // Whether the number is a grace the library accepts is the library's answer, shown on Save.
     if (this.graceSeconds === null) return;
@@ -675,8 +711,16 @@ export class SettingsState {
     this.#clearModels();
     const read = this.#modelReads;
     this.listing = true;
+    if (choice.kind === "agent") {
+      void readAgentCatalogues(this.#commands).then((cached) => {
+        const probe = cached[choice.id];
+        if (read === this.#modelReads && this.listing && probe?.kind === "ready" && probe.models.length > 0) {
+          this.models = this.#agentModels(probe, null);
+        }
+      });
+    }
     try {
-      const listing = await this.#readModels(choice);
+      const listing = await this.#readModels(choice, read);
       if (read === this.#modelReads) this.models = listing;
     } catch (failure) {
       if (read === this.#modelReads) this.models = { kind: "failed", error: message(failure) };
@@ -685,7 +729,7 @@ export class SettingsState {
     }
   }
 
-  async #readModels(choice: Choice): Promise<ModelsListing> {
+  async #readModels(choice: Choice, read: number): Promise<ModelsListing> {
     if (choice.kind === "provider" || choice.kind === "custom") {
       const name = choice.kind === "provider" ? choice.provider : choice.name;
       return fromEngine(await call(this.#commands.modelsList(name)), true);
@@ -696,11 +740,32 @@ export class SettingsState {
     if (info && status && "state" in status && status.state !== "signedIn") {
       return { kind: "note", text: `${info.name} is not signed in.` };
     }
-    const [probe, review] = await Promise.all([
-      call(this.#commands.chatAgentProbe(choice.id, true)),
-      info?.review.kind === "harness" ? call(this.#commands.modelsList(choice.id)) : Promise.resolve(null),
+    let probe: ChatAgentAvailability | null = null;
+    let review: ModelsResult | null = null;
+    const publish = () => {
+      if (read !== this.#modelReads || !probe) return;
+      const merged = this.#agentModels(probe, review);
+      if (merged.kind === "models" && merged.models.length > 0) this.models = merged;
+    };
+    const [resolvedProbe, resolvedReview] = await Promise.all([
+      call(this.#commands.chatAgentProbe(choice.id, false)).then((value) => {
+        probe = value;
+        this.chatAgentProbes.set(choice.id, value);
+        publish();
+        return value;
+      }),
+      info?.review.kind === "harness"
+        ? call(this.#commands.modelsList(choice.id)).then((value) => {
+            review = value;
+            publish();
+            return value;
+          })
+        : Promise.resolve(null),
     ]);
-    this.chatAgentProbes.set(choice.id, probe);
+    return this.#agentModels(resolvedProbe, resolvedReview);
+  }
+
+  #agentModels(probe: ChatAgentAvailability, review: ModelsResult | null): ModelsListing {
     // Chat's models first, as the agent offers them; Review's after, each listed once.
     const models: ListedModel[] =
       probe.kind === "ready" ? probe.models.map((model) => ({ slug: model.slug, displayName: model.displayName, chat: true, review: false })) : [];

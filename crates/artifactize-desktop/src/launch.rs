@@ -78,6 +78,15 @@ impl Launch {
             .filter(|path| !matches!(artifactize_core::platform::target_exists(path), Ok(false)))
     }
 
+    /// A live Graph launch follows the branch selected by Verify. Only a missing checkout
+    /// needs the recorded-branch fallback from Chat.
+    fn unavailable_graph_workspace(&self) -> Option<&std::path::Path> {
+        self.repo.as_deref().filter(|path| {
+            self.mode == Mode::Graph
+                && matches!(artifactize_core::platform::target_exists(path), Ok(false))
+        })
+    }
+
     /// Parse `args` (with the program name first).
     pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Self, String> {
         use clap::Parser;
@@ -127,8 +136,8 @@ pub struct LaunchView {
 #[specta::specta]
 pub async fn launch(app: tauri::State<'_, App>) -> Result<LaunchView, Failure> {
     let launch = &app.launch;
-    let graph_branch = match (launch.mode, launch.repo.as_deref()) {
-        (Mode::Graph, Some(path)) => crate::chat::latest(
+    let graph_branch = match launch.unavailable_graph_workspace() {
+        Some(path) => crate::chat::latest(
             app.inner(),
             artifactize_chat_client::Request::UnavailableCheckout {
                 workspace: path.to_owned(),
@@ -136,7 +145,7 @@ pub async fn launch(app: tauri::State<'_, App>) -> Result<LaunchView, Failure> {
         )
         .await?
         .map(|session| session.branch_key),
-        _ => None,
+        None => None,
     };
     Ok(LaunchView {
         mode: launch.mode,
@@ -167,6 +176,26 @@ mod tests {
         assert_eq!(launch.settings_repo(), Some(repo.as_path()));
         std::fs::remove_dir(&repo).unwrap();
         assert_eq!(launch.settings_repo(), None);
+    }
+
+    #[test]
+    fn only_a_missing_graph_checkout_takes_the_recorded_branch_fallback() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("checkout");
+        std::fs::create_dir(&path).unwrap();
+        let mut launch = Launch {
+            mode: Mode::Graph,
+            state: root.path().join("state"),
+            repo: Some(path.clone()),
+            reviewer: "alice".parse().unwrap(),
+            request: None,
+            chat_state: None,
+        };
+        assert!(launch.unavailable_graph_workspace().is_none());
+        std::fs::remove_dir(&path).unwrap();
+        assert_eq!(launch.unavailable_graph_workspace(), Some(path.as_path()));
+        launch.mode = Mode::Monitor;
+        assert!(launch.unavailable_graph_workspace().is_none());
     }
 
     #[test]

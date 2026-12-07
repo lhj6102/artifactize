@@ -23,12 +23,16 @@ struct Fixture {
     root: owned_run::Root,
     repo: PathBuf,
     state: PathBuf,
+    launched_pid: PathBuf,
+    launched_release: PathBuf,
 }
 
 impl Fixture {
     fn new(fingerprint: bool) -> Self {
         let root = owned_run::Root::from(support::os::tempdir());
         let repo = root.path().join("repo");
+        let launched_pid = root.path().join("launched.pid");
+        let launched_release = root.path().join("launched.release");
         let child = repo.join("child");
         fs::create_dir_all(&child).unwrap();
         // Beside the child rather than around it, so that the child is no part of it.
@@ -54,7 +58,17 @@ impl Fixture {
                         "command":support::os::cat_program(),
                         "args":["fingerprint"],
                     },
-                    "open":{"description":"Launch","kind":"launch","command":support::os::true_program(),"args":[]},
+                    "open":{
+                        "description":"Launch",
+                        "kind":"launch",
+                        "command":support::os::steps(),
+                        "args":[
+                            "pid",
+                            launched_pid.to_str().unwrap(),
+                            "wait",
+                            launched_release.to_str().unwrap(),
+                        ],
+                    },
                 },
             },
             "evals":[
@@ -93,7 +107,13 @@ impl Fixture {
             .unwrap();
         let state = root.path().join("state");
         root.track(&state, &repo);
-        Self { repo, state, root }
+        Self {
+            repo,
+            state,
+            root,
+            launched_pid,
+            launched_release,
+        }
     }
 
     fn command(&self) -> Command {
@@ -106,6 +126,9 @@ impl Fixture {
         // name `cat` and `true` for PATH to find.
         support::os::new_group(&mut command)
             .env("PATH", support::os::path())
+            .env("ARTIFACTIZE_REMOTE", "off")
+            .env_remove("ARTIFACTIZE_REMOTE_TOKEN")
+            .env_remove("ARTIFACTIZE_REMOTE_SHARE")
             .current_dir(self.root.path())
             .arg("--state-dir")
             .arg(&self.state);
@@ -398,6 +421,8 @@ fn fingerprint_cli_claim_tool_correctable_submission_and_next_verify() {
         .unwrap();
     assert!(tool.status.success());
     assert!(String::from_utf8_lossy(&tool.stdout).contains("review-v1"));
+    let mut launched = owned_run::Processes::protect(&fixture.root);
+    let release_gate = owned_run::FileGate::new(fixture.launched_release.clone());
     let launch = fixture
         .command()
         .args(["request", "tool", id, "child-tools_open_child"])
@@ -405,6 +430,20 @@ fn fingerprint_cli_claim_tool_correctable_submission_and_next_verify() {
         .unwrap();
     assert!(launch.status.success());
     assert!(String::from_utf8_lossy(&launch.stdout).contains("launched"));
+    support::os::wait_until(Duration::from_secs(10), || {
+        fs::read_to_string(&fixture.launched_pid)
+            .ok()
+            .and_then(|text| text.trim().parse::<u32>().ok())
+            .is_some()
+    });
+    let launched_pid: u32 = fs::read_to_string(&fixture.launched_pid)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    launched.own(launched_pid);
+    release_gate.release().unwrap();
+    launched.release().unwrap();
     // GREEN takes no issue and RED needs one; a refusal never echoes the review.
     for (args, expected) in [
         (

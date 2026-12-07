@@ -1,7 +1,10 @@
 //! The Chat catalog, single-writer turn ownership, v12 single-transaction permission CAS,
 //! atomic `AcpBinding` generation CAS, and SQLite multi-table watermark.
 
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -9,15 +12,53 @@ use serde::{Deserialize, Serialize};
 use super::{Error, Receipts};
 use crate::{
     acp::{
-        AcpBinding, ConfigOption, PermissionOption, PermissionRecord, PermissionStatus, WarmOwner,
+        AcpBinding, AgentId, ConfigOption, PermissionOption, PermissionRecord, PermissionStatus,
+        WarmOwner,
+        catalog::AgentAvailability,
         transport::{MAX_PENDING_PERMISSIONS, SessionState},
     },
     branches::Place,
-    chat::{ChatTarget, NextWorkspace, Session, SessionView, ToolKind},
+    chat::{ChatTarget, NextWorkspace, Session, SessionView, Shelf, ToolKind},
     process::{self, ChildIdentity},
     repository,
     types::{SessionId, Timestamp},
 };
+
+fn save_agent_catalogue(
+    db: &Connection,
+    agent: &AgentId,
+    availability: &AgentAvailability,
+) -> Result<(), Error> {
+    db.execute(
+        "INSERT INTO chat_agent_catalogues(agent, data) VALUES(?1, ?2)
+         ON CONFLICT(agent) DO UPDATE SET data=excluded.data",
+        params![agent.as_str(), serde_json::to_string(availability)?],
+    )?;
+    Ok(())
+}
+
+fn agent_catalogue(db: &Connection, agent: &AgentId) -> Result<Option<AgentAvailability>, Error> {
+    let data: Option<String> = db
+        .query_row(
+            "SELECT data FROM chat_agent_catalogues WHERE agent=?1",
+            [agent.as_str()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(data.as_deref().map(serde_json::from_str).transpose()?)
+}
+
+fn update_agent_catalogue(
+    db: &Connection,
+    agent: &AgentId,
+    options: &[ConfigOption],
+) -> Result<(), Error> {
+    if let Some(mut availability @ AgentAvailability::Ready { .. }) = agent_catalogue(db, agent)? {
+        availability.update_config(options.to_vec());
+        save_agent_catalogue(db, agent, &availability)?;
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Owner {
@@ -443,6 +484,8 @@ impl Receipts {
                 };
             session.target = Some(target.clone());
             session.view = current.view;
+            session.name = current.name;
+            session.shelf = current.shelf;
             session.next_workspace = current.next_workspace;
             session.acp_binding = acp_binding.clone();
             session.moved_from = None;
@@ -559,6 +602,52 @@ impl Receipts {
         .await
     }
 
+    /// Name a session, or with `None` give it back its own title. Its place in the list stays.
+    pub(crate) async fn rename_chat(
+        &self,
+        id: &SessionId,
+        name: Option<String>,
+    ) -> Result<Session, String> {
+        let state = self.owner.clone();
+        let id = id.clone();
+        self.call(move |db| {
+            let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut session = load_session(&transaction, &state, &id)?;
+            if session.name != name {
+                session.name = name;
+                save(&transaction, &session)?;
+            }
+            transaction.commit()?;
+            Ok::<_, Error>(session)
+        })
+        .await
+    }
+
+    /// Put a session on `shelf`. Archiving is refused while a live turn owns the session, in
+    /// the transaction that would admit one, so no turn starts on an archived session.
+    pub(crate) async fn shelve_chat(
+        &self,
+        id: &SessionId,
+        shelf: Shelf,
+    ) -> Result<Session, String> {
+        let state = self.owner.clone();
+        let id = id.clone();
+        self.call(move |db| {
+            let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut session = load_session(&transaction, &state, &id)?;
+            if shelf == Shelf::Archived && session.running {
+                return Err(Error::Invalid(crate::chat::ARCHIVE_DURING_TURN.into()));
+            }
+            if session.shelf != shelf {
+                session.shelf = shelf;
+                save(&transaction, &session)?;
+            }
+            transaction.commit()?;
+            Ok::<_, Error>(session)
+        })
+        .await
+    }
+
     pub(crate) async fn mark_chat_seen(&self, id: &SessionId) -> Result<bool, String> {
         let state = self.owner.clone();
         let id = id.clone();
@@ -575,12 +664,22 @@ impl Receipts {
         .await
     }
 
+    /// The saved target, without a checkout, liveness, or journal read.
+    pub(crate) async fn chat_target(&self, id: &SessionId) -> Result<Option<ChatTarget>, String> {
+        let id = id.clone();
+        self.call(move |db| Ok::<_, Error>(saved_chat(db, &id)?.target))
+            .await
+    }
+
     /// Claim active turn ownership, cleaning up any stale open permissions from a dead owner
     /// in the same `IMMEDIATE` transaction.
     pub(crate) async fn claim_chat(
         &self,
         id: &SessionId,
         claimant: &Owner,
+        // None means the Send supplied its own target. Otherwise require the saved target to
+        // run on the agent for which the caller holds the updater exclusion guard.
+        saved_agent: Option<Option<AgentId>>,
     ) -> Result<Session, String> {
         let state = self.owner.clone();
         let id = id.clone();
@@ -595,8 +694,16 @@ impl Receipts {
                         "This Chat session already has an active turn.".into(),
                     ));
                 }
-                cleanup_open_permissions(&transaction, &id, crate::broker::now())?;
                 let mut session = load_session(&transaction, &state, &id)?;
+                if session.shelf == Shelf::Archived {
+                    return Err(Error::Invalid(crate::chat::ARCHIVED.into()));
+                }
+                if let Some(expected) = &saved_agent
+                    && expected.as_ref() != session.target.as_ref().and_then(ChatTarget::agent_id)
+                {
+                    return Err(Error::Invalid("The Chat agent changed while Send was waiting. Send the message again.".into()));
+                }
+                cleanup_open_permissions(&transaction, &id, crate::broker::now())?;
                 if let Some(workspace) = session.next_workspace.take() {
                     session.use_workspace(workspace);
                     save(&transaction, &session)?;
@@ -629,6 +736,9 @@ impl Receipts {
             if let Some(mut active) = owner(&transaction, &id)?
                 && active.token == owner_token
             {
+                if let Some(binding) = saved_chat(&transaction, &id)?.acp_binding {
+                    update_agent_catalogue(&transaction, &binding.agent_id, &live_config_options)?;
+                }
                 active.live_config_options = live_config_options;
                 transaction.execute(
                     "UPDATE chat_active_turns SET data=?1 WHERE session_id=?2",
@@ -641,10 +751,129 @@ impl Receipts {
         .await
     }
 
+    /// A Create needs only the newest saved choice: no journals, liveness or permissions.
+    pub(crate) async fn last_target(&self, branch: Place) -> Result<Option<ChatTarget>, String> {
+        self.call(move |db| {
+            let mut statement =
+                db.prepare("SELECT data FROM chat_sessions ORDER BY updated_at DESC, id DESC")?;
+            let mut rows = statement.query([])?;
+            while let Some(row) = rows.next()? {
+                let session = Session::from_storage_json(&row.get::<_, String>(0)?)?;
+                if session.branch() == branch
+                    && let Some(target) = session
+                        .target
+                        .filter(|target| !target.is_legacy_claude_agent())
+                {
+                    return Ok(Some(target));
+                }
+            }
+            Ok::<_, Error>(None)
+        })
+        .await
+    }
+
+    pub(crate) async fn agent_catalogues(
+        &self,
+    ) -> Result<BTreeMap<AgentId, AgentAvailability>, String> {
+        self.call(|db| {
+            let mut statement = db.prepare("SELECT agent, data FROM chat_agent_catalogues")?;
+            let mut rows = statement.query([])?;
+            let mut result = BTreeMap::new();
+            while let Some(row) = rows.next()? {
+                let agent: String = row.get(0)?;
+                let data: String = row.get(1)?;
+                result.insert(
+                    agent.parse().map_err(Error::Invalid)?,
+                    serde_json::from_str(&data)?,
+                );
+            }
+            Ok::<_, Error>(result)
+        })
+        .await
+    }
+
+    pub(crate) async fn save_agent_catalogue(
+        &self,
+        agent: AgentId,
+        availability: AgentAvailability,
+    ) -> Result<(), String> {
+        self.call(move |db| save_agent_catalogue(db, &agent, &availability))
+            .await
+    }
+
+    /// A live `session/new` knows the current model and option choices. Reuse previously
+    /// probed effort detail for other choices when it came from the same launcher path.
+    pub(crate) async fn record_opened_catalogue(
+        &self,
+        agent: AgentId,
+        mut opened: AgentAvailability,
+        options: Vec<ConfigOption>,
+    ) -> Result<(), String> {
+        self.call(move |db| {
+            if let (
+                AgentAvailability::Ready {
+                    executable,
+                    models,
+                    version,
+                    ..
+                },
+                Some(AgentAvailability::Ready {
+                    executable: previous,
+                    models: previous_models,
+                    version: previous_version,
+                    ..
+                }),
+            ) = (&mut opened, agent_catalogue(db, &agent)?)
+                && *executable == previous
+            {
+                *models = previous_models;
+                *version = previous_version;
+            }
+            opened.update_config(options);
+            save_agent_catalogue(db, &agent, &opened)
+        })
+        .await
+    }
+
+    pub(crate) async fn direct_default(
+        &self,
+        backend: crate::config::DirectBackend,
+    ) -> Result<Option<ChatTarget>, String> {
+        let key = serde_json::to_string(&backend).map_err(|error| error.to_string())?;
+        self.call(move |db| {
+            let data: Option<String> = db
+                .query_row(
+                    "SELECT data FROM chat_direct_defaults WHERE backend=?1",
+                    [key],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok::<_, Error>(data.as_deref().map(serde_json::from_str).transpose()?)
+        })
+        .await
+    }
+
+    pub(crate) async fn save_direct_default(&self, target: ChatTarget) -> Result<(), String> {
+        let ChatTarget::Direct { backend, .. } = &target else {
+            return Err("Only a direct target has a backend default.".into());
+        };
+        let key = serde_json::to_string(backend).map_err(|error| error.to_string())?;
+        self.call(move |db| {
+            db.execute(
+                "INSERT INTO chat_direct_defaults(backend, data) VALUES(?1, ?2)
+                        ON CONFLICT(backend) DO UPDATE SET data=excluded.data",
+                params![key, serde_json::to_string(&target)?],
+            )?;
+            Ok::<_, Error>(())
+        })
+        .await
+    }
+
     /// Keep what a session's agent reported about `remote`, while the session's binding still
     /// names that remote session of its target agent: the commands, the context usage and a
     /// title; options and modes go to the running turn's view of them, or else to the options
     /// kept between turns. `fresh` marks a remote session just started, whose usage starts over.
+    /// A usage report also adds what it cost to the usage sums (CC-USAGE).
     /// Returns whether anything changed.
     pub(crate) async fn record_agent_state(
         &self,
@@ -655,6 +884,7 @@ impl Receipts {
     ) -> Result<bool, String> {
         let id = id.clone();
         let remote = remote.to_owned();
+        let day = super::usage::Day::today();
         self.call(move |db| {
             let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let mut session = saved_chat(&transaction, &id)?;
@@ -665,14 +895,19 @@ impl Receipts {
             if !current {
                 return Ok::<_, Error>(false);
             }
+            if let (Some(options), Some(binding)) = (&reported.options, &session.acp_binding) {
+                update_agent_catalogue(&transaction, &binding.agent_id, options)?;
+            }
             let before = (session.agent_state.clone(), session.title.clone());
             if fresh {
                 session.agent_state.usage = None;
+                session.agent_state.counted = None;
             }
             if let Some(commands) = reported.commands.clone() {
                 session.agent_state.commands = commands;
             }
             if let Some(usage) = reported.usage.clone() {
+                count_usage(&transaction, &mut session, &usage, day)?;
                 session.agent_state.usage = Some(usage);
             }
             if let Some(title) = &reported.title {
@@ -828,6 +1063,33 @@ impl Receipts {
                 Ok(updated != 0)
             })
             .await
+    }
+
+    /// Whether a permission of the turn this owner runs still waits for the person's choice. A
+    /// plain read without the write lock: a turn checks it before paying to revalidate its
+    /// agent for the reply.
+    pub(crate) async fn chat_permission_waits(
+        &self,
+        session_id: &SessionId,
+        owner_token: &str,
+        permission_id: &str,
+    ) -> Result<bool, String> {
+        let session_id = session_id.clone();
+        let owner_token = owner_token.to_owned();
+        let permission_id = permission_id.to_owned();
+        Ok(read(self, move |db| {
+            let status: Option<String> = db
+                .query_row(
+                    "SELECT status FROM chat_pending_permissions \
+                     WHERE session_id=?1 AND owner_token=?2 AND permission_id=?3",
+                    params![session_id, owner_token, permission_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(status.as_deref() == Some("PENDING"))
+        })
+        .await?
+        .unwrap_or(false))
     }
 
     /// Deliver the person's choice to the agent: claim it (`SELECTED -> DELIVERING`) against the
@@ -1003,6 +1265,39 @@ impl Receipts {
             )
         })
         .await
+    }
+
+    /// An idle session can be prepared, but never claimed as a turn. Publish its binding only
+    /// if no turn, target switch, or move superseded the startup snapshot.
+    pub(crate) async fn save_prespawn(
+        &self,
+        id: &SessionId,
+        expected_generation: Option<u64>,
+        binding: AcpBinding,
+        options: Vec<ConfigOption>,
+    ) -> Result<bool, String> {
+        let id = id.clone();
+        self.call(move |db| {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut session = saved_chat(&tx, &id)?;
+            // An archived session's agent stays closed until a turn after unarchiving.
+            if session.shelf == Shelf::Archived
+                || session.outcome().is_some()
+                || owner(&tx, &id)?.is_some()
+                || session.acp_binding.as_ref().map(|b| b.generation) != expected_generation
+                || session.worktree != binding.worktree
+                || session.repository.as_ref() != Some(&binding.checkout)
+                || !matches!(&session.target, Some(ChatTarget::Acp { agent, .. }) if *agent == binding.agent_id)
+            {
+                return Ok::<_, Error>(false);
+            }
+            session.acp_binding = Some(binding);
+            session.cached_config_options = options;
+            session.agent_state = Default::default();
+            save(&tx, &session)?;
+            tx.commit()?;
+            Ok(true)
+        }).await
     }
 
     /// Atomically update `acp_binding` with `generation` CAS (initializing if `expected_generation`
@@ -1195,6 +1490,37 @@ impl Receipts {
             })
             .await
     }
+}
+
+/// Count one usage report of `session`'s agent into the usage sums on `day`: the rise of its
+/// running cost since the cost counted last, or a row without cost when it names none.
+fn count_usage(
+    db: &Connection,
+    session: &mut Session,
+    usage: &crate::acp::ContextUsage,
+    day: super::usage::Day,
+) -> Result<(), Error> {
+    let Some(binding) = &session.acp_binding else {
+        return Ok(());
+    };
+    let spent = usage
+        .cost
+        .as_ref()
+        .map(|cost| super::usage::rise(session.agent_state.counted.as_ref(), cost));
+    super::usage::record(
+        db,
+        &super::usage::Report {
+            day,
+            session: &session.id,
+            agent: binding.agent_id.as_str(),
+            project: &super::usage::Project::of(session)?,
+            spent,
+        },
+    )?;
+    if let Some(cost) = &usage.cost {
+        session.agent_state.counted = Some(cost.clone());
+    }
+    Ok(())
 }
 
 fn saved_chat(db: &Connection, id: &SessionId) -> Result<Session, Error> {

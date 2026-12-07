@@ -329,14 +329,6 @@ impl From<&str> for Error {
 }
 
 /// Execute exactly the admitted Run. Never reserve a second Run or substitute changed declarations.
-pub(crate) async fn execute(
-    run: Run,
-    receipts: &Receipts,
-    cancellation: CancellationToken,
-) -> Result<(), Error> {
-    execute_in(run, receipts, cancellation, None, None).await
-}
-
 pub(crate) async fn execute_in(
     mut run: Run,
     receipts: &Receipts,
@@ -647,18 +639,22 @@ pub(crate) async fn execute_in(
             remote.publish_request(receipts, request).await?;
         }
     }
-    // The reuse history is collected once per Run, before it ends so that whoever waits for
-    // the end also sees a failure, which only warns.
-    let evicted_executions = match receipts.collect_history().await {
-        Ok(evicted) => evicted,
-        Err(error) => {
-            crate::process::append_worker_diagnostic(
-                &run.state_dir,
-                &run.id,
-                &format!("Cache GC failed: {error}"),
-            );
-            Vec::new()
+    // The reuse history is collected once per Run when this Run added new key-history entries,
+    // before it ends so that whoever waits for the end also sees a failure, which only warns.
+    let evicted_executions = if receipts.take_history_grown() {
+        match receipts.collect_history().await {
+            Ok(evicted) => evicted,
+            Err(error) => {
+                crate::process::append_worker_diagnostic(
+                    &run.state_dir,
+                    &run.id,
+                    &format!("Cache GC failed: {error}"),
+                );
+                Vec::new()
+            }
         }
+    } else {
+        Vec::new()
     };
     receipts.finish(&run, &requests).await?;
     match receipts
@@ -899,7 +895,7 @@ fn definitions_digest(definitions: &store::definitions::Definitions) -> Result<[
         &graph.selection,
         &graph.artifacts,
         &graph.evals,
-        &graph.relations,
+        graph.relation_field(),
         &graph.extra,
     );
     let bytes =

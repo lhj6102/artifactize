@@ -187,27 +187,39 @@ pub(crate) fn pipe_grace_armed() {
 }
 
 /// The process a `leave` step starts outside the run's session, known by the process id the step
-/// records in this file. The test owns it from before the run starts: it is killed when the
-/// test ends, whatever failed in between, and gone before the test's temporary directory is.
+/// Owns the Unix domain socket handshake with any escaped `setsid` descendant: unlinks the
+/// socket path so late connectors fail immediately, then shuts down write and waits for EOF
+/// (child fd closure / exit) on every connected peer before the temporary directory drops.
 #[cfg(unix)]
-struct Left(std::path::PathBuf);
+struct Left {
+    path: std::path::PathBuf,
+    listener: std::os::unix::net::UnixListener,
+}
+
+#[cfg(unix)]
+impl Left {
+    fn bind(path: std::path::PathBuf) -> Self {
+        let listener = crate::test_os::socket(&path);
+        listener.set_nonblocking(true).unwrap();
+        Self { path, listener }
+    }
+}
 
 #[cfg(unix)]
 impl Drop for Left {
     fn drop(&mut self) {
-        // Without a recorded process id the step started no process.
-        let Some(pid) = std::fs::read_to_string(&self.0)
-            .ok()
-            .and_then(|record| record.trim().parse().ok())
-        else {
-            return;
-        };
-        crate::test_os::kill(pid);
-        // Its new parent reaps it; a panic here would abort an unwinding test, so the wait
-        // only stops at the watchdog.
-        let killed = std::time::Instant::now();
-        while !crate::test_os::gone(pid) && killed.elapsed() < WATCHDOG {
-            std::thread::sleep(Duration::from_millis(10));
+        let _ = std::fs::remove_file(&self.path);
+        while let Ok((mut stream, _)) = self.listener.accept() {
+            let _ = stream.set_nonblocking(false);
+            let _ = stream.set_read_timeout(Some(WATCHDOG));
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+            let mut buf = [0u8; 1];
+            // Kernel delivers EOF (0 bytes) only once the escaped child closes its fd / exits.
+            while let Ok(read) = std::io::Read::read(&mut stream, &mut buf) {
+                if read == 0 {
+                    break;
+                }
+            }
         }
     }
 }
@@ -218,12 +230,12 @@ impl Drop for Left {
 #[tokio::test(start_paused = true)]
 async fn output_of_a_descendant_that_leaves_the_session_is_collected() {
     let scratch = crate::test_os::tempdir();
-    let record = scratch.path().join("left");
+    let sock = scratch.path().join("s");
     // Declared after `scratch`, so it is dropped first.
-    let _left = Left(record.clone());
+    let _left = Left::bind(sock.clone());
     let command = Command {
         program: crate::test_os::steps().into(),
-        args: vec!["print".into(), "done".into(), "leave".into(), record.into()],
+        args: vec!["print".into(), "done".into(), "leave".into(), sock.into()],
         cwd: scratch.path().to_owned(),
         env: BTreeMap::from([("PATH".into(), crate::test_os::path())]),
         timeout: WATCHDOG,

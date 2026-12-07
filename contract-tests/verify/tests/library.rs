@@ -28,7 +28,12 @@ async fn library_action_wait_returns_a_failure_while_other_work_is_running() {
         .unwrap()
         .run;
     project.ready().await;
-    until(|| async { project.repo.join("ready-first").is_file().then_some(()) }).await;
+    until(|| async {
+        fs::read_to_string(project.repo.join("ready-first"))
+            .is_ok_and(|text| text == "ready")
+            .then_some(())
+    })
+    .await;
 
     let observe = runs::wait_for_action(
         &context,
@@ -61,6 +66,21 @@ async fn library_action_wait_returns_a_failure_while_other_work_is_running() {
         .await
         .unwrap();
     assert_eq!(settled.state, runs::State::Red);
+    let summary = tokio::time::timeout(
+        WATCHDOG,
+        runs::wait_for_action(
+            &context,
+            &run,
+            runs::ActionWaitBound::Task,
+            CancellationToken::new(),
+        ),
+    )
+    .await
+    .expect("LIB-WAIT-FOR-ACTION: a fresh observer sees the failed Run has settled")
+    .unwrap();
+    assert_eq!(summary.run, run);
+    assert_eq!(summary.state, runs::State::Red);
+    assert_eq!(summary.action, Some(runs::Action::Settled));
 }
 
 #[tokio::test]
@@ -132,7 +152,12 @@ async fn library_action_wait_returns_the_latest_summary_at_its_bound() {
         .unwrap()
         .run;
     project.ready().await;
-    until(|| async { project.repo.join("ready-first").is_file().then_some(()) }).await;
+    until(|| async {
+        fs::read_to_string(project.repo.join("ready-first"))
+            .is_ok_and(|text| text == "ready")
+            .then_some(())
+    })
+    .await;
     let initial = runs::summary(&context, &run).await.unwrap();
     assert_eq!(initial.counts, [(RequestStatus::Running, 2)].into());
     assert_eq!(initial.action, None);
@@ -1064,6 +1089,24 @@ async fn library_owns_review_follow_claim_and_submit_and_persists_limits() {
         .then_some(view)
     })
     .await;
+    let action = tokio::time::timeout(
+        WATCHDOG,
+        runs::wait_for_action(
+            &context,
+            &run,
+            runs::ActionWaitBound::Task,
+            CancellationToken::new(),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(action.action, Some(runs::Action::NoMachineWork));
+    assert_eq!(action.state, runs::State::WaitingHuman);
+    let [signoff] = action.waiting_signoffs.as_slice() else {
+        panic!("one outstanding Human sign-off")
+    };
+    assert_eq!(signoff.request, waiting.requests[0].id);
     let id = waiting.requests[0].id.clone();
     let detail = inspect::request_context(&project.state, &id).await.unwrap();
     assert_eq!(

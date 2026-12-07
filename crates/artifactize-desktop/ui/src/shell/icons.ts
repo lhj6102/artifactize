@@ -60,6 +60,8 @@ const DRAWN = {
   "folder-open": [{ d: "M1.75 9.25V3.25a.75.75 0 0 1 .75-.75h2.25l1 1.25h3.25a.75.75 0 0 1 .75.75v1.25" }, { d: "M1.75 9.5l1.6-3.75h7.4l-1.6 3.75z" }],
   "new-chat": [{ d: "M6 2.25H3a.75.75 0 0 0-.75.75v6a.75.75 0 0 0 .75.75h6a.75.75 0 0 0 .75-.75V6" }, { d: "M8.5 1.75l1.75 1.75L6.5 7.25H4.75V5.5z" }],
   move: [{ d: "M4.5 9.5H2.5a.75.75 0 0 1-.75-.75v-5.5a.75.75 0 0 1 .75-.75h2.25l1 1.25h3.75a.75.75 0 0 1 .75.75v1.5" }, { d: "M6.25 8.25h4.25M8.75 6.5l1.75 1.75L8.75 10" }],
+  more: [{ d: circle(2.5, 6, 0.8), fill: true }, { d: circle(6, 6, 0.8), fill: true }, { d: circle(9.5, 6, 0.8), fill: true }],
+  pin: [{ d: "M4.25 1.75h3.5M5 1.75v3L3.25 6.75h5.5L7 4.75v-3M6 6.75v3.5" }],
   edit: [{ d: "M2.25 9.75l.5-2.25 5.5-5.5 1.75 1.75-5.5 5.5zM7 3.25 8.75 5" }],
   command: [{ d: "M2.5 3.25 5 5.75 2.5 8.25M6.5 8.75h3" }],
   point: [{ d: circle(6, 6, 3.25) }, { d: "M6 1v1.5M6 9.5V11M1 6h1.5M9.5 6H11" }, { d: circle(6, 6, 0.9), fill: true }],
@@ -81,7 +83,7 @@ export const LIGHTS: Record<Light, { icon: IconName; colour: string }> = {
   run: { icon: "run", colour: "--running" },
   reused: { icon: "reused", colour: "--reused" },
   checking: { icon: "checking", colour: "--checking" },
-  unchecked: { icon: "checking", colour: "--ink-2" },
+  unchecked: { icon: "notrun", colour: "--ink-2" },
 };
 
 /** A status's icon: each its own silhouette. */

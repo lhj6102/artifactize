@@ -256,6 +256,7 @@ impl From<AgentAvailability> for ChatAgentAvailability {
                 models,
                 config_options,
                 prompt,
+                ..
             } => Self::Ready {
                 accepts: ChatAgentAccepts {
                     images: prompt.image,
@@ -359,6 +360,16 @@ async fn list(app: &App) -> Result<Vec<catalog::CatalogEntry>, Failure> {
     }
 }
 
+/// Added agents to check during onboarding; built-ins are checked with their own CLI status.
+pub(super) async fn added_agents(app: &App) -> Result<Vec<AgentId>, Failure> {
+    Ok(list(app)
+        .await?
+        .into_iter()
+        .filter(|entry| entry.tier != AgentTier::Preset)
+        .map(|entry| entry.id)
+        .collect())
+}
+
 /// The agent `id` as the catalog lists it after a change Chat accepted.
 async fn listed(
     app: &App,
@@ -384,6 +395,26 @@ pub async fn chat_agents_list(
     app: tauri::State<'_, App>,
 ) -> Result<Vec<ChatAgentCatalogEntry>, Failure> {
     Ok(list(&app).await?.into_iter().map(Into::into).collect())
+}
+
+/// Read the last model and option listings without starting any agent.
+#[tauri::command]
+#[specta::specta]
+pub async fn chat_agent_catalogues(
+    app: tauri::State<'_, App>,
+) -> Result<BTreeMap<String, ChatAgentAvailability>, Failure> {
+    match app
+        .chat
+        .call(Request::CachedAgentCatalogues)
+        .await
+        .map_err(Failure::Setting)?
+    {
+        Reply::AgentCatalogues(cached) => Ok(cached
+            .into_iter()
+            .map(|(agent, availability)| (agent.to_string(), availability.into()))
+            .collect()),
+        _ => Err(Failure::Setting(crate::chat::unexpected())),
+    }
 }
 
 /// Probe one ACP Chat agent strictly inside an empty private tempdir.

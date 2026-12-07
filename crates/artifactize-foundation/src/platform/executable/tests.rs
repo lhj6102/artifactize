@@ -365,3 +365,122 @@ async fn verified_launch_refuses_a_mismatched_working_directory_handle() {
         .await;
     assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::PermissionDenied));
 }
+
+#[test]
+fn executable_inspection_reads_the_observed_prefix_and_unobserved_body_once() {
+    #[derive(Default)]
+    struct Source {
+        read: usize,
+    }
+    impl Read for Source {
+        fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+            let n = (&b"abc"[self.read..]).read(output)?;
+            self.read += n;
+            Ok(n)
+        }
+    }
+    let mut source = Source::default();
+    let (digest, prefix) = inspect_digest(&mut source, 3, |stream| {
+        let mut prefix = [0];
+        stream.read_exact(&mut prefix)?;
+        Ok(prefix)
+    })
+    .unwrap();
+    assert_eq!(prefix, [b'a']);
+    assert_eq!(source.read, 3);
+    assert_eq!(
+        digest.as_slice(),
+        &[
+            0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae,
+            0x22, 0x23, 0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61,
+            0xf2, 0x00, 0x15, 0xad,
+        ]
+    );
+
+    let mut oversized = Source::default();
+    let problem = inspect_digest(&mut oversized, 1, |_| Ok(())).unwrap_err();
+    assert_eq!(problem.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(oversized.read, 2, "one sentinel byte beyond the limit");
+}
+
+// Darwin can create a read-only stage during inspection and hand that single image to exec.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn an_inspected_native_image_reaches_admission_without_a_second_stage() {
+    let fixture = Fixture::new();
+    let path = fixture.native_image();
+    // Ample room for this crate's native test binary, while keeping a proof bound.
+    const IMAGE_LIMIT: u64 = 512 * 1024 * 1024;
+    let inspect = || {
+        Executable::inspect_for_spawn(
+            &path,
+            open_executable(&path).unwrap(),
+            IMAGE_LIMIT,
+            |stream| {
+                let mut magic = [0; 4];
+                stream.read_exact(&mut magic)?;
+                Ok(magic)
+            },
+        )
+        .unwrap()
+    };
+    let (image, magic) = inspect();
+    assert_ne!(magic, [0; 4]);
+    let stage = image.staged.as_ref().unwrap().path().to_owned();
+    let (other, _) = inspect();
+    assert_ne!(other.staged.as_ref().unwrap().path(), stage);
+    assert_eq!(other.sha256(), image.sha256());
+    drop(other);
+    assert_eq!(
+        std::fs::read_dir(stage.parent().unwrap()).unwrap().count(),
+        1
+    );
+    let (child, ()) = fixture
+        .launch(image, &fixture.args)
+        .spawn_native_registered(Console::Inherit, async |admission| {
+            assert_eq!(admission.image, stage);
+            assert_eq!(std::fs::read_dir(stage.parent().unwrap())?.count(), 1);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_child(child, "verified child executed").await;
+}
+
+// Linux binds non-env script interpreters and ELF loaders by verification-time digest so
+// same-user content changes between verification and spawn cannot execute altered bytes.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn modified_custom_script_interpreter_never_reaches_spawn() {
+    let fixture = Fixture::new();
+    let script = fixture.script("script", "#!/bin/sh\nprintf 'custom interpreter ran\\n'\n");
+
+    let child = fixture
+        .launch(Executable::open(&script).unwrap(), &[])
+        .spawn()
+        .await
+        .unwrap();
+    assert_child(child, "custom interpreter ran").await;
+
+    // Test harnesses live under shared /tmp, so tamper with the captured digest directly to
+    // verify the shebang-interpreter and ELF-loader digest gates in prepare() reject changes.
+    let mut executable = Executable::open(&script).unwrap();
+    executable.bound_interpreters.shebangs[0].1[0] ^= 0xff;
+    let result = fixture
+        .launch(executable, &[])
+        .spawn_registered::<(), _>(Console::Inherit, async |_| {
+            panic!("a modified script interpreter reached spawn")
+        })
+        .await;
+    assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::PermissionDenied));
+
+    let mut executable = Executable::open(&script).unwrap();
+    executable.bound_interpreters.elf_loader.as_mut().unwrap().1[0] ^= 0xff;
+    let result = fixture
+        .launch(executable, &[])
+        .spawn_registered::<(), _>(Console::Inherit, async |_| {
+            panic!("a modified ELF loader reached spawn")
+        })
+        .await;
+    assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::PermissionDenied));
+}

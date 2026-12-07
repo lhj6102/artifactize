@@ -164,6 +164,80 @@ impl AgentState {
     }
 }
 
+/// What Chat's agents reported they cost, summed from the context usage reports the daemon
+/// received. A report's cost is the agent's own running total for its session, so each report
+/// adds only what that total rose by since the session's previous report; a total that falls
+/// counts again from the new value, as an agent that started counting over. Cost is never
+/// estimated: `cost` is empty when no report summed here named one.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Spent {
+    /// One sum per currency the agents named, in the currencies' order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cost: Vec<UsageCost>,
+}
+
+/// What one agent's reports in one project summed to on one day.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageEntry {
+    /// The agent's display name, or its ID once it is no longer installed.
+    pub agent: String,
+    /// The project's name, as a session's label names it.
+    pub project: String,
+    pub spent: Spent,
+}
+
+/// One day's sums, on the daemon's calendar.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageDay {
+    /// The day, `YYYY-MM-DD`.
+    pub day: String,
+    pub spent: Spent,
+    /// Each agent and project that reported usage that day.
+    pub entries: Vec<UsageEntry>,
+}
+
+/// A sum for one agent, or for one project.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageTotal {
+    /// The agent's or the project's name.
+    pub name: String,
+    pub spent: Spent,
+}
+
+/// What Chat's agents reported they cost over the most recent [`UsageReport::DAYS`] days: per
+/// agent, per project and per day.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageReport {
+    /// Today on the daemon's calendar, `YYYY-MM-DD`.
+    pub today: String,
+    pub agents: Vec<UsageTotal>,
+    pub projects: Vec<UsageTotal>,
+    /// The days with usage, newest first.
+    pub days: Vec<UsageDay>,
+}
+
+impl UsageReport {
+    /// How many days a report covers, today included: a month of work at a glance.
+    pub const DAYS: u16 = 30;
+}
+
+/// What a session's usage popover sums: everything received for the session itself and for
+/// the session's project, and everything received today.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionUsage {
+    pub session: Spent,
+    pub today: Spent,
+    /// The session's project's name.
+    pub project: String,
+    pub project_spent: Spent,
+}
+
 /// One user-selected `configOption` pair stored on `ChatTarget::Acp`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -332,6 +406,9 @@ pub enum ToolKind {
     Read,
     Edit,
     Command,
+    /// ACP `switch_mode`: the agent asks to change its session mode, such as leaving plan mode.
+    /// Read from revision [`crate::wire::SWITCH_MODE_REVISION`].
+    SwitchMode,
     Other,
 }
 
@@ -504,6 +581,24 @@ pub enum SessionView {
     #[default]
     Conversation,
     Graph,
+}
+
+/// Where a session stands among the others: listed, pinned first in its project, or archived
+/// out of the list with its agent's session closed until it is unarchived.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Shelf {
+    #[default]
+    Listed,
+    Pinned,
+    Archived,
+}
+
+impl Shelf {
+    /// Neither pinned nor archived: the default, left out of the wire.
+    pub fn is_listed(&self) -> bool {
+        *self == Self::Listed
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -714,7 +809,16 @@ pub struct AgentSessions {
 #[serde(rename_all = "camelCase")]
 pub struct Session {
     pub id: SessionId,
+    /// The name it is shown by: the one a person gave it, else the title its agent or its
+    /// first message gave it.
     pub title: String,
+    /// The name a person gave it, which wins over the agent's title until it is cleared.
+    /// Unset fields are left out, so a session nobody named or shelved reads as it did
+    /// before revision 4.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Shelf::is_listed")]
+    pub shelf: Shelf,
     #[serde(with = "crate::platform::path_serde")]
     pub worktree: PathBuf,
     pub repository: Option<Identity>,
@@ -725,11 +829,33 @@ pub struct Session {
     pub created_at: String,
     pub updated_at: String,
     pub running: bool,
+    /// The running turn waits on a person: a pending permission request or a blocking agent
+    /// question.
     pub waiting_permission: bool,
     pub outcome: Option<Outcome>,
     pub unseen: bool,
     pub unavailable: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp: Option<crate::mcp::Session>,
+    /// The session this one is a side chat of: a session of its own, left out of the session
+    /// list, whose first message carries a summary of that session's conversation. A daemon
+    /// before revision [`crate::wire::SIDE_REVISION`] has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side_of: Option<SessionId>,
 }
+
+/// The URI of the embedded text resource that carries a summary of session `of`'s conversation
+/// in its side chat's first message.
+pub fn side_summary_uri(of: &SessionId) -> String {
+    format!("{SIDE_SUMMARY_SCHEME}{of}")
+}
+
+/// The session whose conversation a side chat's summary resource summarizes, from its URI.
+pub fn side_summary_of(uri: &str) -> Option<SessionId> {
+    uri.strip_prefix(SIDE_SUMMARY_SCHEME)?.parse().ok()
+}
+
+const SIDE_SUMMARY_SCHEME: &str = "chat-summary:";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

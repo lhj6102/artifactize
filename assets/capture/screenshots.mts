@@ -115,7 +115,15 @@ function project(repo: string) {
   artifact("docs", check("examples", "Every documented command runs", "Run each command the docs show against the command line.", ["@{path self/examples.mjs}"], ["cli"]), {
     "examples.mjs": "import assert from \"node:assert/strict\";\nimport { total } from \"../cli/main.mjs\";\n\n// The README's example: `total 2 3 4` prints 9.\nassert.equal(total([\"2\", \"3\", \"4\"]), 9);\n",
   });
-  artifact("release", check("package", "The release package builds from core", "Build the release package from core.", ["@{path self/package.mjs}"], ["core"]) + `
+  // package.mjs reads core; declare the edge that Scene A will actually draw.
+  const releasePackage = check(
+    "package",
+    "The release package builds from core",
+    "Build the release package from core.",
+    ["@{path self/package.mjs}"],
+    ["core"],
+  );
+  artifact("release", releasePackage + `
   eval signoff : human = {
     title = "A person approves the release notes"
     instruction = "Read the release notes and approve them for publication."

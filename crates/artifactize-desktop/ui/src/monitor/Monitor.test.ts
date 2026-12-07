@@ -9,6 +9,8 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import { afterEach, beforeAll, expect, it, vi } from "vitest";
 import type { BrowseView, ChatSession, ChatSessionView, CurrentView, LaunchView, Navigate, RunPanel } from "../ipc/client";
 import App from "../App.svelte";
+import { renderHosted } from "../test-host";
+import Monitor from "./Monitor.svelte";
 import { branch, branchKey, browseView, runChip, waitingRow } from "./fixtures";
 import { draftLibrary, humanView } from "../review/fixtures";
 
@@ -54,13 +56,14 @@ const current = (revision: number, checking = 0): CurrentView => ({
   scan: { state: checking > 0 ? "scanning" : "scanned" },
   checking,
   artifacts: 2,
+  wouldRun: [],
 });
 
 /** The time a Current's header shows for a scan, as the app writes it. */
 const clock = (at: number) => new Date(at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" });
 
 const saved = {
-  id: "chat-main", title: "Work on main", worktree: "/work/main", project: "app", branch: "main",
+  id: "chat-main", title: "Work on main", name: null, shelf: "listed", worktree: "/work/main", project: "app", branch: "main",
   branchKey: branchKey("main"), view: "conversation", unavailable: null,
   target: { engine: "direct", backend: { kind: "custom", name: "fixture" }, model: "small", effort: null },
   createdAt: "2026-11-21T00:00:00Z", updatedAt: "2026-11-21T00:00:00Z",
@@ -97,7 +100,7 @@ function backend(launch: LaunchView, snapshot: () => BrowseView, steps: { view: 
         case "human_search":
           return {
             reviews: snapshot().waiting.map((row) => ({
-              id: row.id, target: { run: "run-0", node: "e:release/signoff" }, title: row.title, eval: row.eval,
+              id: row.id, target: { run: "run-0", node: "e:release/signoff", artifact: "a:release" }, title: row.title, eval: row.eval,
               worktree: "/app", project: row.project, branch: row.branch, age: row.age, mark: row.mark, claimant: null, mine: false,
             })),
             next: null,
@@ -125,6 +128,13 @@ function backend(launch: LaunchView, snapshot: () => BrowseView, steps: { view: 
             source: asked.source, node: asked.node, target: "artifact", title: asked.node, summary: "", request: null, profile: null,
             mark: null, plan: null, outcome: null, sections: [], evidence: null, card: null, running: false,
           };
+        }
+        case "detail_row": {
+          const { node } = args as { node: string };
+          const { run } = snapshot();
+          if (run.kind !== "read" || node !== run.node) return null;
+          return { id: node, kind: "run", name: run.id, glyph: "✓", tone: "green", weight: "normal", marks: "", text: [], right: "",
+            changed: false, done: true, attention: false, urgent: false, upstream: [], children: [] };
         }
         case "request_detail":
           return { profile: "human", request: (args as { id: string }).id };
@@ -353,6 +363,26 @@ it("opens Settings on Agents at start for a person with no agent or API provider
   }
 });
 
+it("keeps the Settings onboarding opened over a graph launch, which opens Chat beneath it", async () => {
+  try {
+    setUp = false;
+    const main = branch("main", []);
+    // The launch's branch is read only once onboarding has opened Settings: the order in which
+    // a slow first snapshot meets onboarding.
+    let read = false;
+    backend({ ...monitor(), mode: "graph" }, () => browseView(read ? 2 : 1, { branches: [main], launch: main.key, refreshed: read }));
+    render(App);
+    await screen.findByRole("dialog", { name: "Settings" });
+    read = true;
+    await emit("state-changed", { resync: false });
+    await waitFor(() => expect(workspace("Chat").hidden).toBe(false));
+    await screen.findByText("Workspace not checked");
+    expect(screen.getByRole("dialog", { name: "Settings" })).toBeTruthy();
+  } finally {
+    setUp = null;
+  }
+});
+
 it("lists the composer's shortcuts in Conversation Help instead of branch navigation", async () => {
   backend(monitor(), () => browseView(1));
   render(App);
@@ -360,7 +390,7 @@ it("lists the composer's shortcuts in Conversation Help instead of branch naviga
   await fireEvent.keyDown(window, { key: "?" });
   const help = await screen.findByRole("dialog", { name: "Keyboard shortcuts" });
   const conversation = within(help).getByRole("heading", { name: "Conversation" }).parentElement!;
-  expect([...conversation.querySelectorAll("dd")].map((action) => action.textContent)).toEqual(["Send", "Break a line", "Stop the running turn", "Find in the conversation"]);
+  expect([...conversation.querySelectorAll("dd")].map((action) => action.textContent)).toEqual(["Send", "Break a line", "Stop the running turn", "Find in the conversation", "Accept the plan"]);
   expect(within(help).queryByRole("heading", { name: "Pane" })).toBeNull();
 });
 
@@ -465,6 +495,29 @@ it("names the Run by its Pane entry only, with the graph's tools, Run details an
   await fireEvent.click(details);
   await waitFor(() => expect(details.getAttribute("aria-pressed")).toBe("false"));
   expect(screen.queryByRole("complementary", { name: "Detail" })).toBeNull();
+});
+
+it("keeps Detail opened while a reference to the already shown Run is being read", async () => {
+  const feature = branch("main", [runChip("run-2", "YELLOW")]);
+  const snapshot = browseView(1, { branches: [feature], run: {
+    kind: "read", id: "run-2", branch: feature.key, chatBranch: feature.key, origin: null, headline: null,
+    node: "r:run-2", mark: { status: "YELLOW", glyph: "✓" }, needs: [],
+  } });
+  let finish!: (view: BrowseView) => void;
+  backend(monitor(), () => snapshot, undefined, null, saved, () => new Promise((resolve) => { finish = resolve; }));
+  const { app } = renderHosted(Monitor);
+  app.browse.view = snapshot;
+  app.monitor.shown = { kind: "run", branch: feature.key, run: "run-2" };
+  app.mode = "chat";
+  app.showRun("run-2");
+  const details = await screen.findByRole("button", { name: "Run details" });
+  await waitFor(() => expect(finish).toBeTypeOf("function"));
+  await fireEvent.click(details);
+  await waitFor(() => expect(details.getAttribute("aria-pressed")).toBe("true"));
+  finish({ ...snapshot, revision: 2 });
+  await waitFor(() => expect(app.monitor.selected).toMatchObject({ kind: "chip", chip: "run-2" }));
+  expect(details.getAttribute("aria-pressed")).toBe("true");
+  expect(screen.getByRole("complementary", { name: "Detail" })).toBeTruthy();
 });
 
 it("stars a branch from its entry, and takes a star away", async () => {
@@ -688,6 +741,9 @@ it("offers the graph's commands in the palette only while Verify is on screen", 
   render(App);
   await fireEvent.click(await within(await screen.findByRole("group", { name: "Pane entries" })).findByRole("button", { name: /^app \/ main/ }));
   await waitFor(() => expect(shownRun()).toBe("run-0"));
+  // The graph's commands need the Run read, as Run details does, not only its entry chosen.
+  const details = await within(workspace("Verify")).findByRole("button", { name: "Run details" });
+  await waitFor(() => expect((details as HTMLButtonElement).disabled).toBe(false));
   const offered = async () => {
     await fireEvent.keyDown(window, { key: "k", code: "KeyK", ctrlKey: true });
     const palette = await screen.findByRole("dialog", { name: "Command palette" });

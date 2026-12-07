@@ -123,6 +123,9 @@ impl Fixture {
         let mut command = Command::new(support::os::cli());
         // Its own process group, so Ctrl-Break reaches it alone on Windows.
         support::os::new_group(&mut command)
+            .env("ARTIFACTIZE_REMOTE", "off")
+            .env_remove("ARTIFACTIZE_REMOTE_TOKEN")
+            .env_remove("ARTIFACTIZE_REMOTE_SHARE")
             .arg("--repo")
             .arg(&self.repo)
             .arg("--state-dir")
@@ -270,6 +273,9 @@ async fn ipc_budget_decision_is_idempotent_while_an_execution_remains_running() 
             .unwrap();
             fixture._root.track(&fixture.state, &other);
             let output = Command::new(support::os::cli())
+                .env("ARTIFACTIZE_REMOTE", "off")
+                .env_remove("ARTIFACTIZE_REMOTE_TOKEN")
+                .env_remove("ARTIFACTIZE_REMOTE_SHARE")
                 .args(["verify", "--wait", "--all", "--json"])
                 .arg("--repo")
                 .arg(&other)
@@ -600,9 +606,19 @@ async fn cancellation_kills_all_owned_groups_and_marks_queued_requests_cancelled
                 .map(|id| process_tree_eval(&format!("e{id}"), &format!("e{id}.pids")))
                 .collect(),
         );
+        let mut processes = owned_run::Processes::protect(&fixture._root);
         let child = fixture.spawn(&["--jobs", "3"]);
         wait_until(|| {
-            (0..3).all(|id| recorded_pids(&fixture.repo.join(format!("e{id}.pids"))).is_some())
+            (0..3).all(|id| {
+                if let Some(pids) = recorded_pids(&fixture.repo.join(format!("e{id}.pids"))) {
+                    for pid in pids {
+                        processes.own(pid);
+                    }
+                    true
+                } else {
+                    false
+                }
+            })
         });
         observed(&fixture, &child.run(), |view| {
             view.requests.iter().take(3).all(|request| {
@@ -633,6 +649,7 @@ async fn cancellation_kills_all_owned_groups_and_marks_queued_requests_cancelled
 async fn owned_run_drop_and_unwind_release_the_worker_and_groups_before_fixture_state() {
     for unwind in [false, true] {
         let fixture = Fixture::new(vec![process_tree_eval("controlled", "pids")]);
+        let mut processes = owned_run::Processes::protect(&fixture._root);
         let child = fixture.spawn(&[]);
         let id = child.run();
         let watcher = child.id();
@@ -647,6 +664,9 @@ async fn owned_run_drop_and_unwind_release_the_worker_and_groups_before_fixture_
             panic!("controlled execution has an admitted worker");
         };
         let pids = recorded_pids(&fixture.repo.join("pids")).unwrap();
+        for &pid in &pids {
+            processes.own(pid);
+        }
         // The move owns the guard on every exit, including assertion unwind.
         let result = std::panic::catch_unwind(move || {
             let _owned = child;

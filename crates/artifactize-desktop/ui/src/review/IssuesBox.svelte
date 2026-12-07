@@ -63,7 +63,7 @@
     <input
       class="bare-field"
       aria-label="Issue"
-      placeholder="Enter adds the issue"
+      placeholder="One thing to change"
       data-issues
       bind:value={typed}
       onkeydown={keydown}
@@ -74,14 +74,14 @@
       class="bare-field"
       rows="1"
       aria-label="Issue"
-      placeholder="Enter adds the issue"
+      placeholder="One thing to change"
       data-issues
       bind:value={typed}
       onkeydown={keydown}
       {@attach caret.attach}
     ></textarea>
   {/if}
-  <button class="button {compact ? 'small' : ''}" aria-label={compact ? "Add issue (Enter)" : undefined} aria-keyshortcuts="Enter" disabled={empty || adding} onclick={() => void add()}>{compact ? "Add" : "Add issue"}</button>
+  <button class="button {compact ? 'small' : ''}" aria-label={compact ? "Add issue (Enter)" : undefined} aria-keyshortcuts="Enter" title={adding ? "Adding the issue…" : empty ? "Type an issue to add it" : undefined} disabled={empty || adding} onclick={() => void add()}>{compact ? "Add" : "Add issue"}</button>
   {#if after}{@render after()}{/if}
 </div>
 

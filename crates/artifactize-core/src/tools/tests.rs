@@ -739,19 +739,31 @@ async fn timeouts_and_cancelled_calls_cleanup_owned_directories() {
         tokio::pin!(ready);
         // Keep the runtime runnable so its paused clock cannot auto-advance while
         // the OS admits the child and the child acknowledges receiving its input.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         let pid = loop {
             tokio::select! {
                 result = &mut *call => panic!("tool completed before readiness: {result:?}"),
                 pid = &mut ready => break pid,
-                _ = tokio::task::yield_now() => {},
+                _ = tokio::task::yield_now() => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "tool fixture did not become ready before watchdog"
+                    );
+                }
             }
         };
         tokio::time::advance(TIMEOUT).await;
         // Cleanup also waits for OS I/O; do not auto-advance its independent deadline.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         let result = loop {
             tokio::select! {
                 result = &mut *call => break result.unwrap(),
-                _ = tokio::task::yield_now() => {},
+                _ = tokio::task::yield_now() => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "timed-out tool did not finish cleanup before watchdog"
+                    );
+                }
             }
         };
         assert!(result.is_error());

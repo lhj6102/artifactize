@@ -1,7 +1,8 @@
 // A fixture-owned installation of the Antigravity CLI. Initially off PATH: the scenario can
 // install it and change its reported version while the app is open, as on a user's machine.
-import { folderHoldsCommand, nodeProgram, withPathFirst, writeNodeCommand, type Environment } from "../platform.ts";
-import { copyFile, makeDirectory, nativePath, suitePath, writeText, type NativePath } from "../portable.ts";
+import { statSync } from "node:fs";
+import { folderHoldsCommand, nodeProgram, samePath, withPathFirst, writeNodeCommand, type Environment } from "../platform.ts";
+import { copyFile, makeDirectory, nativePath, readTextIfExists, suitePath, writeText, type NativePath } from "../portable.ts";
 import type { Fixture } from "./repo.ts";
 
 export { AGY_ANSWER, AGY_COMMAND, AGY_COMMAND_ANSWER, AGY_COMMAND_EXIT, AGY_COMMAND_OUTPUT, AGY_COMMAND_TITLE, AGY_MODELS, AGY_PARTIAL, AGY_PERMISSION_FILES, AGY_PERMISSION_OPTIONS, AGY_PERMISSION_PROMPT, AGY_PERMISSION_TITLE, AGY_PROMPT, agyChose, SIGN_IN_CODE, SIGN_IN_URL } from "./agy-protocol.ts";
@@ -26,6 +27,10 @@ export function antigravity(fixture: Pick<Fixture, "root">, env: Environment) {
   const answer = nativePath(fixture.root, "agy-answer");
   // Each prompt the stand-in receives, one line each: none may arrive before Trust.
   const prompts = nativePath(fixture.root, "agy-prompts");
+  // The ACP child records its startup cwd and the test's consent boundary, independently of
+  // whether Chat ever sends anything to it. The test alone writes the boundary file.
+  const starts = nativePath(fixture.root, "agy-starts");
+  const consent = nativePath(fixture.root, "agy-consent");
   return {
     env: {
       ...withPathFirst(env, [bin], (folder) => !folderHoldsCommand(folder, "agy")),
@@ -34,10 +39,35 @@ export function antigravity(fixture: Pick<Fixture, "root">, env: Environment) {
       DESKTOP_TEST_AGY_VERSION: version,
       DESKTOP_TEST_AGY_ANSWER: answer,
       DESKTOP_TEST_AGY_PROMPTS: prompts,
+      DESKTOP_TEST_AGY_STARTS: starts,
+      DESKTOP_TEST_AGY_CONSENT: consent,
       DESKTOP_TEST_AGY_SIGNED_IN: nativePath(fixture.root, "agy-signed-in"),
       // The engine checks the URL's shape; the stand-in browser never contacts Google.
       DESKTOP_TEST_BROWSER_RECORD_ONLY: SIGN_IN_URL,
     },
-    data: { staged: nativePath(staged, command), installed: nativePath(bin, command), version, answer, prompts },
+    data: { staged: nativePath(staged, command), installed: nativePath(bin, command), version, answer, prompts, starts, consent },
+  };
+}
+
+/** Observe the fixture’s existing logs after a journey fails. No path, prompt, or other input
+ * is copied to evidence; file times stay in UTC so they can be aligned with runner logs. */
+export function antigravityEvidence(fixture: Fixture): object {
+  const read = (name: "starts" | "prompts") => {
+    const file = nativePath(fixture.root, `agy-${name}`);
+    const stat = statSync(file, { throwIfNoEntry: false });
+    if (!stat) return null;
+    const lines = (readTextIfExists(file) ?? "").trim().split("\n").filter(Boolean);
+    return { createdAt: stat.birthtimeMs > 0 ? stat.birthtime.toISOString() : null, lastWrittenAt: stat.mtime.toISOString(), lines };
+  };
+  const starts = read("starts");
+  const prompts = read("prompts");
+  const observed = (log: ReturnType<typeof read>) => log && { createdAt: log.createdAt, lastWrittenAt: log.lastWrittenAt, records: log.lines.length };
+  return {
+    capturedAt: new Date().toISOString(),
+    starts: starts && { ...observed(starts), workspaceRecords: starts.lines.filter((line) => {
+      try { return samePath((JSON.parse(line) as { cwd: NativePath }).cwd, fixture.repo); }
+      catch { return false; }
+    }).length },
+    prompts: observed(prompts),
   };
 }

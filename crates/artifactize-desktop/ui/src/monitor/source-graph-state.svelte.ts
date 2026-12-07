@@ -3,10 +3,9 @@ import { SvelteMap } from "svelte/reactivity";
 import type { Shape, ShapeKey, Source } from "../ipc/client";
 import type { Point } from "./graph";
 import { layout } from "./layout";
-import { keyOf } from "./monitor-state.svelte";
-import { folded } from "./parts";
+import { layoutKeys, readPersistedLayout, topologyKey, writePersistedLayout } from "./layout-cache";
 
-/** How many graphs' layouts are kept. */
+/** How many graphs' layouts are kept in memory. */
 const KEPT = 8;
 
 /** The graph shown: its source, the shape the backend named, its lit Artifacts and edges, the
@@ -24,17 +23,25 @@ export class SourceGraphState {
   source = $state<string | null>(null);
   /** Each read of the graph; only the newest one may show what it read. */
   reads = 0;
-  /** Layouts by source, shape and minimized wholes, finished or in flight: a read of a shape
-   * already laid out, or being laid out, waits for that layout, and returning to a Run or to
-   * wholes as they were minimized reuses its own. */
+  /** Layouts keyed by structural topology and minimized wholes, shared across Runs and Current
+   * scans with identical shapes; returning to any matching topology reuses its positions. */
   readonly #layouts = new SvelteMap<string, Promise<Map<string, Point>>>();
 
-  positions(source: Source, shape: ShapeKey, graph: Shape, minimized: readonly string[]): Promise<Map<string, Point>> {
-    const id = `${keyOf(source)}\n${shape}\n${folded(graph, minimized).join("\n")}`;
+  positions(_source: Source, _shape: ShapeKey, graph: Shape, minimized: readonly string[]): Promise<Map<string, Point>> {
+    const id = topologyKey(graph, minimized);
     let laid = this.#layouts.get(id);
     if (!laid) {
-      laid = layout(graph, minimized);
-      laid.catch(() => this.#layouts.delete(id));
+      const expected = layoutKeys(graph, minimized);
+      const persisted = readPersistedLayout(id, expected);
+      if (persisted) {
+        laid = Promise.resolve(persisted);
+      } else {
+        laid = layout(graph, minimized).then((positions) => {
+          writePersistedLayout(id, expected.length, positions);
+          return positions;
+        });
+        laid.catch(() => this.#layouts.delete(id));
+      }
       this.#layouts.set(id, laid);
       // Forget the oldest beyond a few graphs.
       for (const old of [...this.#layouts.keys()].slice(0, Math.max(this.#layouts.size - KEPT, 0))) {

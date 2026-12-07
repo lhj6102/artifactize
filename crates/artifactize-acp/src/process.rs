@@ -6,12 +6,15 @@ use std::{
     io,
     ops::{Deref, DerefMut},
     path::{Path, PathBuf},
+    pin::Pin,
     process::Stdio,
     sync::Arc,
+    task::{Context, Poll},
     time::Duration,
 };
 use tokio::{
-    io::{AsyncRead, AsyncReadExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite},
+    process::ChildStdin,
     time::timeout,
 };
 use tokio_util::sync::CancellationToken;
@@ -40,6 +43,7 @@ pub(crate) struct Install {
     pub tool: Installer,
     pub args: Vec<OsString>,
     pub cwd: PathBuf,
+    pub workspace: Option<PathBuf>,
     pub env: BTreeMap<OsString, OsString>,
     pub timeout: Duration,
 }
@@ -54,7 +58,17 @@ pub(crate) struct Output {
 const PROBE_OUTPUT_BYTES: u64 = 128 * 1024;
 
 fn installer_command(command: &Install) -> io::Result<process::ResolvedCommand> {
-    let env = platform::environment::for_child(&command.env);
+    let mut env = platform::environment::for_child(&command.env).into_owned();
+    let sources = Sources::discover(command.workspace.as_deref())?;
+    platform::environment::retain_path_entries(&mut env, |entry| {
+        platform::canonicalize(entry).is_ok_and(|target| {
+            [entry, target.as_path()].into_iter().all(|directory| {
+                sources.check(directory).is_ok()
+                    && platform::launch_source::checkout_root(directory)
+                        .is_ok_and(|root| root.is_none())
+            })
+        })
+    });
     let name = match command.tool {
         Installer::Npm => "npm",
         Installer::Uv => "uv",
@@ -107,6 +121,11 @@ impl LiveChild {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn owner_pid(&self) -> u32 {
+        self.owner.pid.get()
+    }
+
     pub fn check(&self) -> io::Result<()> {
         if self.image.is_current(self.owner) {
             Ok(())
@@ -124,6 +143,51 @@ impl LiveChild {
             image: Image::for_command(executable).unwrap(),
             owner,
         }
+    }
+}
+
+/// Check the actual process on every native pipe write, including retries after the pipe
+/// becomes writable again. A bundled bridge cannot accidentally use an unguarded raw pipe.
+pub(crate) struct AdmittedStdin {
+    pipe: ChildStdin,
+    live: Option<Arc<LiveChild>>,
+}
+
+impl AdmittedStdin {
+    pub(crate) fn new(pipe: ChildStdin, live: &Arc<LiveChild>) -> Self {
+        Self {
+            pipe,
+            live: Some(live.clone()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture(pipe: ChildStdin) -> Self {
+        Self { pipe, live: None }
+    }
+}
+
+impl AsyncWrite for AdmittedStdin {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if let Some(live) = &self.live {
+            live.check()?;
+        }
+        Pin::new(&mut self.pipe).poll_write(cx, bytes)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if let Some(live) = &self.live {
+            live.check()?;
+        }
+        Pin::new(&mut self.pipe).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.pipe).poll_shutdown(cx)
     }
 }
 
@@ -187,7 +251,7 @@ pub(crate) async fn spawn_isolated(
 /// Non-workspace ACP traffic is limited to model inspection and sign-out. Every write
 /// still checks the admitted native image and any staged script.
 pub(crate) struct IsolatedAuthority {
-    live: LiveChild,
+    live: Arc<LiveChild>,
     script: Option<Arc<Stage>>,
     cwd: PathBuf,
 }
@@ -235,13 +299,15 @@ pub(crate) async fn spawn_isolated_acp(
     )
     .await?;
     live.validate(&mut child).await?;
+    let live = Arc::new(live);
+    let stdout = child.stdout().take().expect("isolated ACP stdout is piped");
+    let stdin = child.stdin().take().expect("isolated ACP stdin is piped");
+    let stdin = AdmittedStdin::new(stdin, &live);
     let authority = IsolatedAuthority {
         live,
         script: child.script.clone(),
         cwd: cwd.to_owned(),
     };
-    let stdout = child.stdout().take().expect("isolated ACP stdout is piped");
-    let stdin = child.stdin().take().expect("isolated ACP stdin is piped");
     let connection = IsolatedConnection::new(spec, stdout, stdin, redactor, authority, bundled);
     Ok((child, connection))
 }
@@ -346,8 +412,8 @@ pub(crate) async fn run_isolated(
     collect(&mut child, deadline, cancel).await
 }
 
-/// Run an installed updater in place. The verified-image launch stages a copy; a self-updater
-/// must see its real executable or package path to find and replace the actual installation.
+/// Run the installed CLI's native updater, never its unverified shell wrapper. A supported
+/// script updater executes its verified entrypoint with the host's normal update environment.
 pub(crate) async fn run_update(
     spec: &AgentSpec,
     args: &[&str],
@@ -374,8 +440,11 @@ pub(crate) async fn run_update(
         }
         Ok(())
     };
+    // The launcher uses the platform's canonical spelling, which may remove the Windows
+    // verbatim prefix retained by Program. Compare in the launcher's spelling on both sides.
+    let installed = platform::canonicalize(program.canonical_path())?;
     check(program.path()).map_err(io::Error::other)?;
-    check(program.canonical_path()).map_err(io::Error::other)?;
+    check(&installed).map_err(io::Error::other)?;
     platform::launch_source::check_aliases(program.path(), check).map_err(io::Error::other)?;
     let mut env = env.into_owned();
     // Package managers and other tools the updater looks up must not come from a project either.
@@ -389,6 +458,36 @@ pub(crate) async fn run_update(
                     .is_ok_and(|root| root.is_none())
         })
     });
+    // Resolve the same shim and code inputs as a probe before running the real updater.
+    let update_args: Vec<_> = args.iter().map(|arg| (*arg).to_owned()).collect();
+    let verified = Launcher::plan(
+        spec,
+        Arguments::Launch(&update_args),
+        cwd,
+        &sources,
+        &env,
+        false,
+    )
+    .map_err(io::Error::other)?;
+    if verified.fingerprint.resolved_executable != installed {
+        return Err(io::Error::other(
+            "The installed ACP updater changed during admission.",
+        ));
+    }
+    if verified.fingerprint.executable_sha256 != verified.executable.sha256() {
+        // Only the interpreted entrypoint is known, not the behavior of the outer
+        // shell/batch shim. Execute the byte-checked plan, exactly as for a probe.
+        let mut child = spawn_isolated(
+            spec,
+            Arguments::Launch(&update_args),
+            cwd,
+            worktree,
+            &env,
+            Invocation::Probe,
+        )
+        .await?;
+        return collect(&mut child, deadline, cancel).await;
+    }
     let mut command = program.command(args)?;
     command
         .current_dir(cwd)

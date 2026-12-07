@@ -31,7 +31,7 @@ Artifact를 선언할 때 상태를 식별하는 데 쓸 fingerprint를 지정�
 
 실행 옵션과 표시용 메타데이터는 eval 정의 해시에서 제외되므로, 평가 기준을 바꾸지 않고 실행 설정을 조정할 수 있습니다.
 
-- Agent profile: `backend`, `model`, `reasoning`, `timeout_ms`, `max_tokens`, `max_tool_calls`, profile 이름, 환경 변수가 Run에서 고른 분기.
+- Agent profile: `backend`, `model`, `reasoning`, `timeout_ms`, `max_tokens`, `max_tool_calls`, profile 이름, 환경 변수가 Run에서 고른 분기. 다른 profile로 만든 결과도 재사용하지만 구분해서 기록합니다. 결과에는 Run이 요청한 profile과 결과를 만든 profile이 함께 남고, `verify` 요약에서 그런 결과의 수를 보여 줍니다(`2 produced by another profile`).
 - eval의 `title`, 주석, `mutex` 태그, Artifact의 `tags`, 실제 디스크 경로, toolset. (선언을 대상으로 하는 Artifact는 선언 fingerprint로 그 의미를 따라가므로, 그곳에서 eval의 평가 기준을 고치면 fingerprint가 바뀝니다.)
 
 재사용 키에는 실제 디스크 경로를 넣지 않습니다. 따라서 Artifact 이름과 종류, fingerprint, 평가 기준만 같으면 다른 워크트리나 복제본, 팀원의 개발 환경([팀 리뷰 저장소](../guides/team-and-ci.md) 연동 시), CI에서도 결과를 그대로 재사용합니다.

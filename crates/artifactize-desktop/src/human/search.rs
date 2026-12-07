@@ -19,14 +19,29 @@ use crate::{
 #[serde(rename_all = "camelCase")]
 pub struct ReviewTarget {
     pub run: RunKey,
+    /// The reviewed eval's node in the Run's graph.
     pub node: NodeKey,
+    /// The node of the Artifact that declares that eval, which Verify opens with it.
+    pub artifact: NodeKey,
 }
 
 impl From<artifactize_core::review::Target> for ReviewTarget {
     fn from(target: artifactize_core::review::Target) -> Self {
+        let artifact = match monitor::Target::from(&target.node) {
+            // An eval id is its Artifact's name, `/`, and the eval's own id.
+            monitor::Target::Eval(eval) => {
+                let (artifact, _) = eval
+                    .as_str()
+                    .split_once('/')
+                    .expect("an eval id names its Artifact");
+                crate::graph::node_id(&artifact.parse().expect("an eval id's Artifact is a name"))
+            }
+            _ => target.node.clone().into(),
+        };
         Self {
             run: target.run.into(),
             node: target.node.into(),
+            artifact,
         }
     }
 }

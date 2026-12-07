@@ -470,7 +470,18 @@ fn prepare(
     }
     invocation.context.output_dir = Some(command.directory().join("output"));
     invocation.context.tmp_dir = Some(command.directory().join("tmp"));
-    let input = serde_json::json!({"version": super::JSON_TOOL_INPUT_VERSION, "context": invocation.context, "args": {}}).to_string().into_bytes();
+    #[derive(serde::Serialize)]
+    struct SessionInput<'a, C> {
+        version: u32,
+        context: &'a C,
+        args: serde_json::Map<String, serde_json::Value>,
+    }
+    let input = serde_json::to_vec(&SessionInput {
+        version: super::JSON_TOOL_INPUT_VERSION,
+        context: &invocation.context,
+        args: serde_json::Map::new(),
+    })
+    .map_err(|error| error.to_string())?;
     Ok((command.into_process(), input))
 }
 

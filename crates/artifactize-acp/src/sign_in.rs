@@ -97,34 +97,48 @@ async fn cli(
         inventory,
         CancellationToken::new(),
     )
-    .await
-    .ok()
-    .flatten();
+    .await;
     if let Some(minimum) = &preset.minimum_version {
-        match &version {
-            Some(found) if semver::Version::parse(found).is_ok_and(|parsed| parsed >= *minimum) => {
-            }
-            found => {
-                let error = match found {
-                    Some(found) => format!(
-                        "{} {found} is too old; update `{}` to {minimum} or newer.",
-                        spec.name, spec.program
-                    ),
-                    None => format!(
-                        "Cannot read the {} CLI version; it needs {minimum} or newer.",
+        let detected = version.as_ref().map(|version| {
+            version.as_deref().and_then(|found| {
+                semver::Version::parse(found)
+                    .ok()
+                    .map(|parsed| (found, parsed))
+            })
+        });
+        let state = match detected {
+            Ok(Some((_, parsed))) if parsed >= *minimum => None,
+            Ok(Some((found, _))) => Some(State::TooOld {
+                error: format!(
+                    "{} {found} is too old; update `{}` to {minimum} or newer.",
+                    spec.name, spec.program
+                ),
+            }),
+            Ok(None) => Some(State::Failed {
+                error: format!(
+                    "Cannot read the {} CLI version; it needs {minimum} or newer.",
+                    spec.name
+                ),
+            }),
+            Err(error) => Some(State::Failed {
+                error: inventory
+                    .stream_with(spec.known_secrets())
+                    .redact_all(&format!(
+                        "Cannot read the {} CLI version: {error}",
                         spec.name
-                    ),
-                };
-                return Err(Box::new(Status {
-                    path: Some(path),
-                    version: version.clone(),
-                    required_version: Some(minimum.clone()),
-                    state: State::TooOld { error },
-                }));
-            }
+                    )),
+            }),
+        };
+        if let Some(state) = state {
+            return Err(Box::new(Status {
+                path: Some(path),
+                version: version.ok().flatten(),
+                required_version: Some(minimum.clone()),
+                state,
+            }));
         }
     }
-    Ok((path, version))
+    Ok((path, version.ok().flatten()))
 }
 
 async fn read_version(
@@ -164,23 +178,24 @@ pub async fn status(
 ) -> Status {
     let Ok(preset) = preset(agent) else {
         // A Registry or custom agent is signed in when its Chat answers.
-        return Status::of(probe_status(agent, acp, repo, inventory).await);
+        return Status::of(probe_status(agent, acp, repo, inventory).await.state);
+    };
+    let SignIn::Commands { status, .. } = preset.agent().sign_in else {
+        // The ACP probe already runs the version command before starting the agent.
+        // Use its answer for both fields instead of launching the version CLI twice.
+        let mut status = probe_status(agent, acp, repo, inventory).await;
+        status.required_version = preset.minimum_version.clone();
+        return status;
     };
     let (path, version) = match cli(preset, repo, inventory).await {
         Ok(found) => found,
         Err(status) => return *status,
     };
-    let state = match preset.agent().sign_in {
-        SignIn::Commands { status, .. } => command_status(preset, status, repo, inventory).await,
-        SignIn::Acp { .. } | SignIn::Terminal { .. } => {
-            probe_status(agent, acp, repo, inventory).await
-        }
-    };
     Status {
         path: Some(path),
         version,
         required_version: preset.minimum_version.clone(),
-        state,
+        state: command_status(preset, status, repo, inventory).await,
     }
 }
 
@@ -254,24 +269,56 @@ async fn probe_status(
     acp: &crate::State,
     repo: Option<&std::path::Path>,
     inventory: &Inventory,
-) -> State {
+) -> Status {
     let spec = match resolve_spec(agent, acp, repo) {
         Ok(spec) => spec,
-        Err(error) => return State::Failed { error },
+        Err(error) => return Status::of(State::Failed { error }),
     };
-    match probe_spec(&spec, repo, true, inventory).await {
-        AgentAvailability::Ready { .. } => State::SignedIn { account: None },
-        AgentAvailability::NotSetUp { .. } => State::SignedOut,
-        AgentAvailability::Missing { .. } => State::Missing,
-        AgentAvailability::TooOld { reason, .. } => State::TooOld { error: reason },
-        AgentAvailability::Failed { error, .. } => {
-            match Problem::classify_text(&spec.name, "", &error) {
+    status_of_probe(&spec.name, probe_spec(&spec, repo, true, inventory).await)
+}
+
+fn status_of_probe(name: &str, result: AgentAvailability) -> Status {
+    let (path, version, state) = match result {
+        AgentAvailability::Ready {
+            executable,
+            version,
+            ..
+        } => (Some(executable), version, State::SignedIn { account: None }),
+        AgentAvailability::NotSetUp {
+            executable,
+            version,
+            ..
+        } => (executable, version, State::SignedOut),
+        AgentAvailability::Missing { .. } => (None, None, State::Missing),
+        AgentAvailability::TooOld {
+            executable,
+            version,
+            reason,
+            ..
+        } => (
+            Some(executable),
+            Some(version),
+            State::TooOld { error: reason },
+        ),
+        AgentAvailability::Failed {
+            executable,
+            version,
+            error,
+        } => {
+            let state = match Problem::classify_text(name, "", &error) {
                 Some(Problem::Quota { .. }) => State::Quota { error },
                 Some(Problem::RateLimit { .. }) => State::RateLimited { error },
                 Some(Problem::SignedOut { .. }) => State::SignedOut,
                 _ => State::Failed { error },
-            }
+            };
+            (executable, version, state)
         }
+    };
+    Status {
+        path,
+        version,
+        required_version: None,
+        state,
     }
 }
 

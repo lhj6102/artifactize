@@ -3,7 +3,7 @@ use super::{Context, Worker};
 use crate::{
     process,
     store::{self, Receipts, RunView},
-    types::{FailureCode, RequestStatus, RunId},
+    types::{FailureCode, RunId},
 };
 use tokio_util::sync::CancellationToken;
 /// Bound only the internal handoff, not a verification's lifetime.
@@ -176,7 +176,14 @@ async fn execute_admitted(
     let changed = async || {
         changes.next_reconciled().await;
     };
-    execute_watched(id, run, receipts, until_cancelling(cancelling, changed)).await
+    execute_watched(
+        id,
+        run,
+        receipts,
+        until_cancelling(cancelling, changed),
+        None,
+    )
+    .await
 }
 
 /// Return once the Run's control asks for cancellation. A read that fails, such as one that
@@ -215,6 +222,9 @@ async fn execute_watched(
     run: store::Run,
     receipts: &Receipts,
     cancelled: impl std::future::Future<Output = ()>,
+    caller_env: Option<
+        std::sync::Arc<std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>>,
+    >,
 ) -> Result<(), String> {
     let cancellation = CancellationToken::new();
     if run
@@ -225,7 +235,8 @@ async fn execute_watched(
         cancellation.cancel();
     }
     tokio::pin!(cancelled);
-    let execution = crate::project::verify::execute(run, receipts, cancellation.clone());
+    let execution =
+        crate::project::verify::execute_in(run, receipts, cancellation.clone(), caller_env, None);
     tokio::pin!(execution);
     let result = tokio::select! {
         result = &mut execution => result,
@@ -291,33 +302,15 @@ pub(super) async fn recover_in(
     receipts
         .retire_worker(&view.run.id, FailureCode::OwnerDied)
         .await?;
-    let mut run = view.run.clone();
-    run.state = store::RunState::Error {
-        at: crate::broker::now(),
-        error: Some("Run worker died; interrupted work is not replayed.".into()),
-    };
-    if let Some(control) = &mut run.control {
-        control.failure_code = Some(FailureCode::OwnerDied);
-    }
-    let requests: Vec<_> = view
-        .requests
-        .iter()
-        .map(|view| {
-            let mut request = store::Request::clone(view);
-            if !matches!(
-                request.status(),
-                RequestStatus::Green | RequestStatus::Red | RequestStatus::Error
-            ) {
-                request.state = store::RequestState::failed(
-                    "Run worker died.".into(),
-                    Some(FailureCode::OwnerDied),
-                    crate::broker::now(),
-                );
-            }
-            request
-        })
-        .collect();
-    receipts.finish(&run, &requests).await
+    // Re-read under the write transaction: a second recovery may have settled
+    // the Run, and a Human may have submitted a result since the snapshot.
+    fail(
+        receipts,
+        &view.run.id,
+        FailureCode::OwnerDied,
+        "Run worker died; interrupted work is not replayed.".into(),
+    )
+    .await
 }
 
 #[cfg(test)]

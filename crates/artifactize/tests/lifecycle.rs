@@ -19,6 +19,9 @@ mod owned_run;
 fn cli(repo: &Path, state: &Path, args: &[&str], json_output: bool) -> String {
     let mut command = Command::new(support::os::cli());
     command
+        .env("ARTIFACTIZE_REMOTE", "off")
+        .env_remove("ARTIFACTIZE_REMOTE_TOKEN")
+        .env_remove("ARTIFACTIZE_REMOTE_SHARE")
         .arg("--repo")
         .arg(repo)
         .arg("--state-dir")
@@ -37,8 +40,9 @@ fn cli(repo: &Path, state: &Path, args: &[&str], json_output: bool) -> String {
 }
 
 async fn verify(repo: &Path, state: &Path) -> store::RunView {
-    let context =
-        artifactize_core::runs::Context::new(repo, Some(state), &support::os::cli()).unwrap();
+    let context = artifactize_core::runs::Context::new(repo, Some(state), &support::os::cli())
+        .unwrap()
+        .without_remote();
     let started =
         artifactize_core::runs::start(&context, &Selection::All, &VerifyOptions::default(), None)
             .await

@@ -96,7 +96,7 @@
 
 <div class="find" {@attach room}>
   <span class="field"><Icon name="find" /><input
-    class="query"
+    class="query bare-field"
     type="search"
     spellcheck="false"
     autocomplete="off"
@@ -163,9 +163,12 @@
     border: 1px solid var(--line-input);
     border-radius: var(--radius-control);
     background: var(--surface-input);
+    color: var(--ink-2);
+  }
+  .field:focus-within {
+    box-shadow: inset 0 0 0 1px var(--current-mark);
     outline: 2px solid var(--focus);
     outline-offset: 2px;
-    color: var(--ink-2);
   }
   .query {
     flex: 1;
@@ -178,6 +181,9 @@
     background: none;
     font: var(--text-small) var(--mono);
     color: var(--ink);
+  }
+  .query:focus-visible {
+    outline: none;
   }
   .drop {
     position: absolute;

@@ -53,12 +53,49 @@ fn file_digest(file: &mut File) -> io::Result<DigestBytes> {
     Ok(digest)
 }
 
+/// Hash the exact sequential bytes an inspector sees, then consume any remaining bytes.
+fn inspect_digest<T>(
+    source: impl Read,
+    limit: u64,
+    inspect: impl FnOnce(&mut dyn Read) -> io::Result<T>,
+) -> io::Result<(DigestBytes, T)> {
+    struct Observed<R> {
+        source: io::Take<R>,
+        hash: Sha256,
+    }
+    impl<R: Read> Read for Observed<R> {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let n = self.source.read(buffer)?;
+            self.hash.update(&buffer[..n]);
+            Ok(n)
+        }
+    }
+    let mut stream = Observed {
+        source: source.take(limit.saturating_add(1)),
+        hash: Sha256::new(),
+    };
+    let observed = inspect(&mut stream)?;
+    let mut buffer = [0; COPY_BUFFER];
+    while stream.read(&mut buffer)? != 0 {}
+    if stream.source.limit() == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "executable inspection exceeds its byte limit",
+        ));
+    }
+    Ok((stream.hash.finalize().into(), observed))
+}
+
 /// Snapshot of a selected executable's handle and byte digest. Only [`Launch`] can use
 /// this snapshot to spawn; ordinary commands do not carry it.
 pub struct Executable {
     path: PathBuf,
     file: File,
     digest: DigestBytes,
+    #[cfg(target_os = "linux")]
+    bound_interpreters: os::BoundInterpreters,
+    #[cfg(target_os = "macos")]
+    staged: Option<os::StagedImage>,
 }
 
 impl Executable {
@@ -72,22 +109,85 @@ impl Executable {
     /// named by the resolved absolute path. Hash the inspected handle, not the reopened
     /// file used for the identity check.
     pub fn from_file(path: &Path, file: File) -> io::Result<Self> {
+        Self::check_handle(path, &file)?;
+        Self::snapshot(path, file)
+    }
+
+    /// Inspect and hash a bounded image in one forward pass. The observer receives only
+    /// the same bytes as SHA-256, and cannot seek or reopen the source through this reader.
+    pub fn inspect<T>(
+        path: &Path,
+        mut file: File,
+        limit: u64,
+        inspect: impl FnOnce(&mut dyn Read) -> io::Result<T>,
+    ) -> io::Result<(Self, T)> {
+        Self::check_handle(path, &file)?;
+        file.seek(SeekFrom::Start(0))?;
+        let (digest, observed) = inspect_digest(&mut file, limit, inspect)?;
+        file.seek(SeekFrom::Start(0))?;
+        #[cfg(target_os = "linux")]
+        let bound_interpreters = os::capture_interpreters(&mut file);
+        Ok((
+            Self {
+                path: path.to_owned(),
+                file,
+                digest,
+                #[cfg(target_os = "linux")]
+                bound_interpreters,
+                #[cfg(target_os = "macos")]
+                staged: None,
+            },
+            observed,
+        ))
+    }
+
+    /// Copy once into the private Darwin stage, then inspect and hash that very copy.
+    /// A subsequent native launch consumes the bound stage instead of copying it again.
+    #[cfg(target_os = "macos")]
+    pub fn inspect_for_spawn<T>(
+        path: &Path,
+        mut file: File,
+        limit: u64,
+        inspect: impl FnOnce(&mut dyn Read) -> io::Result<T>,
+    ) -> io::Result<(Self, T)> {
+        Self::check_handle(path, &file)?;
+        file.seek(SeekFrom::Start(0))?;
+        let mut staged = os::StagedImage::copy((&mut file).take(limit.saturating_add(1)))?;
+        let (digest, observed) = staged.inspect(limit, inspect)?;
+        Ok((
+            Self {
+                path: path.to_owned(),
+                file,
+                digest,
+                staged: Some(staged),
+            },
+            observed,
+        ))
+    }
+
+    fn check_handle(path: &Path, file: &File) -> io::Result<()> {
         require_absolute(path)?;
-        if !file.metadata()?.is_file() || !same_file(&file, path)? {
+        if !file.metadata()?.is_file() || !same_file(file, path)? {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "executable handle does not match the resolved file",
             ));
         }
-        Self::snapshot(path, file)
+        Ok(())
     }
 
     fn snapshot(path: &Path, mut file: File) -> io::Result<Self> {
         let digest = file_digest(&mut file)?;
+        #[cfg(target_os = "linux")]
+        let bound_interpreters = os::capture_interpreters(&mut file);
         Ok(Self {
             path: path.to_owned(),
             file,
             digest,
+            #[cfg(target_os = "linux")]
+            bound_interpreters,
+            #[cfg(target_os = "macos")]
+            staged: None,
         })
     }
 

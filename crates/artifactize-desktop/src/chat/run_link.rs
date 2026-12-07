@@ -46,26 +46,35 @@ pub(super) fn runs(block: &Block) -> Vec<RunId> {
             .iter()
             .filter_map(|link| linked(&link.uri))
             .for_each(add),
-        // A direct turn keeps the result's text as its output, the plugin relay as its content.
         Block::Tool {
             plugin_name,
             tool_name,
             result,
             content,
             ..
-        } if verify_tool(plugin_name.as_deref(), tool_name.as_deref()).is_some() => {
-            let texts = content.iter().filter_map(|item| match item {
-                client::ToolContent::Content {
-                    content: client::ContentBlock::Text { text, .. },
-                } => Some(text.as_str()),
-                _ => None,
-            });
-            for text in result
-                .iter()
-                .map(|result| result.output.as_str())
-                .chain(texts)
-            {
-                add_result_runs(text, &mut add);
+        } => {
+            // A structured resource link names itself. Only an attributed Verify tool
+            // may supply a Run by its JSON output, which doesn't carry typed identity.
+            let attributed = verify_tool(plugin_name.as_deref(), tool_name.as_deref()).is_some();
+            if attributed && let Some(result) = result {
+                add_result_runs(&result.output, &mut add);
+            }
+            for item in content {
+                match item {
+                    client::ToolContent::Content {
+                        content: client::ContentBlock::ResourceLink(link),
+                    } => {
+                        if let Some(run) = linked(&link.uri) {
+                            add(run);
+                        }
+                    }
+                    client::ToolContent::Content {
+                        content: client::ContentBlock::Text { text, .. },
+                    } if attributed => {
+                        add_result_runs(text, &mut add);
+                    }
+                    _ => {}
+                }
             }
         }
         _ => {}
@@ -198,6 +207,22 @@ mod tests {
             },
         });
         assert_eq!(runs(&relayed), [run("run-relayed")]);
+    }
+
+    #[test]
+    fn a_typed_tool_link_names_its_run_independently_of_the_adapter_title() {
+        let mut call = tool_result(None, "verify", "");
+        let Block::Tool { title, content, .. } = &mut call else {
+            unreachable!()
+        };
+        *title = Some("Artifactize · verify".into());
+        content.push(client::ToolContent::Content {
+            content: client::ContentBlock::ResourceLink(Link {
+                uri: "artifactize:run/run-typed-link".into(),
+                label: None,
+            }),
+        });
+        assert_eq!(runs(&call), [run("run-typed-link")]);
     }
 
     fn tool(output: &str) -> Block {

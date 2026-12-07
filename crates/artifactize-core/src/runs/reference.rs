@@ -20,7 +20,11 @@ pub struct Reference {
 /// Read the Run `id` of the state directory `state`, whichever surface started it (LIB-RUN-
 /// REFERENCE). It reads a snapshot and changes nothing.
 pub async fn reference(state: &Path, id: &RunId) -> Result<Reference, String> {
-    let view = store::read_run_snapshot(state, id.as_str()).await?;
+    Ok(of(&store::read_run_snapshot(state, id.as_str()).await?))
+}
+
+/// The reference a saved Run's view shows.
+pub(super) fn of(view: &store::RunView) -> Reference {
     let mut reference = Reference {
         run: view.run.id.clone(),
         state: super::observe::state(&view.run, &view.requests),
@@ -36,5 +40,5 @@ pub async fn reference(state: &Path, id: &RunId) -> Result<Reference, String> {
             _ => {}
         }
     }
-    Ok(reference)
+    reference
 }

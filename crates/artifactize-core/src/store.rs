@@ -1,4 +1,7 @@
-//! The state database and storage maintenance.
+//! The state database and storage maintenance: the Verify state directory, Runs and their
+//! requests, and Human review records. `artifactize-core` with `artifactize-tools` is the
+//! `artifactize-engine` package (project-specs/verify-engine/engine.md), so this module is the
+//! engine's own state store (VE-ENGINE-OWNS), not a crate apart from it.
 
 use std::path::{Path, PathBuf};
 
@@ -20,6 +23,7 @@ mod runs;
 mod snapshots;
 mod touched;
 mod unreadable;
+pub(crate) mod usage_cache;
 mod validation;
 pub use unreadable::{Unreadable, read_unreadable};
 mod lifecycle;
@@ -184,13 +188,19 @@ pub fn state_dir(explicit: Option<&Path>) -> Result<PathBuf, String> {
 /// records and indexes requests in Review order. Versions from schema 6 upgrade additively.
 pub const STATE_SCHEMA_VERSION: u32 = 15;
 
+/// Verify's explicit state root overrides the platform defaults.
+const STATE_HOME_OVERRIDE: &str = "ARTIFACTIZE_STATE_HOME";
+
 #[derive(Debug, thiserror::Error)]
 #[error("cannot resolve state home: set {}", state_home_variables())]
 pub struct StateHomeError;
 
 /// The variables `state_home` reads, in order, for the error that names them.
 fn state_home_variables() -> String {
-    let names: Vec<_> = platform::state_home_variables().collect();
+    let names: Vec<_> = std::iter::once(STATE_HOME_OVERRIDE)
+        .chain(platform::STATE_VARIABLES.iter().copied())
+        .chain(platform::HOME_VARIABLES.iter().copied())
+        .collect();
     let (last, rest) = names.split_last().expect("constant names");
     format!("{}, or {last}", rest.join(", "))
 }
@@ -198,8 +208,38 @@ fn state_home_variables() -> String {
 /// Resolve the default state home without creating directories; empty variables are ignored.
 /// The platform's state variables come after `ARTIFACTIZE_STATE_HOME` and before the home.
 pub fn state_home() -> Result<PathBuf, StateHomeError> {
-    platform::state_directory().ok_or(StateHomeError)
+    let value = |key| platform::environment::var(key).map(PathBuf::from);
+    resolve_state_directory(
+        value(STATE_HOME_OVERRIDE),
+        platform::STATE_VARIABLES
+            .iter()
+            .find_map(|name| value(name).filter(|path| !path.as_os_str().is_empty())),
+        platform::home_directory(),
+    )
+    .ok_or(StateHomeError)
 }
+
+fn resolve_state_directory(
+    artifactize: Option<PathBuf>,
+    state: Option<PathBuf>,
+    home: Option<PathBuf>,
+) -> Option<PathBuf> {
+    artifactize
+        .filter(|path| !path.as_os_str().is_empty())
+        .or_else(|| {
+            state
+                .filter(|path| !path.as_os_str().is_empty())
+                .map(|path| path.join("artifactize"))
+        })
+        .or_else(|| {
+            home.filter(|path| !path.as_os_str().is_empty())
+                .map(|path| path.join(".local/state/artifactize"))
+        })
+}
+
+#[cfg(test)]
+#[path = "store/tests/state_directory.rs"]
+mod state_directory_tests;
 
 #[cfg(test)]
 #[path = "store/tests/file.rs"]

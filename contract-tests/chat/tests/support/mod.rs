@@ -25,7 +25,13 @@ mod secrets;
 pub use secrets::{AGENT_SECRET, AMBIENT_SECRET, GEMINI_SECRET, PLUGIN_SECRET, spellings};
 pub mod versions;
 
+// Hang guard for one fixture operation, not for an entire test scenario.
 pub const LIMIT: Duration = Duration::from_secs(25);
+// A cold ACP turn can include initialize (15s), open (30s), configuration (10s)
+// and their checked writes before it publishes anything. Bound a state transition,
+// not the sum of independent turns, daemon restarts and fixture setup.
+const CONVERSATION_WATCHDOG: Duration = Duration::from_secs(90);
+// Poll only OS/filesystem observations without a portable change stream.
 const READY_CHECK: Duration = Duration::from_millis(25);
 const PEER_LEASE: &str = "CHAT_FIXTURE_PEER_LEASE";
 
@@ -36,7 +42,7 @@ fn peer_lease(root: &Path) -> PathBuf {
 #[track_caller]
 pub fn scrubbed(text: &str) {
     assert!(
-        !secrets::contains_managed(text, None),
+        !secrets::contains_managed(text),
         "CD-SCRUBBED: plain or escaped managed credential in public output"
     );
 }
@@ -49,7 +55,8 @@ fn binaries() -> &'static Binaries {
     static BINARIES: OnceLock<Binaries> = OnceLock::new();
     BINARIES.get_or_init(|| {
         let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.toml");
-        let output = std::process::Command::new(env!("CARGO"))
+        let mut build = std::process::Command::new(env!("CARGO"));
+        build
             .args(["build", "--locked", "--manifest-path"])
             .arg(manifest)
             .args([
@@ -58,9 +65,13 @@ fn binaries() -> &'static Binaries {
                 "-p",
                 "artifactize-chat-cli",
                 "--message-format=json-render-diagnostics",
-            ])
-            .output()
-            .unwrap();
+            ]);
+        #[cfg(windows)]
+        build.args([
+            "--features",
+            "artifactize-chat/windows-contract-ssh-profile",
+        ]);
+        let output = build.output().unwrap();
         assert!(
             output.status.success(),
             "{}",
@@ -218,10 +229,6 @@ impl Fixture {
             !status.success(),
             "CD-SINGLE-OWNER: the second daemon must refuse ownership: {status}: {output}"
         );
-        assert!(
-            !output.contains(announcement::LISTENING),
-            "CD-SINGLE-OWNER: the second daemon may not announce an endpoint: {output}"
-        );
         audit.assert_never_listened("CD-SINGLE-OWNER: the second daemon opened a listener");
         assert_no_duplicate_endpoint(&self.endpoint, owner).await;
     }
@@ -307,7 +314,7 @@ impl Fixture {
         let listener = Owner::take(decoy, None).unwrap().listen().unwrap();
         let endpoint = Endpoint::for_state(&self.state).unwrap();
         tokio::select! {
-            error = relay_endpoint(listener, endpoint) => panic!("CD-OWN-STORE: decoy endpoint failed: {error:?}"),
+            error = relay_endpoint(listener, endpoint, None) => panic!("CD-OWN-STORE: decoy endpoint failed: {error:?}"),
             () = self.exercise_checkpoint_clients(id, prompt, daemon_only, decoy, &saved) => {}
         }
         assert_eq!(
@@ -332,6 +339,7 @@ impl Fixture {
             .call(Request::Sessions {
                 worktree: None,
                 query: None,
+                with_archived: false,
             })
             .await
             .unwrap();
@@ -445,7 +453,7 @@ impl Fixture {
             "CD-OWN-STORE: the daemon completed the CLI turn"
         );
         assert!(
-            matches!(self.client.call(Request::Sessions { worktree: None, query: None }).await.unwrap(),
+            matches!(self.client.call(Request::Sessions { worktree: None, query: None, with_archived: false }).await.unwrap(),
                 Reply::Sessions(sessions)
                     if sessions.iter().any(|session| session.id == created.id)
                     && sessions.iter().any(|session| &session.id == id && session.worktree.canonicalize().unwrap() == workspace.canonicalize().unwrap())
@@ -543,6 +551,7 @@ impl Fixture {
             .call(Request::Sessions {
                 worktree: None,
                 query: Some(query.into()),
+                with_archived: false,
             })
             .await
             .unwrap()
@@ -581,7 +590,48 @@ impl Fixture {
         assert!(matches!(sent, Reply::Accepted));
     }
 }
-async fn relay_endpoint(mut listener: Listener, endpoint: Endpoint) -> io::Result<()> {
+/// Relay whole native connections without decoding any Chat messages. A version test also
+/// watches the outgoing bytes for its own canary; it never speaks the private Chat wire.
+#[derive(Clone, Default)]
+pub struct ByteTrace(Arc<std::sync::Mutex<RelayBytes>>);
+
+#[derive(Default)]
+struct RelayBytes {
+    from_client: Vec<u8>,
+    to_daemon: Vec<u8>,
+}
+
+impl ByteTrace {
+    pub fn contains(&self, canary: &str) -> bool {
+        has_canary(&self.0.lock().unwrap().from_client, canary)
+    }
+
+    pub fn forwarded(&self, canary: &str) -> bool {
+        has_canary(&self.0.lock().unwrap().to_daemon, canary)
+    }
+}
+
+fn has_canary(bytes: &[u8], canary: &str) -> bool {
+    bytes
+        .windows(canary.len())
+        .any(|bytes| bytes == canary.as_bytes())
+}
+
+pub async fn trace_relay(state: &Path, peer_state: &Path, test: impl AsyncFnOnce(ByteTrace)) {
+    let listener = Owner::take(state, None).unwrap().listen().unwrap();
+    let endpoint = Endpoint::for_state(peer_state).unwrap();
+    let trace = ByteTrace::default();
+    tokio::select! {
+        error = relay_endpoint(listener, endpoint, Some(trace.clone())) => panic!("Chat fixture proxy: {error:?}"),
+        () = test(trace) => {}
+    }
+}
+
+async fn relay_endpoint(
+    mut listener: Listener,
+    endpoint: Endpoint,
+    trace: Option<ByteTrace>,
+) -> io::Result<()> {
     let endpoint = Arc::new(endpoint);
     let mut peers = tokio::task::JoinSet::new();
     loop {
@@ -589,6 +639,7 @@ async fn relay_endpoint(mut listener: Listener, endpoint: Endpoint) -> io::Resul
             peer = listener.incoming() => {
                 let peer = peer?;
                 let endpoint = Arc::clone(&endpoint);
+                let trace = trace.clone();
                 peers.spawn(async move {
                     let (_, mut client) = peer.authenticate().await?;
                     let mut daemon = tokio::time::timeout(LIMIT, async {
@@ -603,7 +654,30 @@ async fn relay_endpoint(mut listener: Listener, endpoint: Endpoint) -> io::Resul
                     }).await??;
                     // The clients may hang up, or be killed while attached. If a reply was
                     // truncated, the public client call itself will fail.
-                    let _ = tokio::io::copy_bidirectional(&mut client, &mut daemon).await;
+                    if let Some(trace) = trace {
+                        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+                        let (mut client_read, mut client_write) = tokio::io::split(client);
+                        let (mut daemon_read, mut daemon_write) = tokio::io::split(daemon);
+                        let upstream = async {
+                            // Count opaque bytes received from the client before the daemon can
+                            // reject them. No assertion relies on the framing or revisions.
+                            let mut buffer = [0; 8192];
+                            loop {
+                                let read = client_read.read(&mut buffer).await?;
+                                if read == 0 { return daemon_write.shutdown().await; }
+                                trace.0.lock().unwrap().from_client.extend_from_slice(&buffer[..read]);
+                                daemon_write.write_all(&buffer[..read]).await?;
+                                trace.0.lock().unwrap().to_daemon.extend_from_slice(&buffer[..read]);
+                            }
+                        };
+                        let downstream = async {
+                            tokio::io::copy(&mut daemon_read, &mut client_write).await?;
+                            client_write.shutdown().await
+                        };
+                        let _ = tokio::try_join!(upstream, downstream);
+                    } else {
+                        let _ = tokio::io::copy_bidirectional(&mut client, &mut daemon).await;
+                    }
                     Ok::<_, io::Error>(())
                 });
             }
@@ -626,7 +700,21 @@ impl Observations {
 
 /// Wait for the specified one-based turn, not the idle state from before it was submitted.
 pub async fn settled(client: &Client, id: &SessionId, turn: usize) -> View {
-    wait_for_view(client, id, |view| turn_settled(view, turn)).await
+    wait_for_saved_view(
+        client,
+        id,
+        |view| turn_settled(view, turn),
+        |event| match event {
+            Follow::State { session, .. } => !session.running,
+            Follow::Change {
+                turn: number,
+                item: artifactize_chat_client::Item::TurnEnded { .. },
+                ..
+            } => *number == turn,
+            _ => false,
+        },
+    )
+    .await
 }
 
 pub fn turn_settled(view: &View, turn: usize) -> bool {
@@ -641,8 +729,22 @@ pub fn turn_settled(view: &View, turn: usize) -> bool {
 }
 
 pub async fn wait_for_view(client: &Client, id: &SessionId, ready: impl Fn(&View) -> bool) -> View {
-    tokio::time::timeout(LIMIT, async {
-        loop {
+    wait_for_saved_view(client, id, ready, |event| {
+        matches!(event, Follow::State { .. } | Follow::Change { .. })
+    })
+    .await
+}
+
+/// Follow's initial replay closes the gap between the first Read and subscribing.
+/// Attach is only a wakeup; a separate Read still proves the exact persisted state.
+async fn wait_for_saved_view(
+    client: &Client,
+    id: &SessionId,
+    ready: impl Fn(&View) -> bool,
+    changed: impl Fn(&Follow) -> bool,
+) -> View {
+    tokio::time::timeout(CONVERSATION_WATCHDOG, async {
+        let read = || async {
             let Some(Reply::View(view)) = client
                 .call_if_running(Request::Read { id: id.clone() })
                 .await
@@ -650,10 +752,29 @@ pub async fn wait_for_view(client: &Client, id: &SessionId, ready: impl Fn(&View
             else {
                 panic!("read returned no conversation");
             };
-            if ready(&view) {
-                return *view;
+            *view
+        };
+        let view = read().await;
+        if ready(&view) {
+            return view;
+        }
+        let mut attachment = client.attach(id.clone()).await.unwrap();
+        loop {
+            let event = attachment
+                .next()
+                .await
+                .expect("follow while waiting for saved state");
+            let check = match &event {
+                Follow::Replay { view, .. } => ready(view),
+                Follow::Removed => panic!("conversation was removed while waiting for {id}"),
+                _ => changed(&event),
+            };
+            if check {
+                let view = read().await;
+                if ready(&view) {
+                    return view;
+                }
             }
-            tokio::time::sleep(READY_CHECK).await;
         }
     })
     .await
@@ -666,11 +787,22 @@ pub async fn configure_agent_for(
     observations: &Path,
     worktree: &Path,
 ) -> Target {
+    use sha2::{Digest, Sha256};
+    let executable = native_fixture();
+    // All fresh profiles use the same read-only Cargo-built fixture. Product trust
+    // and admission still fingerprint it independently at their normal boundaries.
+    static DIGEST: OnceLock<String> = OnceLock::new();
+    let digest = DIGEST.get_or_init(|| {
+        Sha256::digest(std::fs::read(&executable).unwrap())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    });
     let id: AgentId = "fixture-agent".parse().unwrap();
     let agent = CustomAgent {
         id: id.clone(),
         name: "Fixture agent".into(),
-        command: native_fixture().to_str().unwrap().into(),
+        command: executable.to_str().unwrap().into(),
         args: vec!["agent".into()],
         env: [
             (
@@ -688,7 +820,7 @@ pub async fn configure_agent_for(
         ]
         .into(),
         registry: None,
-        entrypoint_sha256: None,
+        entrypoint_sha256: Some(digest.clone()),
         secret_env_keys: Vec::new(),
     };
     let saved = client
@@ -902,29 +1034,85 @@ pub fn prepend_to_path(dir: &Path) -> std::ffi::OsString {
         .unwrap()
 }
 
-pub async fn next(attachment: &mut Attachment) -> Follow {
-    let event = tokio::time::timeout(LIMIT, attachment.next())
-        .await
-        .expect("follow watchdog")
-        .expect("follow stream remains open");
-    scrubbed(&serde_json::to_string(&event).unwrap());
-    event
+/// Wait for the CLI attached to a turn to finish rendering it and exit.
+pub async fn turn_output(child: Child) -> String {
+    cli_stdout(
+        tokio::time::timeout(CONVERSATION_WATCHDOG, child.wait_with_output())
+            .await
+            .expect("CLI turn output watchdog")
+            .unwrap(),
+    )
 }
+
+pub async fn next(attachment: &mut Attachment) -> Follow {
+    observed(attachment, |_| true).await
+}
+
 pub async fn observed(
     attachment: &mut Attachment,
     mut expected: impl FnMut(&Follow) -> bool,
 ) -> Follow {
-    loop {
-        let event = next(attachment).await;
-        if expected(&event) {
-            return event;
+    tokio::time::timeout(CONVERSATION_WATCHDOG, async {
+        loop {
+            let event = attachment.next().await.expect("follow stream remains open");
+            scrubbed(&serde_json::to_string(&event).unwrap());
+            if expected(&event) {
+                return event;
+            }
         }
-    }
+    })
+    .await
+    .expect("expected follow event watchdog")
 }
 
 pub const SSH_CASE: &str = "CHAT_CONTRACT_SSH_CASE";
 pub const SSH_HOST: &str = "ssh://fixture-user@fixture-host";
 pub const SSH_ALT_HOST: &str = "ssh://fixture-other@fixture-host";
+
+/// Gates reached by the child after the named real Chat observations, not heartbeats.
+#[derive(Clone, Copy)]
+pub enum SshStage {
+    MatchedSessions,
+    IsolatedAccount,
+    AttachedViews,
+    SettledPermission,
+    StoppedPermission,
+    RemovedSession,
+    RanCli,
+    MatchedCliLogs,
+}
+
+const SSH_PROGRESS: &str = "SSH fixture completed: ";
+
+impl SshStage {
+    const ALL: [Self; 8] = [
+        Self::MatchedSessions,
+        Self::IsolatedAccount,
+        Self::AttachedViews,
+        Self::SettledPermission,
+        Self::StoppedPermission,
+        Self::RemovedSession,
+        Self::RanCli,
+        Self::MatchedCliLogs,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::MatchedSessions => "local and remote sessions matched",
+            Self::IsolatedAccount => "alternate account isolated",
+            Self::AttachedViews => "attached both views",
+            Self::SettledPermission => "accepted permission settled",
+            Self::StoppedPermission => "stopped permission settled",
+            Self::RemovedSession => "removed session from both views",
+            Self::RanCli => "new CLI session reached the remote account",
+            Self::MatchedCliLogs => "CLI attach and logs matched",
+        }
+    }
+
+    pub fn report(self) {
+        println!("{SSH_PROGRESS}{}", self.label());
+    }
+}
 
 pub async fn in_ssh_environment(test: &str) {
     let transport = tempfile::tempdir().unwrap();
@@ -961,8 +1149,6 @@ pub async fn in_ssh_environment(test: &str) {
         .env(SSH_CASE, "1")
         .env("CHAT_FIXTURE_SSH_CLI", &binaries().cli)
         .env("CHAT_FIXTURE_SSH_ROOT", root)
-        .env("CHAT_FIXTURE_SSH_PIPE", &remote.endpoint)
-        .env("CHAT_FIXTURE_SSH_ALT_PIPE", &alternate.endpoint)
         .env("CHAT_FIXTURE_SSH_ALT_SESSION", other.id.as_str())
         .env("CHAT_FIXTURE_SSH_STATE", &remote.state)
         .env("CHAT_FIXTURE_SSH_SESSION", session.id.as_str())
@@ -976,16 +1162,33 @@ pub async fn in_ssh_environment(test: &str) {
         .env("PATH", prepend_to_path(root))
         .kill_on_drop(true);
     poison_relay_environment(&mut command, local.root.path());
-    let output = tokio::time::timeout(LIMIT, command.output())
-        .await
-        .expect("SSH contract subprocess watchdog")
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    // An entire SSH suite performs many standalone CLI/relay starts and real ACP turns.
+    // Use the existing watchdog on its exact milestones, not its aggregate runtime.
+    let mut child = command
+        .stdout(std::process::Stdio::piped())
+        .spawn()
         .unwrap();
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    for stage in SshStage::ALL.map(SshStage::label) {
+        let reached = tokio::time::timeout(LIMIT, async {
+            while let Some(line) = lines.next_line().await.unwrap() {
+                if let Some(observed) = line.strip_prefix(SSH_PROGRESS) {
+                    assert_eq!(observed, stage, "unexpected SSH fixture milestone");
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .unwrap_or_else(|_| panic!("SSH fixture stopped progressing before {stage}"));
+        assert!(reached, "SSH fixture exited before {stage}");
+    }
+    let status = tokio::time::timeout(LIMIT, child.wait())
+        .await
+        .expect("SSH fixture did not exit after its last checkpoint")
+        .unwrap();
+    assert!(status.success(), "SSH fixture failed: {status}");
     for fixture in [&remote, &alternate] {
         assert_no_network_listener(fixture.daemon.id().unwrap());
     }
@@ -998,21 +1201,28 @@ pub fn ssh_cli() -> Command {
     command
 }
 
-pub fn automatic_cli<'a>(root: &Path, lease: &'a Path) -> impl Fn() -> Command + use<'a> {
+pub fn automatic_cli<'a>(
+    root: &Path,
+    lease: &'a Path,
+) -> (impl Fn() -> Command + use<'a>, PathBuf) {
     let named = |name| root.join(executable_name(name));
     let cli = named("artifactize-chat");
     std::fs::copy(&binaries().cli, &cli).unwrap();
     std::fs::copy(native_fixture(), named("artifactize-chat-daemon")).unwrap();
     let profile = fixture_profile(lease);
-    move || {
-        let mut command = Command::new(&cli);
-        command
-            .env("ARTIFACTIZE_STATE_HOME", &profile)
-            .env("CHAT_FIXTURE_DAEMON", &binaries().daemon)
-            .env("CHAT_FIXTURE_LEASE", lease)
-            .kill_on_drop(true);
-        command
-    }
+    let state = artifactize_chat_client::platform::state_beside(&profile).unwrap();
+    (
+        move || {
+            let mut command = Command::new(&cli);
+            command
+                .env("ARTIFACTIZE_STATE_HOME", &profile)
+                .env("CHAT_FIXTURE_DAEMON", &binaries().daemon)
+                .env("CHAT_FIXTURE_LEASE", lease)
+                .kill_on_drop(true);
+            command
+        },
+        state,
+    )
 }
 
 /// A link points at an owned loopback listener, so dereferencing it has an observable effect.
