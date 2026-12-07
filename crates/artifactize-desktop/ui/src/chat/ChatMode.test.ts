@@ -1737,8 +1737,10 @@ it("renders rich ACP blocks, discloses persistence for any selected option, and 
   expect(log.getByText("Thought")).toBeTruthy();
   expect(log.getByText("Read failing test")).toBeTruthy();
   expect(log.getByText("Saved model fell back to default.")).toBeTruthy();
-  // The card shows the tool call it is about, with its diff.
+  // The card shows the tool call's kind and summary, along with its diff.
   const card = log.getByRole("region", { name: "Permission request: Run cargo test" });
+  expect(within(card).getByText("Command ·", { exact: true })).toBeTruthy();
+  expect(within(card).getByText("cargo test -p app")).toBeTruthy();
   expect(within(card).getByLabelText("Diff for src/app.rs").textContent).toContain("new line");
   // Only the always option may be saved in the agent's settings, even when an older daemon
   // flags the once option too.
@@ -2207,6 +2209,8 @@ it("a settled permission card folds to one line, its title and how it was settle
   expect(details.open).toBe(false);
   await fireEvent.click(line);
   expect(details.open).toBe(true);
+  expect(within(card).getByText("Edit ·", { exact: true })).toBeTruthy();
+  expect(within(card).getByText("edit src/app.rs", { exact: true })).toBeTruthy();
   expect(within(card).getByLabelText("Diff for src/app.rs").textContent).toContain("new line");
 });
 
