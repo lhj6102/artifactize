@@ -356,7 +356,7 @@ export class SettingsState {
       await this.checkAgain(info.id);
       if (this.info?.id === info.id) this.notice = `${info.name} installed version: ${version}.`;
     } catch (failure) {
-      await this.readStatus(info.id);
+      await this.readStatus(info.id, true);
       if (this.info?.id === info.id) this.error = message(failure);
     } finally {
       this.updatingAgent = null;
@@ -398,7 +398,7 @@ export class SettingsState {
     }
     // When sign-in was stopped, show the freshly checked status before refreshing the
     // separate model catalogue. Neither probe needs to compete with the other for startup.
-    if (this.error !== null) await this.readStatus(info.id);
+    if (this.error !== null) await this.readStatus(info.id, true);
     void this.probe(info.id, true);
   }
 

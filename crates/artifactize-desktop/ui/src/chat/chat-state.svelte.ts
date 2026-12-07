@@ -374,7 +374,10 @@ export class ChatModeState {
     }
     try {
       const listing = await this.#withDiscoverySlot(() => call(this.ipc.chatAgentSessions(worktree)));
-      this.agentSessions.set(worktree, { ...listing, sessions: listing.sessions.filter((item) => !imported.has(item.id)) });
+      this.agentSessions.set(
+        worktree,
+        listing ? { ...listing, sessions: listing.sessions.filter((item) => !imported.has(item.id)) } : listing,
+      );
     } catch (failure) {
       this.agentSessions.set(worktree, { error: message(failure) });
     } finally {
