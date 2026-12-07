@@ -92,6 +92,8 @@ pub struct Executable {
     path: PathBuf,
     file: File,
     digest: DigestBytes,
+    #[cfg(target_os = "linux")]
+    bound_interpreters: os::BoundInterpreters,
     #[cfg(target_os = "macos")]
     staged: Option<os::StagedImage>,
 }
@@ -123,11 +125,15 @@ impl Executable {
         file.seek(SeekFrom::Start(0))?;
         let (digest, observed) = inspect_digest(&mut file, limit, inspect)?;
         file.seek(SeekFrom::Start(0))?;
+        #[cfg(target_os = "linux")]
+        let bound_interpreters = os::capture_interpreters(&mut file);
         Ok((
             Self {
                 path: path.to_owned(),
                 file,
                 digest,
+                #[cfg(target_os = "linux")]
+                bound_interpreters,
                 #[cfg(target_os = "macos")]
                 staged: None,
             },
@@ -172,10 +178,14 @@ impl Executable {
 
     fn snapshot(path: &Path, mut file: File) -> io::Result<Self> {
         let digest = file_digest(&mut file)?;
+        #[cfg(target_os = "linux")]
+        let bound_interpreters = os::capture_interpreters(&mut file);
         Ok(Self {
             path: path.to_owned(),
             file,
             digest,
+            #[cfg(target_os = "linux")]
+            bound_interpreters,
             #[cfg(target_os = "macos")]
             staged: None,
         })

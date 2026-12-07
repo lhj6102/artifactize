@@ -155,6 +155,22 @@ fn open_without_magic_links(path: &Path) -> io::Result<File> {
 }
 
 #[cfg(target_os = "linux")]
+pub(super) fn require_system_owner(file: &File) -> io::Result<()> {
+    const ROOT_USER: u32 = 0;
+    if file.metadata()?.uid() != ROOT_USER {
+        return Err(unprotected());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn trusted_system(path: &Path) -> io::Result<(PathBuf, File)> {
+    let (canonical, file) = trusted(path)?;
+    require_system_owner(&file)?;
+    Ok((canonical, file))
+}
+
+#[cfg(target_os = "linux")]
 pub(super) mod elf;
 #[cfg(target_os = "macos")]
 pub(super) mod macho;

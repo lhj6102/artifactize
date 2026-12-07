@@ -446,3 +446,41 @@ async fn an_inspected_native_image_reaches_admission_without_a_second_stage() {
         .unwrap();
     assert_child(child, "verified child executed").await;
 }
+
+// Linux binds non-env script interpreters and ELF loaders by verification-time digest so
+// same-user content changes between verification and spawn cannot execute altered bytes.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn modified_custom_script_interpreter_never_reaches_spawn() {
+    let fixture = Fixture::new();
+    let script = fixture.script("script", "#!/bin/sh\nprintf 'custom interpreter ran\\n'\n");
+
+    let child = fixture
+        .launch(Executable::open(&script).unwrap(), &[])
+        .spawn()
+        .await
+        .unwrap();
+    assert_child(child, "custom interpreter ran").await;
+
+    // Test harnesses live under shared /tmp, so tamper with the captured digest directly to
+    // verify the shebang-interpreter and ELF-loader digest gates in prepare() reject changes.
+    let mut executable = Executable::open(&script).unwrap();
+    executable.bound_interpreters.shebangs[0].1[0] ^= 0xff;
+    let result = fixture
+        .launch(executable, &[])
+        .spawn_registered::<(), _>(Console::Inherit, async |_| {
+            panic!("a modified script interpreter reached spawn")
+        })
+        .await;
+    assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::PermissionDenied));
+
+    let mut executable = Executable::open(&script).unwrap();
+    executable.bound_interpreters.elf_loader.as_mut().unwrap().1[0] ^= 0xff;
+    let result = fixture
+        .launch(executable, &[])
+        .spawn_registered::<(), _>(Console::Inherit, async |_| {
+            panic!("a modified ELF loader reached spawn")
+        })
+        .await;
+    assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::PermissionDenied));
+}

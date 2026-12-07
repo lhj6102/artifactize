@@ -88,6 +88,69 @@ impl StagedImage {
     }
 }
 
+/// Snapshot the Linux interpreter chain at verification time so same-user edits to a custom
+/// script interpreter or ELF loader cannot swap the bytes staged during launch.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+pub(super) struct BoundInterpreters {
+    pub(super) shebangs: Vec<(std::path::PathBuf, super::DigestBytes)>,
+    pub(super) elf_loader: Option<(std::path::PathBuf, super::DigestBytes)>,
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn capture_interpreters(file: &mut File) -> BoundInterpreters {
+    use interpreter::shebang;
+    use std::io::Seek;
+
+    let mut bound = BoundInterpreters::default();
+    let mut owned_current: Option<File> = None;
+    let mut static_chain = true;
+
+    for depth in 0..=shebang::MAX_DEPTH {
+        let current = owned_current.as_ref().unwrap_or(file);
+        match shebang::read(current) {
+            Ok(Some(script)) => {
+                if depth == shebang::MAX_DEPTH {
+                    static_chain = false;
+                    break;
+                }
+                let Ok((canonical, mut next_file)) = interpreter::trusted(&script.path) else {
+                    static_chain = false;
+                    break;
+                };
+                if script.uses_env(&canonical) {
+                    static_chain = false;
+                    break;
+                }
+                let Ok(digest) = super::file_digest(&mut next_file) else {
+                    static_chain = false;
+                    break;
+                };
+                bound.shebangs.push((canonical, digest));
+                owned_current = Some(next_file);
+            }
+            Ok(None) => break,
+            Err(_) => {
+                static_chain = false;
+                break;
+            }
+        }
+    }
+
+    if static_chain {
+        let current = owned_current.as_ref().unwrap_or(file);
+        if let Ok(Some(loader)) = interpreter::elf::loader(current)
+            && let Ok((canonical, mut loader_file)) = interpreter::trusted(&loader.path)
+            && let Ok(digest) = super::file_digest(&mut loader_file)
+        {
+            bound.elf_loader = Some((canonical, digest));
+        }
+    }
+
+    let _ = file.seek(std::io::SeekFrom::Start(0));
+    bound
+}
+
 /// Bind the working directory by descriptor and every image in the interpreter chain
 /// to bytes protected from replacement. The kernel never opens the source script or
 /// its shebang pathname in the fork-to-exec interval.
@@ -98,6 +161,8 @@ pub(super) fn prepare(launch: Launch<'_>, kind: ImageKind) -> io::Result<Prepare
                 path,
                 mut file,
                 digest,
+                #[cfg(target_os = "linux")]
+                bound_interpreters,
                 #[cfg(target_os = "macos")]
                     staged: inspected,
             },
@@ -137,6 +202,8 @@ pub(super) fn prepare(launch: Launch<'_>, kind: ImageKind) -> io::Result<Prepare
     };
     let mut original = path;
     let mut args = args.to_vec();
+    #[cfg(target_os = "linux")]
+    let mut used_env = false;
 
     use interpreter::shebang;
     for depth in 0..=shebang::MAX_DEPTH {
@@ -156,17 +223,24 @@ pub(super) fn prepare(launch: Launch<'_>, kind: ImageKind) -> io::Result<Prepare
             ));
         }
         let (canonical, interpreter_file) = interpreter::trusted(&script.path)?;
-        let (interpreter, mut interpreter_file, options) = if script.uses_env(&canonical) {
-            let search = environment
-                .get(OsStr::new("PATH"))
-                .filter(|value| std::env::split_paths(value).all(|path| path.is_absolute()))
-                .map(|value| value.as_os_str());
-            let (name, path) = script.env_target(cwd, search)?;
-            let (_, file) = interpreter::trusted(&path)?;
-            (name.into(), file, Vec::new())
-        } else {
-            (script.path, interpreter_file, script.options)
-        };
+        let (interpreter, resolved_canonical, mut interpreter_file, options) =
+            if script.uses_env(&canonical) {
+                let search = environment
+                    .get(OsStr::new("PATH"))
+                    .filter(|value| std::env::split_paths(value).all(|path| path.is_absolute()))
+                    .map(|value| value.as_os_str());
+                let (name, path) = script.env_target(cwd, search)?;
+                #[cfg(target_os = "linux")]
+                let (target_canonical, file) = {
+                    used_env = true;
+                    interpreter::trusted_system(&path)?
+                };
+                #[cfg(not(target_os = "linux"))]
+                let (target_canonical, file) = interpreter::trusted(&path)?;
+                (name.into(), target_canonical, file, Vec::new())
+            } else {
+                (script.path, canonical, interpreter_file, script.options)
+            };
         // Prepend the same arguments the kernel would inject for this interpreter.
         args.splice(
             ..0,
@@ -178,6 +252,25 @@ pub(super) fn prepare(launch: Launch<'_>, kind: ImageKind) -> io::Result<Prepare
         // The script was digest-checked above. Stage the interpreter selected by
         // the trusted lookup from its held descriptor, never by reopening its name.
         staged = images.stage(&mut interpreter_file)?;
+        #[cfg(target_os = "linux")]
+        if !used_env {
+            let Some((expected_path, expected_digest)) = bound_interpreters.shebangs.get(depth)
+            else {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "verified script interpreter changed before spawn",
+                ));
+            };
+            if expected_path != &resolved_canonical {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "verified script interpreter changed before spawn",
+                ));
+            }
+            staged.verify_contents(*expected_digest)?;
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = resolved_canonical;
         original = interpreter;
     }
 
@@ -185,8 +278,25 @@ pub(super) fn prepare(launch: Launch<'_>, kind: ImageKind) -> io::Result<Prepare
     let loader = if let Some(loader) = interpreter::elf::loader(&staged.file)? {
         // Read PT_INTERP from the sealed image, then select the loader by trusted
         // lookup. Stage its held descriptor and make exec use that sealed copy.
-        let (_, mut source) = interpreter::trusted(&loader.path)?;
-        let image = images.stage(&mut source)?;
+        let (loader_canonical, mut source) = interpreter::trusted(&loader.path)?;
+        let mut image = images.stage(&mut source)?;
+        if !used_env {
+            let Some((expected_path, expected_digest)) = &bound_interpreters.elf_loader else {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "verified executable loader changed before spawn",
+                ));
+            };
+            if expected_path != &loader_canonical {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "verified executable loader changed before spawn",
+                ));
+            }
+            image.verify_contents(*expected_digest)?;
+        } else {
+            interpreter::require_system_owner(&source)?;
+        }
         if interpreter::elf::loader(&image.file)?.is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
