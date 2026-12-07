@@ -44,10 +44,11 @@ impl Authority {
         redactor: &StreamRedactor,
         require_live: bool,
     ) -> Result<(), Problem> {
-        let inventory = self.launch.inventory(&self.cwd)?;
-        let (_, directory) = self
+        let inputs = self.launch.workspace_inputs(&self.cwd)?;
+        let inventory = inputs.inventory.clone();
+        let (_, directory, _) = self
             .launch
-            .open_and_reverify_before_exec(&self.cwd, &self.environment, false, &inventory)
+            .open_and_reverify_before_exec(&self.cwd, inputs, &self.environment, false, &inventory)
             .map_err(|problem| match problem {
                 Problem::Failed(message) => Problem::Failed(redactor.redact_all(&message)),
                 other => other,
@@ -151,31 +152,36 @@ pub(super) async fn start<R: Send + 'static>(
     kind: Kind,
     register: impl Fn(process::ChildIdentity) -> std::io::Result<R> + Send + Sync + 'static,
 ) -> Result<(Connection, AgentProcess), Problem> {
-    let trusted = launch.inventory(cwd)?;
-    let mut inventory = inventory.clone();
-    inventory.merge(trusted.clone());
-    let redactor = launch.redactor(&inventory);
-    let authority = blocking({
+    let (authority, inventory, redactor) = blocking({
         let launch = launch.clone();
         let cwd = cwd.to_owned();
-        let inventory = inventory.clone();
+        let mut inventory = inventory.clone();
         move || {
-            let environment = launch.spec.managed_env(&trusted);
-            let (_, directory) =
-                launch.open_and_reverify_before_exec(&cwd, &environment, false, &inventory)?;
+            let inputs = launch.workspace_inputs(&cwd)?;
+            let environment = launch.spec.managed_env(&inputs.inventory);
+            inventory.merge(inputs.inventory.clone());
+            let redactor = launch.redactor(&inventory);
+            let (_, directory, _) = launch.open_and_reverify_before_exec(
+                &cwd,
+                inputs,
+                &environment,
+                false,
+                &inventory,
+            )?;
             let workspace = platform::file_identity(&directory)
                 .map_err(|error| Problem::Failed(error.to_string()))?;
-            Ok::<_, Problem>(Arc::new(Authority {
+            let authority = Arc::new(Authority {
                 launch,
                 cwd,
                 workspace,
                 environment,
                 active: Mutex::default(),
-            }))
+            });
+            Ok::<_, Problem>((authority, inventory, redactor))
         }
     })
     .await
-    .map_err(|error| Problem::Failed(redactor.redact_all(&error.to_string())))??;
+    .map_err(|error| Problem::Failed(error.to_string()))??;
     let open_authority = authority.clone();
     let register = Arc::new(register);
     let (stdout, stdin, task) = native::start(

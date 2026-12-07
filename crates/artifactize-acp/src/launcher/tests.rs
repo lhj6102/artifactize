@@ -456,3 +456,37 @@ async fn staged_code_is_checked_when_the_runtime_loads_it() {
         );
     }
 }
+
+// Creating symlinks on Windows can require privileges the native test suite does not have.
+#[cfg(unix)]
+#[test]
+fn a_fresh_path_check_refuses_a_repository_alias_even_if_its_final_target_is_outside() {
+    let fixture = test_os::tempdir();
+    let outside = platform::canonicalize(fixture.path()).unwrap();
+    let workspace = outside.join("workspace");
+    let bin = outside.join("bin");
+    fs::create_dir(&workspace).unwrap();
+    fs::create_dir(&bin).unwrap();
+    let alias = outside.join("alias");
+    test_os::link_file(&bin, &alias);
+    let path = std::env::join_paths([bin.as_path(), alias.as_path(), alias.as_path()]).unwrap();
+    Sources::discover(Some(&workspace))
+        .unwrap()
+        .check_search_path(&path)
+        .unwrap();
+
+    fs::remove_file(&alias).unwrap();
+    let repository_hop = workspace.join("repository-hop");
+    test_os::link_file(&bin, &repository_hop);
+    test_os::link_file(&repository_hop, &alias);
+    // The final target is unchanged. Only checking the resolved path would allow the new hop.
+    assert_eq!(platform::canonicalize(&alias).unwrap(), bin);
+    let refused = Sources::discover(Some(&workspace))
+        .unwrap()
+        .check_search_path(&path)
+        .unwrap_err();
+    assert!(
+        matches!(refused, LaunchError::RepositorySource(_)),
+        "{refused}"
+    );
+}

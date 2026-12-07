@@ -8,7 +8,7 @@ use tokio::{
     process::ChildStdin,
 };
 
-use crate::{Problem, process::IsolatedAuthority, redactor::StreamRedactor, wire::Rechecked};
+use crate::{Problem, process::IsolatedAuthority, redactor::StreamRedactor};
 
 use super::WorkspaceAuthority;
 
@@ -21,14 +21,30 @@ pub(crate) enum Authority {
     Isolated(IsolatedAuthority),
 }
 
+/// One check for an outbound frame of this kind, on this pipe only. A later check supersedes
+/// it, and a write consumes it. Fields are private so only a successful check can issue one.
+#[must_use]
+pub struct Rechecked {
+    pipe: Arc<()>,
+    number: u64,
+    method: Option<String>,
+}
+
 pub(crate) struct Outbound<W = ChildStdin> {
     stdin: W,
     authority: Authority,
+    pipe: Arc<()>,
+    check_number: u64,
 }
 
 impl<W: AsyncWrite + Unpin> Outbound<W> {
     pub(crate) fn new(stdin: W, authority: Authority) -> Self {
-        Self { stdin, authority }
+        Self {
+            stdin,
+            authority,
+            pipe: Arc::new(()),
+            check_number: 0,
+        }
     }
 
     pub(crate) fn cwd(&self) -> &Path {
@@ -79,9 +95,26 @@ impl<W: AsyncWrite + Unpin> Outbound<W> {
         write_timeout: Duration,
         before_write: impl FnOnce() -> Result<(), Problem>,
     ) -> Result<(), Problem> {
+        let phase = crate::platform::e2e_trace::Phase::begin(match value["method"].as_str() {
+            Some("initialize") => "initialize",
+            Some("session/list") => "session/list",
+            Some("session/load") => "session/load",
+            Some("session/resume") => "session/resume",
+            Some("session/prompt") => "session/prompt",
+            Some("session/set_config_option") => "session/set_config_option",
+            _ => "other ACP traffic",
+        });
         let rechecked = self.recheck(value["method"].as_str(), redactor).await?;
-        self.send_rechecked(rechecked, value, agent_name, write_timeout, before_write)
-            .await
+        phase.mark("authority rechecked");
+        let result = self
+            .send_rechecked(rechecked, value, agent_name, write_timeout, before_write)
+            .await;
+        phase.mark(if result.is_ok() {
+            "frame written"
+        } else {
+            "write failed"
+        });
+        result
     }
 
     /// Revalidate the admitted authority for one frame: `method` is the request's, or `None`
@@ -91,6 +124,10 @@ impl<W: AsyncWrite + Unpin> Outbound<W> {
         method: Option<&str>,
         redactor: &StreamRedactor,
     ) -> Result<Rechecked, Problem> {
+        self.check_number = self
+            .check_number
+            .checked_add(1)
+            .expect("ACP check number exhausted");
         match &self.authority {
             Authority::Workspace(workspace) => {
                 let workspace = workspace.clone();
@@ -123,18 +160,30 @@ impl<W: AsyncWrite + Unpin> Outbound<W> {
                 .await
                 .map_err(|error| Problem::Failed(redactor.redact_all(&error.to_string())))?,
         }
-        Ok(Rechecked(()))
+        Ok(Rechecked {
+            pipe: self.pipe.clone(),
+            number: self.check_number,
+            method: method.map(str::to_owned),
+        })
     }
 
     /// Write one frame whose authority [`Self::recheck`] revalidated, within `write_timeout`.
     pub(crate) async fn send_rechecked(
         &mut self,
-        _rechecked: Rechecked,
+        rechecked: Rechecked,
         value: &Value,
         agent_name: &str,
         write_timeout: Duration,
         before_write: impl FnOnce() -> Result<(), Problem>,
     ) -> Result<(), Problem> {
+        if !Arc::ptr_eq(&self.pipe, &rechecked.pipe)
+            || rechecked.number != self.check_number
+            || rechecked.method.as_deref() != value["method"].as_str()
+        {
+            return Err(Problem::Failed(
+                "ACP frame does not match its authority check.".into(),
+            ));
+        }
         let mut bytes = value.to_string().into_bytes();
         bytes.push(b'\n');
         before_write()?;

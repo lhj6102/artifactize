@@ -55,9 +55,7 @@ export class Chat {
 
   /** Finish a New chat dialog already open, for example from a branch reference or launch. */
   async createFromDialog(branch?: string, startingWith?: string): Promise<string> {
-    if (branch !== undefined) {
-      await holds(this.browser, async () => await this.browser.execute(newChatBranch) === branch, `New chat is open on ${branch}`);
-    }
+    if (branch !== undefined) await this.newChatOn(branch);
     const dialog = this.browser.$(DIALOG);
     await dialog.waitForDisplayed();
     const sessionCount = () => this.browser.execute(() => document.querySelectorAll('[aria-label="Chats"] button.session').length);
@@ -189,7 +187,9 @@ export class Chat {
 
   /** Click `button` of the open Commit with evidence; the dialog closes as the message goes. */
   async commitWith(button: string): Promise<void> {
-    await this.browser.$(COMMIT).$(".dialog-actions").$(`button=${button}`).click();
+    const chosen = this.browser.$(COMMIT).$(".dialog-actions").$(`button=${button}`);
+    await chosen.waitForEnabled({ timeoutMsg: `${button} can send with the session's chosen model` });
+    await chosen.click();
     await this.browser.$(COMMIT).waitForDisplayed({ reverse: true, timeoutMsg: `Commit with evidence closed once ${button} was chosen` });
   }
 
@@ -233,15 +233,22 @@ export class Chat {
     await row.click();
     await holds(this.browser, () => this.browser.execute((name, tabs) => {
       const selected = document.querySelector('[aria-label="Chats"] button.session[aria-current="true"] .title');
+      const matches = [...document.querySelectorAll('[aria-label="Chats"] button.session .title')]
+        .filter((row) => row.textContent?.trim() === name);
       const tab = document.querySelector<HTMLElement>(`${tabs} [role="tab"][aria-selected="true"]`);
-      return selected?.textContent?.trim() === name && tab?.textContent?.trim() === "Conversation"
+      return matches.length === 1 && selected?.textContent?.trim() === name && tab?.textContent?.trim() === "Conversation"
         && tab.checkVisibility({ opacityProperty: true, visibilityProperty: true });
-    }, title, SESSION_TABS), `the saved session ${title} is selected and shows its Conversation`, ACP_IMPORT_TIMEOUT);
+    }, title, SESSION_TABS), `the saved session ${title} appears once, is selected, and shows its Conversation`, ACP_IMPORT_TIMEOUT);
   }
 
   /** The branch New chat's dialog shows chosen, if it is open. */
   newChatBranch(): Promise<string | null> {
     return this.browser.execute(newChatBranch);
+  }
+
+  /** New chat has opened and selected the named project or branch. */
+  private async newChatOn(branch: string): Promise<void> {
+    await until(this.browser, () => this.newChatBranch(), (shown) => shown === branch, `New chat is open on ${branch}`);
   }
 
   /** The branch the Pane's selected session row names after its title. */
@@ -462,7 +469,7 @@ export class Chat {
 
   /** Open `folder` as a project from Open folder…, in the first-run checklist or after the
    * Pane's projects, and wait until New chat opens on it (J-PROJECT-OPEN). */
-  async openFolder(folder: string, from: "checklist" | "pane"): Promise<void> {
+  async openFolder(folder: string, from: "checklist" | "pane", branch: string): Promise<void> {
     const opener = from === "checklist"
       ? this.browser.$(`${MAIN} section[aria-labelledby="first-run-title"]`).$("button=Open folder…")
       : this.browser.$('[aria-label="Chats"]').$("button=Open folder…");
@@ -473,7 +480,7 @@ export class Chat {
     await fill(this.browser, `${dialog} input[aria-label="Folder"]`, folder);
     await this.browser.$(dialog).$("button=Open").click();
     await this.browser.$(dialog).waitForDisplayed({ reverse: true, timeoutMsg: "timed out: Open folder closed once the folder was opened" });
-    await this.browser.$(DIALOG).waitForDisplayed({ timeoutMsg: "timed out: New chat opened on the folder" });
+    await this.newChatOn(branch);
   }
 
   /** Close New chat without creating a session. */
@@ -927,8 +934,10 @@ export class Chat {
   /** Quote the side chat's newest answer into the conversation's composer, and wait until the
    * composer holds it. */
   async quoteSide(): Promise<void> {
-    const quotes = await this.browser.$(SIDE).$$("button=Quote in chat").getElements();
-    await quotes[quotes.length - 1].click();
+    // The answer streams before its turn ends. Quote appears only on the ended answer.
+    const quote = this.browser.$(SIDE).$('(.//button[normalize-space(.)="Quote in chat"])[last()]');
+    await quote.waitForClickable({ timeoutMsg: "Quote in chat is ready beneath the ended side turn" });
+    await quote.click();
     await holds(this.browser, async () => (await this.composeState()).draft.includes("From the side chat:"), "the quoted answer stands in the composer");
   }
 

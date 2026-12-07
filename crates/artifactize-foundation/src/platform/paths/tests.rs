@@ -157,3 +157,35 @@ fn verbatim_parent_component_is_not_collapsed() {
         }
     }
 }
+
+#[test]
+fn a_batch_of_paths_opens_each_shared_ancestor_only_once_per_operation() {
+    use std::{cell::RefCell, collections::BTreeMap, ffi::OsString, fs, path::Path};
+
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("workspace");
+    let parent = fixture.path().join("tools").join("vendor");
+    fs::create_dir(&root).unwrap();
+    let entries: Vec<_> = (0..64).map(|i| parent.join(format!("tool-{i}"))).collect();
+    for entry in &entries {
+        fs::create_dir_all(entry).unwrap();
+    }
+    let opened = RefCell::new(BTreeMap::<OsString, usize>::new());
+    let open = |path: &Path| {
+        *opened
+            .borrow_mut()
+            .entry(path.as_os_str().to_owned())
+            .or_default() += 1;
+        super::path_identity(path)
+    };
+    for operations in 1..=2 {
+        let mut inspected = super::PathInspection::default();
+        for entry in &entries {
+            assert!(!inspected.is_within_with(entry, &root, open));
+        }
+        let opened = opened.borrow();
+        assert_eq!(opened[root.as_os_str()], operations);
+        assert_eq!(opened[parent.as_os_str()], operations);
+        assert!(opened.values().all(|count| *count == operations));
+    }
+}

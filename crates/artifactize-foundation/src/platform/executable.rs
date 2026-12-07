@@ -72,14 +72,44 @@ impl Executable {
     /// named by the resolved absolute path. Hash the inspected handle, not the reopened
     /// file used for the identity check.
     pub fn from_file(path: &Path, file: File) -> io::Result<Self> {
+        Self::check_handle(path, &file)?;
+        Self::snapshot(path, file)
+    }
+
+    /// Inspect up to `limit` bytes from the resolved image. The snapshot hashes the exact
+    /// bytes returned here, so a caller's format checks need not reopen or reread the path.
+    /// Native admission still compares the loaded image against the snapshot's digest.
+    pub fn inspect(path: &Path, mut file: File, limit: u64) -> io::Result<(Self, Vec<u8>)> {
+        Self::check_handle(path, &file)?;
+        file.seek(SeekFrom::Start(0))?;
+        let mut bytes = Vec::new();
+        (&mut file)
+            .take(limit.saturating_add(1))
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > limit {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "executable inspection exceeds its byte limit",
+            ));
+        }
+        file.seek(SeekFrom::Start(0))?;
+        let image = Self {
+            path: path.to_owned(),
+            file,
+            digest: Sha256::digest(&bytes).into(),
+        };
+        Ok((image, bytes))
+    }
+
+    fn check_handle(path: &Path, file: &File) -> io::Result<()> {
         require_absolute(path)?;
-        if !file.metadata()?.is_file() || !same_file(&file, path)? {
+        if !file.metadata()?.is_file() || !same_file(file, path)? {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "executable handle does not match the resolved file",
             ));
         }
-        Self::snapshot(path, file)
+        Ok(())
     }
 
     fn snapshot(path: &Path, mut file: File) -> io::Result<Self> {

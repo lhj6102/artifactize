@@ -107,6 +107,7 @@ pub(crate) struct AcpTurnInput<'a> {
 /// Execute one ACP Chat turn with full Trust, Pool, MCP relays, Permission CAS,
 /// and secret redaction guarantees.
 pub(crate) async fn run_turn(input: AcpTurnInput<'_>, recorder: &mut Recorder) -> AcpTurnOutcome {
+    let phase = artifactize_acp::platform::e2e_trace::Phase::begin("daemon turn");
     let current_warm_owner = match WarmOwner::current() {
         Ok(owner) => owner,
         Err(error) => {
@@ -381,6 +382,7 @@ pub(crate) async fn run_turn(input: AcpTurnInput<'_>, recorder: &mut Recorder) -
         }
     };
 
+    phase.mark("child available");
     child.follow_state(input.receipts, &input.plugin_turn.change);
 
     let turn_res = execute_on_child(
@@ -403,6 +405,11 @@ pub(crate) async fn run_turn(input: AcpTurnInput<'_>, recorder: &mut Recorder) -
     )
     .await;
 
+    phase.mark(if turn_res.is_ok() {
+        "turn complete"
+    } else {
+        "turn failed"
+    });
     match turn_res {
         Ok(completed) => {
             if completed.can_park_warm {
@@ -567,6 +574,7 @@ async fn execute_on_child(
     redactor: StreamRedactor,
     recorder: &mut Recorder,
 ) -> Result<CompletedTurn, (Failure, bool)> {
+    let phase = artifactize_acp::platform::e2e_trace::Phase::begin("execute turn");
     let cancel = input.turn_cancel;
     if cancel.is_cancelled() {
         return Err((Failure::cancelled(), false));
@@ -586,6 +594,7 @@ async fn execute_on_child(
         child.connection.capabilities().cloned().unwrap_or_default()
     };
 
+    phase.mark("initialize complete");
     // An agent gets only the kinds of attachment it advertised; nothing is opened for one it
     // refuses.
     let attachments: Vec<_> = input.attachments.iter().cloned().map(edge_block).collect();
@@ -739,6 +748,7 @@ async fn execute_on_child(
         }
     }
 
+    phase.mark("opened and bound");
     // 3. Apply configOptions in dependency order (model -> mode -> thought_level -> rest).
     // Aborts on mode mismatch before `session/prompt` (never silently downgrades approval level).
     let applied = tokio::select! {
@@ -750,6 +760,7 @@ async fn execute_on_child(
             res.map_err(|p| (Failure::from(p), false))?
         }
     };
+    phase.mark("config applied");
     let mut state = TurnAccumulator::new(input.launch.name().to_owned());
     for notice in &applied.notices {
         state.record_config_fallback(recorder, &redactor, notice);
@@ -890,6 +901,7 @@ async fn execute_on_child(
             }
         }
     };
+    phase.mark("prompt dispatched");
     remaining_budget = remaining_budget.saturating_sub(prompt_started.elapsed());
 
     // 6. Main event loop: streams updates, handles VerifyBridge tool calls, handles SQLite

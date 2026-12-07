@@ -6,6 +6,7 @@ import { emit } from "@tauri-apps/api/event";
 import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/svelte";
 import { afterEach, beforeAll, expect, it, vi } from "vitest";
 import { tick } from "svelte";
+import { commands, events } from "../ipc/client";
 import type {
   ChatAgentAvailability,
   ChatAgentCatalogEntry,
@@ -24,6 +25,7 @@ import type {
 } from "../ipc/client";
 import { renderHosted } from "../test-host";
 import ChatMode from "./ChatMode.svelte";
+import { ChatModeState } from "./chat-state.svelte";
 import { branch, branchKey, browseView, runChip } from "../monitor/fixtures";
 
 vi.mock("../monitor/layout", () => ({
@@ -318,6 +320,26 @@ function show() {
   hosted.app.mode = "chat";
   return hosted;
 }
+
+it("reads the first reply written after Send’s snapshot but before the window is listening", async () => {
+  let listening!: (stop: () => void) => void;
+  const register = vi.spyOn(events.sessionChanged, "listen").mockReturnValueOnce(new Promise((resolve) => { listening = resolve; }));
+  const { calls, state } = backend();
+  show();
+  await fireEvent.click(await screen.findByRole("button", { name: /Fix checkout rounding/ }));
+  const composer = await screen.findByLabelText<HTMLTextAreaElement>("Message");
+  await fireEvent.input(composer, { target: { value: "Keep working." } });
+  await fireEvent.keyDown(composer, { key: "Enter" });
+  await waitFor(() => expect(calls.filter(({ cmd }) => cmd === "chat_open")).toHaveLength(2));
+  await screen.findByRole("button", { name: "Stop (Esc)" });
+  expect(register).toHaveBeenCalledOnce();
+
+  // The agent is held after its first chunk. There is no later update to make the view catch up.
+  state.turns = [{ attachments: [], user: "Keep working.", blocks: [{ kind: "text", text: "First reply before listening." }], state: { kind: "running" } }];
+  listening(() => {});
+  await within(screen.getByRole("log", { name: "Conversation" })).findByText("First reply before listening.");
+  expect(screen.getByRole("button", { name: "Stop (Esc)" })).toBeTruthy();
+});
 
 it("lists sessions by project, sends a message and shows the turn as the library streams it", async () => {
   const { calls, state } = backend();
@@ -2241,6 +2263,35 @@ it("asks an agent to commit with the branch's latest Run as evidence, warning wh
   await waitFor(() => expect(calls.filter(({ cmd }) => cmd === "chat_send").at(-1)?.args.text).toBe(pullRequest));
 });
 
+it("keeps Commit with evidence open while the chosen target is being saved", async () => {
+  const target: ChatTarget = { engine: "acp", agent: "antigravity", config: [] };
+  const offer: ChatCommitOffer = { run: null, warning: null, commit: "Commit the changes.", pullRequest: null };
+  let save!: (value: ChatSession) => void;
+  const { calls, state } = backendWith((cmd) => {
+    if (cmd === "chat_commit_offer") return offer;
+    if (cmd === "chat_set_target") return new Promise<ChatSession>((resolve) => { save = resolve; });
+  });
+  state.session = { ...session, target };
+  const { app } = show();
+  await fireEvent.click(await screen.findByRole("button", { name: /Fix checkout rounding/ }));
+  const main = screen.getByLabelText("Chat's main area");
+  await fireEvent.click(await within(main).findByRole("button", { name: "Chat actions" }));
+  await fireEvent.click(await screen.findByRole("menuitem", { name: "Commit with evidence…" }));
+  const dialog = await screen.findByRole("dialog", { name: "Commit with evidence" });
+  const selection = app.chat.setTarget(session.id, target);
+  await waitFor(() => expect(save).toBeTypeOf("function"));
+  const button = within(dialog).getByRole<HTMLButtonElement>("button", { name: "Commit" });
+  await waitFor(() => expect(button.disabled).toBe(true));
+  await fireEvent.submit(button.form!);
+  expect(screen.getByRole("dialog", { name: "Commit with evidence" })).toBe(dialog);
+  expect(calls.some(({ cmd }) => cmd === "chat_send")).toBe(false);
+  save(state.session);
+  await selection;
+  await waitFor(() => expect(button.disabled).toBe(false));
+  await fireEvent.click(button);
+  await waitFor(() => expect(calls.filter(({ cmd }) => cmd === "chat_send").map(({ args }) => args.text)).toEqual([offer.commit]));
+});
+
 it("offers Commit with evidence only for an agent's session, and not while its turn runs", async () => {
   const { state } = backend();
   show();
@@ -2327,4 +2378,31 @@ it("updates the sidebar row from chat_open immediately when a turn ends and remo
   await fireEvent.click(within(pane).getByRole("button", { name: /External thread/ }));
   await waitFor(() => expect(within(pane).queryByText("External thread")).toBeNull());
   expect(calls.filter(({ cmd }) => cmd === "chat_agent_sessions").length).toBe(beforeAgentCalls);
+});
+
+it.each([false, true])("moves an imported agent session out of the saved list without a redundant probe (concurrent refresh: %s)", async (refreshing) => {
+  const imported = { id: session.id, agent: "antigravity", title: "Terminal release plan", agentName: "Antigravity", updatedAt: null };
+  const another = { ...imported, id: "agent-other", title: "Another external conversation" };
+  const listing: ChatAgentSessions = { sessions: [imported, another], trustRequired: [] };
+  let opened: (reply: { kind: "opened"; data: string }) => void = () => {};
+  const opening = new Promise<{ kind: "opened"; data: string }>((done) => (opened = done));
+  let read: (listing: ChatAgentSessions) => void = () => {};
+  const refreshReply = new Promise<ChatAgentSessions>((done) => (read = done));
+  let listings = 0;
+  backendWith((command) => {
+    if (command === "chat_open_agent_session") return opening;
+    if (command === "chat_agent_sessions") return ++listings > 1 && refreshing ? refreshReply : listing;
+    return undefined;
+  });
+  const chat = new ChatModeState(commands, () => true);
+  await chat.listAgentSessions(session.worktree);
+  const importing = chat.openAgentSession(session.worktree, imported);
+  const reloading = refreshing ? chat.listAgentSessions(session.worktree, true) : Promise.resolve();
+  opened({ kind: "opened", data: imported.id });
+  await importing;
+  read(listing); // The explicit refresh, if any, read its inputs before the import settled.
+  await reloading;
+  expect(chat.selected).toBe(imported.id);
+  expect(listings).toBe(refreshing ? 2 : 1);
+  expect(chat.agentSessions.get(session.worktree)).toEqual({ ...listing, sessions: [another] });
 });

@@ -88,8 +88,10 @@ fn is_batch(path: &Path) -> bool {
 }
 
 impl Program {
-    /// Execute an exact `.exe` name, dispatch a batch script, or stage an extensionless
-    /// native image so Rust's appended `.exe` search never selects a different file.
+    /// Build an ordinary command for an exact `.exe` name, a batch script, or an extensionless
+    /// image, without Rust's appended `.exe` search. Name selection is not image verification.
+    /// A caller that checks a digest or obtains consent must give the checked
+    /// [`Executable`](super::Executable) to `Launch` instead.
     pub fn command(
         self,
         args: impl IntoIterator<Item = impl AsRef<OsStr>>,

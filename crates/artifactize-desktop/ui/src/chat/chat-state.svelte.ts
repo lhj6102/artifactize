@@ -220,9 +220,12 @@ export class ChatModeState {
 
   /** Counts reads of the shown session: only the newest answer is shown. */
   #reads = 0;
+  #reading = Promise.resolve();
   #opening = 0;
   #views = 0;
   #lists = 0;
+  /** Imports that settled after a manual agent listing began, keyed by its worktree. */
+  #importsDuringListing = new SvelteMap<string, SvelteSet<string>>();
   #providerReads = 0;
   #defaults = 0;
   #starterReads = 0;
@@ -362,16 +365,20 @@ export class ChatModeState {
   async listAgentSessions(worktree: string, refresh = false): Promise<void> {
     const previous = this.agentSessions.get(worktree);
     if (previous === "loading" || this.refreshingAgentSessions.has(worktree) || (previous !== undefined && !refresh)) return;
+    const imported = new SvelteSet<string>();
+    this.#importsDuringListing.set(worktree, imported);
     if (previous && "sessions" in previous) {
       this.refreshingAgentSessions.add(worktree);
     } else {
       this.agentSessions.set(worktree, "loading");
     }
     try {
-      this.agentSessions.set(worktree, await this.#withDiscoverySlot(() => call(this.ipc.chatAgentSessions(worktree))));
+      const listing = await this.#withDiscoverySlot(() => call(this.ipc.chatAgentSessions(worktree)));
+      this.agentSessions.set(worktree, { ...listing, sessions: listing.sessions.filter((item) => !imported.has(item.id)) });
     } catch (failure) {
       this.agentSessions.set(worktree, { error: message(failure) });
     } finally {
+      this.#importsDuringListing.delete(worktree);
       this.refreshingAgentSessions.delete(worktree);
     }
   }
@@ -389,14 +396,14 @@ export class ChatModeState {
       if (opened.kind === "trustRequired") {
         this.trustPrompt = { action: { kind: "open", session }, worktree, requirement: opened.data, busy: false, error: null };
       } else {
-        await Promise.all([this.open(opened.data), this.list()]);
-        const cached = this.agentSessions.get(worktree);
-        if (cached && cached !== "loading" && "sessions" in cached) {
-          this.agentSessions.set(worktree, {
-            ...cached,
-            sessions: cached.sessions.filter((item) => item.id !== session.id),
-          });
+        // The library just saved this entry as a Chat. Remove only that old Pane row;
+        // no agent probe is needed, even if a manual refresh is already reading the list.
+        this.#importsDuringListing.get(worktree)?.add(session.id);
+        const listing = this.agentSessions.get(worktree);
+        if (listing && listing !== "loading" && "sessions" in listing) {
+          this.agentSessions.set(worktree, { ...listing, sessions: listing.sessions.filter((item) => item.id !== session.id) });
         }
+        await Promise.all([this.open(opened.data), this.list()]);
       }
     } catch (failure) {
       this.error = message(failure);
@@ -598,7 +605,7 @@ export class ChatModeState {
     const { id, worktree, offer } = committing;
     const prompt = kind === "commit" ? offer.commit : offer.pullRequest;
     const view = this.view;
-    if (prompt === null || view?.session.id !== id || view.activity !== "idle") return;
+    if (prompt === null || view?.session.id !== id || view.activity !== "idle" || this.sending.has(id) || this.choosing.has(id) || this.stopping.has(id)) return;
     this.committing = null;
     const attached: Attached[] = offer.run
       ? [{ attachment: { kind: "mention", mention: { kind: "run", id: offer.run.id } }, name: offer.run.id }]
@@ -640,7 +647,21 @@ export class ChatModeState {
   }
 
   /** Read the shown session again: its turns stream, permissions update, and Run cards change. */
-  async read(acknowledge = true): Promise<void> {
+  read(acknowledge = true): Promise<void> {
+    return (this.#reading = this.#read(acknowledge));
+  }
+
+  /** A signal waits for the Chat read it asked for, or the newer read that replaced it. */
+  async readForAttention(): Promise<void> {
+    await this.read();
+    let reading: Promise<void>;
+    do {
+      reading = this.#reading;
+      await reading;
+    } while (reading !== this.#reading);
+  }
+
+  async #read(acknowledge: boolean): Promise<void> {
     const id = this.selected;
     if (id === null) return;
     const mine = ++this.#reads;

@@ -612,6 +612,11 @@
       if (id === c.selected) rereading.request();
       if (id === c.side.id) sideReading.request();
       listing.request();
+    }, () => {
+      // Tauri's webview listener registers asynchronously. Read after it is ready as well,
+      // so a first chunk written after Send's snapshot cannot be lost in that gap.
+      if (c.selected !== null) rereading.request();
+      if (c.side.id !== null) sideReading.request();
     });
     // A Run a session started moves on, or a checkout changed: the cards and sessions follow.
     const unstate = onStateChanged(() => {
@@ -1362,9 +1367,9 @@
           <div class="dialog-actions">
             <Dialog.Close class="button" aria-keyshortcuts="Escape">Cancel</Dialog.Close>
             {#if offer.pullRequest !== null}
-              <button class="button" type="button" onclick={() => void c.commit("pullRequest")}>Open pull request{anyway}</button>
+              <button class="button" type="button" disabled={submitting || running || stopping} onclick={() => void c.commit("pullRequest")}>Open pull request{anyway}</button>
             {/if}
-            <button class="button primary" type="submit" aria-keyshortcuts="Enter">Commit{anyway}</button>
+            <button class="button primary" type="submit" disabled={submitting || running || stopping} aria-keyshortcuts="Enter">Commit{anyway}</button>
           </div>
         </form>
       {/if}

@@ -396,9 +396,10 @@ export class SettingsState {
     } finally {
       this.signingIn = null;
     }
-    // Signed in or not, the CLI's Chat may answer differently now.
-    void this.probe(info.id, true);
+    // When sign-in was stopped, show the freshly checked status before refreshing the
+    // separate model catalogue. Neither probe needs to compete with the other for startup.
     if (this.error !== null) await this.readStatus(info.id);
+    void this.probe(info.id, true);
   }
 
   /** Ask a Registry or custom agent to sign itself in with a method it offers over ACP; it

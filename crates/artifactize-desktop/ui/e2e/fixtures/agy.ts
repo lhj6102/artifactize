@@ -4,7 +4,7 @@ import { appendFileSync, existsSync, readFileSync, rmSync, writeFileSync } from 
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 import { join } from "node:path";
-import { AGY_CHANGELOG_ANSWER, AGY_CHANGELOG_FILE, AGY_CHANGELOG_PROMPT, AGY_CHANGELOG_TEXT, AGY_CHANGES_ANSWER, AGY_CHANGES_FILE, AGY_CHANGES_NEW, AGY_CHANGES_OLD, AGY_CHANGES_PROMPT, AGY_COMMAND, AGY_COMMAND_ANSWER, AGY_COMMAND_EXIT, AGY_COMMAND_FILE, AGY_COMMAND_FORMAT, AGY_COMMAND_OUTPUT, AGY_COMMAND_TITLE, AGY_IMAGE, AGY_LINK, AGY_MENTION_ANSWER, AGY_MENTION_PROMPT, AGY_MODELS, AGY_PARTIAL, AGY_PERMISSION_FILES, AGY_PERMISSION_OPTIONS, AGY_PERMISSION_PROMPT, AGY_PERMISSION_TITLE, AGY_PLAN, AGY_PLAN_OPTIONS, AGY_PLAN_PROMPT, AGY_PLAN_REVISE, AGY_PLAN_STEP, AGY_PLAN_TITLE, AGY_PROMPT, AGY_SAVED_PROMPT, AGY_SAVED_REPLY, AGY_SAVED_TITLE, AGY_SIDE_ANSWER, AGY_SIDE_PROMPT, AGY_SIDE_SUMMARY, AGY_SIDE_UNSEEDED, AGY_STOP_FINAL, AGY_STOP_PROMPT, AGY_STOP_TOOL, AGY_USAGE, AGY_VERIFY_ANSWER, AGY_VERIFY_PROMPT, AGY_VERIFY_TITLE, agyChose, SIGN_IN_CODE, SIGN_IN_URL, AGY_COMMIT_ASKED, AGY_COMMIT_TITLE, AGY_PULL_REQUEST_ASKED, AGY_PULL_REQUEST_TITLE } from "./agy-protocol.ts";
+import { AGY_CHANGELOG_ANSWER, AGY_CHANGELOG_FILE, AGY_CHANGELOG_PROMPT, AGY_CHANGELOG_TEXT, AGY_CHANGES_ANSWER, AGY_CHANGES_FILE, AGY_CHANGES_NEW, AGY_CHANGES_OLD, AGY_CHANGES_PROMPT, AGY_COMMAND, AGY_COMMAND_ANSWER, AGY_COMMAND_EXIT, AGY_COMMAND_FILE, AGY_COMMAND_FORMAT, AGY_COMMAND_OUTPUT, AGY_COMMAND_TITLE, AGY_IMAGE, AGY_LINK, AGY_MENTION_ANSWER, AGY_MENTION_PROMPT, AGY_MODELS, AGY_PARTIAL, AGY_PERMISSION_FILES, AGY_PERMISSION_OPTIONS, AGY_PERMISSION_PROMPT, AGY_PERMISSION_TITLE, AGY_PLAN, AGY_PLAN_OPTIONS, AGY_PLAN_PROMPT, AGY_PLAN_REVISE, AGY_PLAN_STEP, AGY_PLAN_TITLE, AGY_PROMPT, AGY_SAVED_PROMPT, AGY_SAVED_REPLY, AGY_SAVED_TITLE, AGY_SIDE_ANSWER, AGY_SIDE_PROMPT, AGY_SIDE_SUMMARY, AGY_SIDE_UNSEEDED, AGY_STOP_FINAL, AGY_STOP_PROMPT, AGY_STOP_TOOL, AGY_USAGE, AGY_VERIFY_ANSWER, AGY_VERIFY_PROMPT, AGY_VERIFY_TITLE, agyChose, agyMessage, SIGN_IN_CODE, SIGN_IN_URL, AGY_COMMIT_ASKED, AGY_COMMIT_TITLE, AGY_PULL_REQUEST_ASKED, AGY_PULL_REQUEST_TITLE } from "./agy-protocol.ts";
 
 const signedIn = process.env.DESKTOP_TEST_AGY_SIGNED_IN;
 const version = process.env.DESKTOP_TEST_AGY_VERSION;
@@ -66,12 +66,6 @@ if (args === "--version") {
   appendFileSync(starts, `${JSON.stringify({ cwd, consent: existsSync(consent) })}\n`);
   const config = (currentValue: string) => [{ id: "model", name: "Model", category: "model", type: "select", currentValue, options: AGY_MODELS }];
   const input = lines()[Symbol.asyncIterator]();
-  const said = (prompt: unknown, text: string) => Array.isArray(prompt) && prompt.some((part: { type?: unknown; text?: unknown }) => part.type === "text" && typeof part.text === "string" && part.text.includes(text));
-  /** The message's own last line: what Chat puts before a message (a handoff of earlier turns)
-   * may repeat earlier messages, never this one's last line. */
-  const lastLine = (prompt: unknown) => Array.isArray(prompt)
-    ? (prompt.find((part: { type?: unknown; text?: unknown }) => part.type === "text" && typeof part.text === "string")?.text as string | undefined)?.trimEnd().split("\n").at(-1) ?? ""
-    : "";
   const embeds = (prompt: unknown) => Array.isArray(prompt) && prompt.some((part: { type?: unknown }) => part.type === "resource");
   const update = (change: object) => console.log(JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update: change } }));
   const chunk = (text: string, sessionUpdate = "agent_message_chunk") => update({ sessionUpdate, content: { type: "text", text } });
@@ -85,6 +79,7 @@ if (args === "--version") {
     const { id, method, params } = JSON.parse(next.value) as { id: number; method: string; params: Record<string, unknown> };
     if (method === "session/prompt") appendFileSync(prompts, `${JSON.stringify(params.prompt)}\n`);
     if (typeof params?.cwd === "string") cwd = params.cwd;
+    const message = method === "session/prompt" ? agyMessage(params.prompt) : "";
     let result: object;
     if (method === "initialize") result = { protocolVersion: 1, agentCapabilities: { auth: { logout: {} }, promptCapabilities: { image: true, embeddedContext: true }, ...(saved ? { loadSession: true, sessionCapabilities: { list: {}, resume: {} } } : {}) } };
     else if (method === "session/list" && saved && existsSync(signedIn)) {
@@ -118,7 +113,7 @@ if (args === "--version") {
     else if (method === "session/set_config_option" && params.sessionId === sessionId && params.configId === "model" && typeof params.value === "string" && AGY_MODELS.some(({ value }) => value === params.value)) {
       model = params.value;
       result = { configOptions: config(model) };
-    } else if (method === "session/prompt" && existsSync(signedIn) && params.sessionId === sessionId && said(params.prompt, AGY_SIDE_PROMPT)) {
+    } else if (method === "session/prompt" && existsSync(signedIn) && params.sessionId === sessionId && message.includes(AGY_SIDE_PROMPT)) {
       // A side chat's first message: the summary of the conversation it was opened from, which
       // holds that conversation's words, and the Run it asks about, each an embedded resource.
       const parts = (Array.isArray(params.prompt) ? params.prompt : []) as { type?: unknown; resource?: { uri?: unknown; text?: unknown } }[];
@@ -127,13 +122,13 @@ if (args === "--version") {
       const seeded = typeof summary?.text === "string" && summary.text.includes(AGY_SAVED_REPLY) && resource("artifactize:run/") !== undefined;
       chunk(seeded ? AGY_SIDE_ANSWER : AGY_SIDE_UNSEEDED);
       result = { stopReason: "end_turn" };
-    } else if (method === "session/prompt" && existsSync(signedIn) && params.sessionId === sessionId && said(params.prompt, AGY_MENTION_PROMPT) && embeds(params.prompt)) {
+    } else if (method === "session/prompt" && existsSync(signedIn) && params.sessionId === sessionId && message.includes(AGY_MENTION_PROMPT) && embeds(params.prompt)) {
       // Only the message that names things with `@` embeds a resource; the handoff of earlier
       // turns each new session's prompt carries repeats their text, never their resources.
       chunk(AGY_MENTION_ANSWER);
       result = { stopReason: "end_turn" };
     } else if (method === "session/prompt" && existsSync(signedIn) && params.sessionId === sessionId
-      && (lastLine(params.prompt) === AGY_PLAN_PROMPT || lastLine(params.prompt).startsWith(AGY_PLAN_REVISE))) {
+      && (message === AGY_PLAN_PROMPT || message.startsWith(AGY_PLAN_REVISE))) {
       // The plan's steps and the pending call, then a request to leave plan mode that shows the
       // plan; it answers with the option chosen.
       planAsks += 1;
@@ -160,12 +155,12 @@ if (args === "--version") {
       chunk(agyChose(chosen));
       result = { stopReason: "end_turn" };
     } else if (method === "session/prompt" && existsSync(signedIn) && params.sessionId === sessionId && embeds(params.prompt)
-      && (said(params.prompt, AGY_COMMIT_ASKED) || said(params.prompt, AGY_PULL_REQUEST_ASKED))) {
+      && (message.includes(AGY_COMMIT_ASKED) || message.includes(AGY_PULL_REQUEST_ASKED))) {
       // Commit with evidence: the Git command it would run, asked on its own permission card
       // as an agent's command is; it answers with the option chosen and runs nothing.
       gitAsks += 1;
       const call = `git-${gitAsks}`;
-      const title = said(params.prompt, AGY_PULL_REQUEST_ASKED) ? AGY_PULL_REQUEST_TITLE : AGY_COMMIT_TITLE;
+      const title = message.includes(AGY_PULL_REQUEST_ASKED) ? AGY_PULL_REQUEST_TITLE : AGY_COMMIT_TITLE;
       update({ sessionUpdate: "tool_call", toolCallId: call, title, kind: "execute", status: "pending" });
       const ask = 9200 + gitAsks;
       console.log(JSON.stringify({ jsonrpc: "2.0", id: ask, method: "session/request_permission", params: {
@@ -186,8 +181,8 @@ if (args === "--version") {
       chunk(agyChose(chosen));
       result = { stopReason: "end_turn" };
     } else if (method === "session/prompt" && existsSync(signedIn) && params.sessionId === sessionId
-      && (said(params.prompt, AGY_PERMISSION_PROMPT) || said(params.prompt, AGY_STOP_PROMPT))) {
-      const stopping = said(params.prompt, AGY_STOP_PROMPT);
+      && (message.includes(AGY_PERMISSION_PROMPT) || message.includes(AGY_STOP_PROMPT))) {
+      const stopping = message.includes(AGY_STOP_PROMPT);
       // Run a command whose output streams, then ask before editing two files and answer with
       // what the client chose. The Stop prompt only asks, and Stop answers.
       const diffs = stopping ? [] : AGY_PERMISSION_FILES.map((path) => ({ type: "diff", path, oldText: "Old notes\n", newText: `New notes for ${path}\n` }));
@@ -229,15 +224,14 @@ if (args === "--version") {
         chunk(agyChose(chosen));
         result = { stopReason: "end_turn" };
       }
-    } else if (method === "session/prompt" && existsSync(signedIn) && params.sessionId === sessionId && said(params.prompt, AGY_CHANGELOG_PROMPT)) {
-      // Asked before the first edit's prompt: a later prompt can carry the earlier turns' text.
+    } else if (method === "session/prompt" && existsSync(signedIn) && params.sessionId === sessionId && message.includes(AGY_CHANGELOG_PROMPT)) {
       const changelog = join(cwd, AGY_CHANGELOG_FILE);
       writeFileSync(changelog, AGY_CHANGELOG_TEXT);
       update({ sessionUpdate: "tool_call", toolCallId: "write-changelog", title: `Write ${AGY_CHANGELOG_FILE}`, kind: "edit", status: "completed",
         content: [{ type: "diff", path: changelog, oldText: null, newText: AGY_CHANGELOG_TEXT }] });
       chunk(AGY_CHANGELOG_ANSWER);
       result = { stopReason: "end_turn" };
-    } else if (method === "session/prompt" && existsSync(signedIn) && params.sessionId === sessionId && said(params.prompt, AGY_CHANGES_PROMPT)) {
+    } else if (method === "session/prompt" && existsSync(signedIn) && params.sessionId === sessionId && message.includes(AGY_CHANGES_PROMPT)) {
       // An edit it reports as an ACP diff, written in the checkout as the agent's tool writes
       // it, then a command that changes another file there and reports no diff.
       const notes = join(cwd, AGY_CHANGES_FILE);
@@ -249,7 +243,7 @@ if (args === "--version") {
       update({ sessionUpdate: "tool_call_update", toolCallId: "format-docs", status: "completed" });
       chunk(AGY_CHANGES_ANSWER);
       result = { stopReason: "end_turn" };
-    } else if (method === "session/prompt" && existsSync(signedIn) && params.sessionId === sessionId && said(params.prompt, AGY_VERIFY_PROMPT)) {
+    } else if (method === "session/prompt" && existsSync(signedIn) && params.sessionId === sessionId && message.includes(AGY_VERIFY_PROMPT)) {
       // The CLI's own server answers, so the call never passes Chat's: the reference is what
       // the tool returned.
       update({ sessionUpdate: "tool_call", toolCallId: "verify-docs", title: AGY_VERIFY_TITLE, kind: "other", status: "in_progress" });
@@ -258,12 +252,12 @@ if (args === "--version") {
         content: (called.content ?? []).map((content) => ({ type: "content", content })) });
       chunk(AGY_VERIFY_ANSWER);
       result = { stopReason: "end_turn" };
-    } else if (method === "session/prompt" && existsSync(signedIn) && params.sessionId === sessionId && said(params.prompt, `/${AGY_COMMAND.name}`)) {
+    } else if (method === "session/prompt" && existsSync(signedIn) && params.sessionId === sessionId && message.includes(`/${AGY_COMMAND.name}`)) {
       chunk(AGY_COMMAND_ANSWER);
       update({ sessionUpdate: "usage_update", ...AGY_USAGE });
       result = { stopReason: "end_turn" };
     } else if (method === "session/prompt" && existsSync(signedIn) && params.sessionId === sessionId
-      && model === AGY_MODELS[1].value && said(params.prompt, AGY_PROMPT)) {
+      && model === AGY_MODELS[1].value && message.includes(AGY_PROMPT)) {
       chunk(AGY_PARTIAL);
       const deadline = Date.now() + 30000;
       while (!existsSync(answer) && Date.now() < deadline) await delay(25);

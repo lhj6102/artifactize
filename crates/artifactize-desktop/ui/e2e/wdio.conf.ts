@@ -6,10 +6,11 @@ import { SevereServiceError } from "webdriverio";
 import type { BatchLifecycle } from "./batch-lifecycle.ts";
 import { checkE2eApp, readCandidate } from "./build.ts";
 import { selectedScenarios } from "./catalog.ts";
+import { antigravityEvidence } from "./fixtures/antigravity.ts";
 import { own, type Owned } from "./fixtures/owned.ts";
 import { environment } from "./fixtures/repo.ts";
-import { appsAtOnce, displayEnvironment, displayScreenshot, fallbackImage, fallbackImageEnvironment, samePath, setVariable, startupImage, variable, type Environment } from "./platform.ts";
-import { asNativePath, embeddedPorts, exists, makeDirectory, nativePath, readBytes, readJson, suitePath, writeJson, writeText } from "./portable.ts";
+import { appsAtOnce, canFlushAcpTrace, displayEnvironment, displayScreenshot, fallbackImage, fallbackImageEnvironment, samePath, setVariable, startupImage, stopChatDaemons, variable, type Environment } from "./platform.ts";
+import { asNativePath, embeddedPorts, exists, makeDirectory, nativePath, readBytes, readJson, readTextIfExists, suitePath, writeJson, writeText } from "./portable.ts";
 import { APPS_UNRELEASED, COMPLETED, LAST_WINDOW, keepEvidence, type Context } from "./scenario.ts";
 
 const candidate = readCandidate();
@@ -21,6 +22,12 @@ if (selected.length > appsAtOnce || (selected.length > 1 && selected.some((item)
 const output = makeDirectory(asNativePath(variable("DESKTOP_TEST_BATCH_OUTPUT") ?? ""));
 const evidence = asNativePath(variable("DESKTOP_TEST_EVIDENCE_RUN") ?? nativePath(output, "evidence"));
 const owned: Owned[] = [];
+const acpFailures = new Map([
+  ["terminal-chat-and-agent-update", "Chat shows Fixture Pro is answering"],
+  ["chat-agent-run", "Chat shows Verify started on my own Artifactize server."],
+  ["chat-side", "the turn waits on its permission"],
+  ["settings-antigravity", "the CLI stayed signed out after cancellation"],
+]);
 // A scenario whose app is started again runs alone, as a second spec after its first: the
 // service starts the app again for it, as it does for any spec whose app has gone.
 const restarts = selected.some((item) => item.restarted);
@@ -167,7 +174,19 @@ export const config = {
           const input = await item.prepare(scope);
           // An app that quits in order records it there (exitsBy): a crash does not.
           const exits = makeDirectory(nativePath(scope.root, "app-exits"));
-          const env = { ...environment(input.fixture), ...displayEnvironment(), ARTIFACTIZE_NO_UPDATE_CHECK: "1", ARTIFACTIZE_E2E_EXIT_DIR: exits, ...input.env };
+          const env: Environment = { ...environment(input.fixture), ...displayEnvironment(), ARTIFACTIZE_NO_UPDATE_CHECK: "1", ARTIFACTIZE_E2E_EXIT_DIR: exits, ...input.env };
+          if (canFlushAcpTrace && acpFailures.has(item.id)) {
+            const request = nativePath(input.fixture.root, "acp-phase.request");
+            env.ARTIFACTIZE_E2E_ACP_TRACE = request;
+            scope.defer(async () => {
+              if (!exists(request)) return;
+              // The app has stopped; release only this fixture's daemon, which flushes its
+              // memory buffer on the same interrupt that normally ends its owned processes.
+              await stopChatDaemons(scope.root);
+              const trace = readTextIfExists(nativePath(input.fixture.root, "acp-phase.trace"));
+              writeText(nativePath(evidence, item.id, "acp-phase.txt"), trace ?? "No trace was flushed by the fixture daemon.\n");
+            });
+          }
           const app = asNativePath(input.app ?? candidate.app);
           if (!samePath(app, candidate.app)) checkE2eApp(app, scope.root, env);
           return { scope, input, env, app };
@@ -241,12 +260,23 @@ export const config = {
    * still runs; once its flow ended the app, the window as it was just before (LAST_WINDOW). */
   async afterTest(_test: unknown, _context: unknown, result: { passed: boolean; error?: Error }) {
     if (result.passed) return;
+    const failedAt = Date.now();
     const context = readJson(asNativePath(variable("DESKTOP_TEST_CONTEXT") ?? "")) as Context;
     const failure = result.error ? result.error.stack ?? result.error.message : "the test failed without an error";
     const shown = (globalThis as { browser?: WebdriverIO.Browser }).browser;
     const last = nativePath(context.root, LAST_WINDOW);
     const ended = shown?.sessionId === undefined && exists(last);
-    await keepEvidence(variable("DESKTOP_TEST_SCENARIO") ?? "", context.evidence, failure, ended ? readBytes(last) : shown);
+    const id = variable("DESKTOP_TEST_SCENARIO") ?? "";
+    let fixture = "";
+    if (context.env?.DESKTOP_TEST_AGY_PROGRAM) {
+      try { fixture = `\n--- Antigravity fixture timestamps ---\n${JSON.stringify(antigravityEvidence(context.fixture), null, 2)}`; }
+      catch { fixture = "\nCould not read Antigravity fixture timestamps."; }
+    }
+    await keepEvidence(id, context.evidence, failure + fixture, ended ? readBytes(last) : shown);
+    const phaseFailure = acpFailures.get(id);
+    if (canFlushAcpTrace && phaseFailure && failure.includes(`Error: ${phaseFailure}:`)) {
+      writeText(nativePath(context.fixture.root, "acp-phase.request"), `${failedAt}\n`);
+    }
   },
   mochaOpts: { timeout: Math.max(...selected.map((item) => item.timeout ?? 180000)) },
 };

@@ -160,6 +160,19 @@ pub(super) fn create_file(path: &Path, mode: libc::mode_t) -> io::Result<File> {
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
+/// Publish a staged native image with no write permission from its first directory entry.
+/// The exclusive creation descriptor can fill it without another writer opening its name.
+pub(in crate::platform) fn create_executable_image(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::PermissionsExt;
+
+    const OWNER_READ_EXECUTE: u32 = 0o500;
+    let file = create_file(path, OWNER_READ_EXECUTE as libc::mode_t)?;
+    require_no_grants(&file)?;
+    // Restore read/execute bits a restrictive umask may have removed, never write bits.
+    file.set_permissions(std::fs::Permissions::from_mode(OWNER_READ_EXECUTE))?;
+    Ok(file)
+}
+
 pub(in crate::platform) fn open_directory_for_acl(path: &Path) -> io::Result<File> {
     // O_EVTONLY does not require read permission, even when umask removed it on creation.
     OpenOptions::new()

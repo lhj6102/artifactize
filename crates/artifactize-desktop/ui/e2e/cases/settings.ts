@@ -117,12 +117,13 @@ export const scenarios: Scenario[] = [
     journeys: ["J-ONBOARD"],
     prepare: async (own) => {
       const fixture = await createRelease(own);
-      // Nothing set up: no key, no custom provider and no agent's CLI on PATH.
+      // An alias with no underlying key must not count as a connected provider.
+      cliJson(fixture, ["provider", "add", "work-alias", "--alias", "openai"]);
       const env = { ...environment(fixture), OPENAI_API_KEY: undefined, ANTHROPIC_API_KEY: undefined, GEMINI_API_KEY: undefined };
       return { fixture, args: ["--repo", fixture.repo], env, data: null };
     },
     run: async (app) => {
-      const shown = await app.settings.until((each) => each.tabs.some((tab) => tab.name === "Agents" && tab.selected), "Settings opened on Agents by itself");
+      const shown = await app.settings.until((each) => each.tabs.some((tab) => tab.name === "Agents" && tab.selected) && each.entries.some((entry) => entry.name === "work-alias"), "Settings opened on Agents by itself with the unconfigured alias");
       assert.ok(shown.entries.every((entry) => entry.connection !== "Connected"), "nothing is connected");
       await app.settings.close("Close");
       await app.graph.node("a:release");
@@ -279,7 +280,7 @@ export const scenarios: Scenario[] = [
       assert.match((await app.settings.setupFact("CLI")) ?? "", /1\.5\.0; needs 1\.5\.1$/, "its version and the version it needs");
       writeText(version, "not-a-version");
       await app.settings.button("Check again");
-      await app.until(async () => /Cannot read the Antigravity CLI version/.test((await app.settings.setupFact("CLI")) ?? ""), "the CLI's failed version probe");
+      await status((text) => text.startsWith("Cannot read the Antigravity CLI version"), "the CLI’s probe failure is not an old version");
       writeText(version, "1.5.1");
       await app.settings.button("Check again");
       await status((text) => text === "Not signed in", "Antigravity CLI signed out");

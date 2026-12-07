@@ -138,7 +138,7 @@ struct Generation {
 
 impl Generation {
     fn read(path: &Path) -> io::Result<Self> {
-        let meta = super::protected(path)?.metadata()?;
+        let meta = super::protected(path, super::RuntimePath::Input)?.metadata()?;
         Ok(Self {
             device: meta.dev(),
             inode: meta.ino(),

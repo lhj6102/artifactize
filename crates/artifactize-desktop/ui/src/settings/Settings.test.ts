@@ -165,6 +165,7 @@ const USAGE: UsageReport = {
 function backend(
   options: {
     statuses?: Record<string, AgentStatus>;
+    readStatus?: (id: string, stored: AgentStatus) => AgentStatus | Promise<AgentStatus>;
     prompt?: () => Promise<NativeStart<AgentPrompt, AgentStatus>>;
     wait?: () => Promise<AgentStatus>;
     login?: (token: string) => RemoteStatus | Error;
@@ -217,8 +218,10 @@ function backend(
     switch (cmd) {
       case "agents_catalog":
         return AGENTS;
-      case "agent_status":
-        return statuses[payload.agent as string];
+      case "agent_status": {
+        const id = payload.agent as string;
+        return options.readStatus?.(id, statuses[id]) ?? statuses[id];
+      }
       case "agent_login_start":
         if (payload.method === "browser") acpSignedIn = true;
         return 9;
@@ -490,17 +493,26 @@ describe("Settings", () => {
     expect(calls.find((call) => call.cmd === "agent_logout")?.args).toEqual({ agent: "claude" });
   });
 
-  it("reports a cancelled sign-in and offers signing in again", async () => {
+  it("reports a cancelled sign-in and waits for the CLI before offering to sign in again", async () => {
     let fail: (error: unknown) => void = () => {};
-    const calls = backend({ wait: () => new Promise((_, reject) => (fail = reject)) });
+    let held: Promise<AgentStatus> | undefined;
+    const calls = backend({
+      wait: () => new Promise((_, reject) => (fail = reject)),
+      readStatus: (id, stored) => id === "claude" && held ? held : stored,
+    });
     renderHosted(Settings, { active: true });
     await choose("Claude");
     await fireEvent.click(await screen.findByRole("button", { name: "Sign in" }));
     await waitFor(() => expect(calls.some((call) => call.cmd === "agent_login_wait")).toBe(true));
     await fireEvent.click(await screen.findByRole("button", { name: "Cancel sign-in" }));
     expect(calls.find((call) => call.cmd === "agent_login_cancel")?.args).toEqual({ signIn: 9 });
+    let checked: (status: AgentStatus) => void = () => {};
+    held = new Promise((done) => (checked = done));
     fail({ kind: "account", message: "Claude sign-in was cancelled." });
     expect((await screen.findByText("Claude sign-in was cancelled.")).classList.contains("error")).toBe(true);
+    expect(screen.getByTestId("agent-state").textContent).toBe("Checking sign-in…");
+    expect(screen.queryByRole("button", { name: "Sign in" })).toBeNull();
+    checked({ ...CLI("claude"), state: "signedOut" });
     await waitFor(() => expect(screen.getByRole("button", { name: "Sign in" }).hasAttribute("disabled")).toBe(false));
     expect(screen.getByTestId("agent-state").textContent).toBe("Not signed in");
   });
@@ -765,6 +777,11 @@ describe("Settings", () => {
     // Edit: the saved header by its name alone; removing it sends the removal only.
     await fireEvent.click(within(row).getByRole("button", { name: "Edit" }));
     const editing = screen.getByRole("form", { name: "MCP server" });
+    const agent = within(editing).getByLabelText<HTMLSelectElement>("Agent");
+    expect(agent.value).toBe("claude");
+    await fireEvent.change(agent, { target: { value: "codex" } });
+    await waitFor(() => expect(screen.getByTestId("mcp-accepts").textContent).toBe("Takes stdio, SSE"));
+    expect(agent.value).toBe("codex");
     expect(within(editing).getByLabelText<HTMLInputElement>("Name").value).toBe("docs-search");
     expect(within(editing).getByText("authorization")).toBeTruthy();
     expect(within(editing).getByLabelText<HTMLInputElement>("Value of authorization").placeholder).toBe("Saved; type to replace");

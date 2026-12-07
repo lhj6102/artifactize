@@ -166,6 +166,7 @@ impl Daemon {
                 _ = idle => break Ok(()),
             }
         };
+        artifactize_acp::platform::e2e_trace::flush_failed_fixture();
         self.shutdown.cancel();
         drop(listener);
         // Never abort admitted RPCs. A write may already be running on a SQLite worker.

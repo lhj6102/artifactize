@@ -360,6 +360,16 @@ async fn list(app: &App) -> Result<Vec<catalog::CatalogEntry>, Failure> {
     }
 }
 
+/// Added agents to check during onboarding; built-ins are checked with their own CLI status.
+pub(super) async fn added_agents(app: &App) -> Result<Vec<AgentId>, Failure> {
+    Ok(list(app)
+        .await?
+        .into_iter()
+        .filter(|entry| entry.tier != AgentTier::Preset)
+        .map(|entry| entry.id)
+        .collect())
+}
+
 /// The agent `id` as the catalog lists it after a change Chat accepted.
 async fn listed(
     app: &App,

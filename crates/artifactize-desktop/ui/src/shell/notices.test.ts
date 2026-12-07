@@ -59,6 +59,23 @@ describe("the bar's Chat count", () => {
     answer();
     await screen.findByRole("button", { name: "Chat, 1 waiting" });
   });
+
+  it("keeps a newer tally behind the conversation when it overtakes the event’s read", async () => {
+    const answers: (() => void)[] = [];
+    mockIPC((cmd) => cmd === "chat_open" ? new Promise((resolve) => { answers.push(() => resolve(null)); }) : null);
+    const { app } = renderHosted(BottomBar, { onsettings: () => {} });
+    app.chat.selected = finished.session;
+    app.chatAttention(told(1, 1, [finished]));
+    await waitFor(() => expect(answers).toHaveLength(1));
+    app.chatAttention(told(2, 1));
+    await waitFor(() => expect(answers).toHaveLength(2));
+    answers[0]();
+    await Promise.resolve();
+    flushSync();
+    expect(screen.queryByRole("button", { name: "Chat, 1 waiting" })).toBeNull();
+    answers[1]();
+    await screen.findByRole("button", { name: "Chat, 1 waiting" });
+  });
 });
 
 describe("Chat's notifications", () => {

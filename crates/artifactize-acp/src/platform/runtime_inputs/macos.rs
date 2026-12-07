@@ -1,11 +1,10 @@
 //! The native Mach-O dependency graph must stay in Apple's managed library roots.
 use std::{io, path::Path};
 
-use super::{protected_path, read_image, refused};
+use super::{protected_path, refused};
 
-pub(super) fn check(executable: &Path, expected: &str) -> io::Result<()> {
+pub(super) fn check(image: &[u8]) -> io::Result<()> {
     use goblin::mach::{Mach, SingleArch};
-    let image = read_image(executable, expected)?;
     let validate = |image: goblin::mach::MachO<'_>| -> io::Result<()> {
         for root in image.rpaths {
             protected_path(Path::new(root))?;
@@ -31,7 +30,7 @@ pub(super) fn check(executable: &Path, expected: &str) -> io::Result<()> {
         }
         Ok(())
     };
-    match Mach::parse(&image).map_err(io::Error::other)? {
+    match Mach::parse(image).map_err(io::Error::other)? {
         Mach::Binary(binary) => validate(binary),
         Mach::Fat(multi) => {
             for index in 0..multi.narches {

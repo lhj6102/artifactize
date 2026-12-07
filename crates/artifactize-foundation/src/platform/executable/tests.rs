@@ -365,3 +365,20 @@ async fn verified_launch_refuses_a_mismatched_working_directory_handle() {
         .await;
     assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::PermissionDenied));
 }
+
+#[test]
+fn executable_inspection_returns_the_hashed_bytes_and_refuses_a_short_limit() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("image");
+    std::fs::write(&path, b"abc").unwrap();
+    let open = || open_executable(&path).unwrap();
+    let (image, bytes) = Executable::inspect(&path, open(), 3).unwrap();
+    assert_eq!(bytes, b"abc");
+    assert_eq!(
+        image.sha256(),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert!(
+        matches!(Executable::inspect(&path, open(), 2), Err(error) if error.kind() == io::ErrorKind::InvalidData)
+    );
+}

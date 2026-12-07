@@ -3,9 +3,14 @@
 use std::{
     collections::BTreeSet,
     fs::File,
-    io::{self, Read},
+    io,
     path::{Path, PathBuf},
 };
+
+use artifactize_foundation::platform::executable::Executable;
+
+#[cfg(any(target_os = "linux", windows))]
+use std::io::Read;
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -15,6 +20,7 @@ mod macos;
 /// Allow large native provider CLIs, but bound untrusted native image metadata reads.
 const IMAGE_BYTES: u64 = 512 * 1024 * 1024;
 
+#[cfg(any(target_os = "linux", windows))]
 fn read_image(executable: &Path, expected: &str) -> io::Result<Vec<u8>> {
     use sha2::{Digest, Sha256};
     let mut image = Vec::new();
@@ -39,8 +45,15 @@ pub(super) fn refused() -> io::Error {
     )
 }
 
+/// A named bootstrap input must be immutable, and each ancestor must keep its name bound.
+#[derive(Clone, Copy)]
+pub(super) enum RuntimePath {
+    VolumeAncestor,
+    Input,
+}
+
 #[cfg(unix)]
-fn protected(path: &Path) -> io::Result<File> {
+fn protected(path: &Path, _kind: RuntimePath) -> io::Result<File> {
     use std::os::unix::fs::MetadataExt;
     let file = super::launch_source::open_absolute(path)?;
     let metadata = file.metadata()?;
@@ -53,16 +66,25 @@ fn protected(path: &Path) -> io::Result<File> {
 }
 
 #[cfg(windows)]
-fn protected(path: &Path) -> io::Result<File> {
+fn protected(path: &Path, kind: RuntimePath) -> io::Result<File> {
     let file = super::launch_source::open_absolute(path)?;
-    super::script_parent::verify_runtime(&file)?;
+    super::script_parent::verify_runtime(&file, kind)?;
     Ok(file)
 }
 
 fn protected_path(path: &Path) -> io::Result<PathBuf> {
     let path = super::canonicalize(path)?;
-    for ancestor in path.ancestors() {
-        protected(ancestor)?;
+    for entry in path.ancestors() {
+        // On Windows the volume root may allow people to create their own directories.
+        // That is safe only when opening a deeper input: keep the immediate parent
+        // protected too, since a runtime can discover new bootstrap files there.
+        let kind =
+            if entry.parent().is_none() && path.parent().is_some_and(|parent| parent != entry) {
+                RuntimePath::VolumeAncestor
+            } else {
+                RuntimePath::Input
+            };
+        protected(entry, kind)?;
     }
     Ok(path)
 }
@@ -86,7 +108,7 @@ pub(crate) fn python(executable: &Path) -> io::Result<()> {
 
 fn check_tree(path: &Path, remaining: &mut usize, seen: &mut BTreeSet<PathBuf>) -> io::Result<()> {
     *remaining = remaining.checked_sub(1).ok_or_else(refused)?;
-    let file = match protected(path) {
+    let file = match protected(path, RuntimePath::Input) {
         Ok(file) => file,
         Err(error) if super::files::is_link_refusal(&error) => {
             let target = protected_path(path)?;
@@ -206,9 +228,20 @@ pub(crate) fn native(path: &Path, expected: &str) -> io::Result<()> {
     linux::check(path, expected)
 }
 
+/// Read, validate and pin a native runtime. Darwin parses dependencies from the very bytes
+/// hashed into the launch proof, rather than reading the image a second time.
 #[cfg(target_os = "macos")]
-pub(crate) fn native(path: &Path, expected: &str) -> io::Result<()> {
-    macos::check(path, expected)
+pub(crate) fn snapshot(path: &Path, file: File) -> io::Result<Executable> {
+    let (executable, bytes) = Executable::inspect(path, file, IMAGE_BYTES)?;
+    macos::check(&bytes)?;
+    Ok(executable)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn snapshot(path: &Path, file: File) -> io::Result<Executable> {
+    let executable = Executable::from_file(path, file)?;
+    native(path, &executable.sha256())?;
+    Ok(executable)
 }
 
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]

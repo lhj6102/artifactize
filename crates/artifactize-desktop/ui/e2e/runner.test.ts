@@ -6,6 +6,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { PNG } from "pngjs";
 import { BatchLifecycle } from "./batch-lifecycle.ts";
 import { buildFolder, checkE2eApp, cleanup, runStep, stageCandidateBinaries, workspace } from "./build.ts";
+import { AGY_CHANGELOG_PROMPT, AGY_CHANGES_PROMPT, AGY_COMMIT_ASKED, AGY_PULL_REQUEST_ASKED, agyMessage } from "./fixtures/agy-protocol.ts";
 import { own } from "./fixtures/owned.ts";
 import { environment } from "./fixtures/repo.ts";
 import { checkForeground, nodeProgram, prepareProcessTrees, processRunning, programPath, processState, quarantineForeground, releaseForeground, samePath, survivingChildDetached, waitForProcessExit, withPathFirst, writeNodeCommand, xwdPng } from "./platform.ts";
@@ -285,5 +286,12 @@ it("reuses prepared process-tree resources across repeated steps and cleans them
     assert.equal(await runStep(nodeProgram, ["-e", "process.stdout.write('two')"], { env: process.env, cwd, capture: true }), "two");
   } finally {
     dispose();
+  }
+});
+
+it("routes a cold fixture prompt by its new message, not a previous turn or attached Run", () => {
+  for (const [prior, next] of [[AGY_CHANGES_PROMPT, AGY_CHANGELOG_PROMPT], [AGY_COMMIT_ASKED, `${AGY_PULL_REQUEST_ASKED} with evidence.\nDo not submit a Human sign-off.`]]) {
+    assert.equal(agyMessage([{ type: "text", text: `Prior turn:\nUser: ${prior}\n\nCurrent user message:\n${next}` }, { type: "resource", resource: { text: prior } }]), next);
+    assert.equal(agyMessage([{ type: "text", text: next }]), next);
   }
 });

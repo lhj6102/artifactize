@@ -333,6 +333,7 @@ async fn spawn_isolated_with<T, F>(
 where
     F: Future<Output = io::Result<T>>,
 {
+    let phase = platform::e2e_trace::Phase::begin("isolated spawn");
     let spec = spec.clone();
     let (launch_args, version_args) = match arguments {
         Arguments::Launch(args) => (args.to_vec(), None),
@@ -362,12 +363,16 @@ where
         ))
     })
     .await??;
+    phase.mark("plan staged");
     args.extend_from_slice(session_args);
     let script = stage.as_ref();
+    let at_gate = &phase;
     let registered = |admission| async move {
+        at_gate.mark("held before exec");
         if let Some(script) = script {
             Stage::verify_async(script).await?;
         }
+        at_gate.mark("stage checked");
         before_admit(admission).await
     };
     let (child, binding) = Launch {
@@ -379,6 +384,7 @@ where
     }
     .spawn_native_registered(console, registered)
     .await?;
+    phase.mark("spawn returned");
     Ok((
         IsolatedChild {
             child,
@@ -440,8 +446,11 @@ pub(crate) async fn run_update(
         }
         Ok(())
     };
+    // The launcher uses the platform's canonical spelling, which may remove the Windows
+    // verbatim prefix retained by Program. Compare in the launcher's spelling on both sides.
+    let installed = platform::canonicalize(program.canonical_path())?;
     check(program.path()).map_err(io::Error::other)?;
-    check(program.canonical_path()).map_err(io::Error::other)?;
+    check(&installed).map_err(io::Error::other)?;
     platform::launch_source::check_aliases(program.path(), check).map_err(io::Error::other)?;
     let mut env = env.into_owned();
     // Package managers and other tools the updater looks up must not come from a project either.
@@ -466,7 +475,7 @@ pub(crate) async fn run_update(
         false,
     )
     .map_err(io::Error::other)?;
-    if verified.fingerprint.resolved_executable != program.canonical_path() {
+    if verified.fingerprint.resolved_executable != installed {
         return Err(io::Error::other(
             "The installed ACP updater changed during admission.",
         ));

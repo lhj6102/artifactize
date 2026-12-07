@@ -2,7 +2,7 @@
 //! native image and every launch input are attested before consent and rebuilt at admission.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
     fs::File,
     io::{self, Read, Seek, SeekFrom, Write},
@@ -80,7 +80,9 @@ pub(crate) struct Sources {
 
 impl Sources {
     pub(crate) fn discover(workspace: Option<&Path>) -> io::Result<Self> {
-        let identity = workspace.map(workspace::identify).unwrap_or_default();
+        let identity = workspace
+            .map(workspace::launch_identity)
+            .unwrap_or_default();
         Self::new(workspace, &identity)
     }
 
@@ -98,17 +100,19 @@ impl Sources {
                 "Cannot verify launch inputs inside the workspace’s repository without trusted Git metadata.",
             ));
         }
-        let mut repository: Vec<_> = enclosing
-            .into_iter()
-            .chain(identity.worktree_path.clone())
-            .collect();
+        let mut repository = Vec::new();
+        let mut add = |path| {
+            if workspace.as_ref() != Some(&path) && !repository.contains(&path) {
+                repository.push(path);
+            }
+        };
+        for path in enclosing.into_iter().chain(identity.worktree_path.clone()) {
+            add(path);
+        }
         if let Some(common) = &identity.common_dir {
-            repository.push(common.clone());
+            add(common.clone());
             for checkout in workspace::launch_worktrees(common)? {
-                let root = platform::canonicalize(&checkout.path)?;
-                if !repository.contains(&root) {
-                    repository.push(root);
-                }
+                add(platform::canonicalize(&checkout.path)?);
             }
         }
         Ok(Self {
@@ -118,17 +122,46 @@ impl Sources {
     }
 
     pub(crate) fn check(&self, path: &Path) -> Result<(), LaunchError> {
+        self.check_with(path, platform::is_within)
+    }
+
+    fn check_with(
+        &self,
+        path: &Path,
+        mut is_within: impl FnMut(&Path, &Path) -> bool,
+    ) -> Result<(), LaunchError> {
         let mut roots = self
             .workspace
             .iter()
             .map(|root| ("workspace", root))
             .chain(self.repository.iter().map(|root| ("repository", root)));
-        if let Some((kind, root)) = roots.find(|(_, root)| platform::is_within(path, root)) {
+        if let Some((kind, root)) = roots.find(|(_, root)| is_within(path, root)) {
             return Err(LaunchError::RepositorySource(format!(
                 "Refusing ACP launch input {} located inside the {kind} {}. Configure an agent installed outside the workspace and its repository.",
                 platform::path_text(path),
                 platform::path_text(root)
             )));
+        }
+        Ok(())
+    }
+
+    /// PATH often contains many entries with the same prefixes. Inspect each distinct
+    /// spelling once while still rejecting a repository anywhere in its alias chain.
+    fn check_search_path(&self, search: &OsStr) -> Result<(), LaunchError> {
+        let mut inspected = platform::paths::PathInspection::default();
+        let mut aliases = platform::launch_source::PathAliases::default();
+        let mut check =
+            |path: &Path| self.check_with(path, |path, root| inspected.is_within(path, root));
+        let mut checked = BTreeSet::new();
+        for directory in std::env::split_paths(search).filter(|directory| directory.is_absolute()) {
+            if !checked.insert(directory.as_os_str().to_owned()) {
+                continue;
+            }
+            check(&directory)?;
+            let target = aliases.target(&directory, &mut check)?;
+            if target.as_os_str() != directory.as_os_str() {
+                check(&target)?;
+            }
         }
         Ok(())
     }
@@ -309,6 +342,19 @@ pub(crate) struct Launcher {
     node: Option<NodeCatalogs>,
 }
 
+// Tests count actual plans on the requesting thread, not time or host subprocesses.
+#[cfg(test)]
+std::thread_local! {
+    static PLANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn count_plans<T>(operate: impl FnOnce() -> T) -> (T, usize) {
+    let previous = PLANS.replace(0);
+    let result = operate();
+    (result, PLANS.replace(previous))
+}
+
 impl Launcher {
     pub fn plan(
         spec: &AgentSpec,
@@ -318,6 +364,9 @@ impl Launcher {
         env: &Environment,
         stage: bool,
     ) -> Result<Self, LaunchError> {
+        #[cfg(test)]
+        PLANS.set(PLANS.get() + 1);
+        let phase = platform::e2e_trace::Phase::begin("launch plan");
         let worktree = sources.workspace.as_deref();
         let resolution = crate::workspace::isolated_probe("artifactize-resolve-", worktree)
             .map_err(|error| format!("Cannot create executable resolution tempdir: {error}."))?;
@@ -332,16 +381,12 @@ impl Launcher {
         {
             sources.check_explicit_operands(value)?;
         }
+        phase.mark("sources selected");
         if let Some(search) = platform::environment::lookup(env, "PATH") {
-            for directory in
-                std::env::split_paths(search).filter(|directory| directory.is_absolute())
-            {
-                sources.check(&directory)?;
-                sources.check(&platform::paths::resolve_target(&directory)?)?;
-                platform::launch_source::check_aliases(&directory, |alias| sources.check(alias))?;
-            }
+            sources.check_search_path(search)?;
         }
-        Self::open(
+        phase.mark("PATH checked");
+        let plan = Self::open(
             spec,
             (declared, command),
             arguments,
@@ -349,7 +394,13 @@ impl Launcher {
             sources,
             env,
             stage.then_some(worktree.unwrap_or(cwd)),
-        )
+        );
+        phase.mark(if plan.is_ok() {
+            "plan ready"
+        } else {
+            "plan refused"
+        });
+        plan
     }
 
     pub(crate) fn add_stage(
@@ -424,9 +475,7 @@ impl Launcher {
             if platform::image::unresolved_runner(&command, args) {
                 return Err(UNSUPPORTED.into());
             }
-            let executable =
-                Executable::from_file(&command, image).map_err(|error| error.to_string())?;
-            platform::runtime_inputs::native(&command, &executable.sha256())?;
+            let executable = platform::runtime_inputs::snapshot(&command, image)?;
             // Catalog presets name the provider's direct CLI; other native entries must
             // name an independently pinned native artifact. Do not bless an arbitrary
             // launcher merely because it does not match one of the recognized wrappers.
@@ -554,8 +603,7 @@ impl Script<'_> {
         if !platform::image::native(&mut image).map_err(|error| error.to_string())? {
             return Err(UNSUPPORTED.into());
         }
-        let executable = snapshot(&runtime_path, image)?;
-        platform::runtime_inputs::native(&runtime_path, &executable.sha256())?;
+        let executable = platform::runtime_inputs::snapshot(&runtime_path, image)?;
         let draft = stage.map(platform::script_stage::Draft::new).transpose()?;
         let mut snapshot = Snapshot::new(draft, sources);
         snapshot.field(b"acp-script-launch-v3");
@@ -913,15 +961,6 @@ impl<'a> Snapshot<'a> {
         }
         Ok(())
     }
-}
-
-fn snapshot(path: &Path, file: File) -> Result<Executable, String> {
-    Executable::from_file(path, file).map_err(|error| {
-        format!(
-            "Cannot read ACP executable {}: {error}.",
-            platform::path_text(path)
-        )
-    })
 }
 
 #[cfg(test)]

@@ -110,6 +110,7 @@ export class AppState {
   chatCount = $state(0);
   /** The newest telling of the Chat count taken in. */
   #told = 0;
+  #chatAttentionRead = Promise.resolve();
   /** Whether Chat's signals and failed scheduled verifies reach the system's notifications
    * while the window is behind. */
   readonly notices = new Notices();
@@ -207,8 +208,13 @@ export class AppState {
     // A telling that arrives after a newer one changes nothing.
     if (told.sequence <= this.#told) return;
     this.#told = told.sequence;
-    const held = told.signals.some((signal) => signal.session === this.chat.selected);
-    void (held ? this.chat.read() : Promise.resolve()).then(() => {
+    const selected = this.chat.selected;
+    // A tally may overtake the event that carried its signal. It still cannot put a new
+    // badge ahead of the held conversation, or skip a read already waiting on that turn.
+    if (selected !== null && (told.count > this.chatCount || told.signals.some((signal) => signal.session === selected))) {
+      this.#chatAttentionRead = this.chat.readForAttention();
+    }
+    void this.#chatAttentionRead.then(() => {
       if (this.#told === told.sequence) this.chatCount = told.count;
     });
     for (const { title, body } of this.notices.due(told.signals, this.focused)) {
@@ -348,7 +354,8 @@ export class AppState {
     }
     m.runRead = null;
     m.shown = { kind: "run", branch, run };
-    m.opened = node === null ? null : { source: { kind: "run", run }, node, tab };
+    if (node !== null) m.opened = { source: { kind: "run", run }, node, tab };
+    else if (m.opened?.source.kind !== "run" || m.opened.source.run !== run) m.opened = null;
   }
 
   /** The backend's launch arrived: remember it; the first snapshot opens what it asks for. */
