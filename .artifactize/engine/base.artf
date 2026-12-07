@@ -10,9 +10,10 @@ artf base-foundation = rust-crate!(
       instruction = """
         Read the Review invariants of @{artf spec-foundation}. Review only production code
         of @{artf self}. For FND-ADMISSION, check that each primitive belongs in the Base.
-        For FND-SPAWN-IDENTITY, trace verification and spawn; report a concrete path that
-        can run a different executable within the clause's stated guarantees. On macOS only,
-        hostile same-user content changes are outside the guarantee; protection against
+        For FND-SPAWN-IDENTITY, identify the file and bytes the caller verified, then trace
+        them to native execution. Report a concrete path that can violate the clause, naming
+        the verified file and explaining how the executed image diverges from it. On macOS
+        only, hostile same-user content changes are outside the guarantee; protection against
         other operating-system users and the Linux and Windows guarantees are unchanged.
         Each issue names the clause and the violating code. Boundary and Guarantee clauses
         have their own checks.
