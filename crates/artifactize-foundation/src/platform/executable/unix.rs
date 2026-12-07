@@ -54,6 +54,40 @@ pub fn same_directory(dir: &File, path: &Path) -> io::Result<bool> {
 mod image;
 pub(in crate::platform) mod interpreter;
 
+/// An operation-local Darwin stage whose bytes can be attested before the exec gate.
+#[cfg(target_os = "macos")]
+pub(super) struct StagedImage {
+    image: image::Image,
+    images: image::Images,
+}
+
+#[cfg(target_os = "macos")]
+impl StagedImage {
+    pub(super) fn copy(mut source: impl io::Read) -> io::Result<Self> {
+        let mut images = image::Images::new()?;
+        let mut source = io::BufReader::with_capacity(super::COPY_BUFFER, &mut source);
+        let image = images.stage_from(&mut source)?;
+        Ok(Self { image, images })
+    }
+
+    #[cfg(test)]
+    pub(super) fn path(&self) -> &Path {
+        &self.image.path
+    }
+
+    pub(super) fn inspect<T>(
+        &mut self,
+        limit: u64,
+        observe: impl FnOnce(&mut dyn io::Read) -> io::Result<T>,
+    ) -> io::Result<(super::DigestBytes, T)> {
+        use std::io::{Seek, SeekFrom};
+        let result = super::inspect_digest(&mut self.image.file, limit, observe)?;
+        self.image.file.seek(SeekFrom::Start(0))?;
+        self.image.check_binding()?;
+        Ok(result)
+    }
+}
+
 /// Bind the working directory by descriptor and every image in the interpreter chain
 /// to bytes protected from replacement. The kernel never opens the source script or
 /// its shebang pathname in the fork-to-exec interval.
@@ -64,6 +98,8 @@ pub(super) fn prepare(launch: Launch<'_>, kind: ImageKind) -> io::Result<Prepare
                 path,
                 mut file,
                 digest,
+                #[cfg(target_os = "macos")]
+                    staged: inspected,
             },
         cwd,
         directory,
@@ -78,11 +114,27 @@ pub(super) fn prepare(launch: Launch<'_>, kind: ImageKind) -> io::Result<Prepare
     }
     let cwd_fd = directory.as_raw_fd();
     #[cfg(target_os = "linux")]
-    let mut images = image::Images::new();
-    #[cfg(not(target_os = "linux"))]
-    let mut images = image::Images::new()?;
-    let mut staged = images.stage(&mut file)?;
-    staged.verify_contents(digest)?;
+    let (mut images, mut staged) = {
+        let mut images = image::Images::new();
+        let mut staged = images.stage(&mut file)?;
+        staged.verify_contents(digest)?;
+        (images, staged)
+    };
+    #[cfg(target_os = "macos")]
+    let (mut images, mut staged) = match inspected {
+        Some(StagedImage { image, images }) => {
+            // The digest and bootstrap data came from this exact staged file. Retain
+            // its binding through the pre-exec check, without staging a second image.
+            image.check_binding()?;
+            (images, image)
+        }
+        None => {
+            let mut images = image::Images::new()?;
+            let mut staged = images.stage(&mut file)?;
+            staged.verify_contents(digest)?;
+            (images, staged)
+        }
+    };
     let mut original = path;
     let mut args = args.to_vec();
 

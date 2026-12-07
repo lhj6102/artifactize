@@ -65,7 +65,6 @@ impl Images {
         })
     }
 
-    #[cfg(target_os = "linux")]
     pub fn stage(&mut self, source: &mut File) -> io::Result<Image> {
         source.seek(SeekFrom::Start(0))?;
         self.stage_from(source)
@@ -88,11 +87,10 @@ impl Images {
     }
 
     #[cfg(not(target_os = "linux"))]
-    pub fn stage(&mut self, source: &mut File) -> io::Result<Image> {
+    pub fn stage_from(&mut self, source: &mut impl io::Read) -> io::Result<Image> {
         let path = self.directory.path().join(format!("image-{}", self.count));
         self.count += 1;
         let mut target = crate::platform::private::macos::create_executable_image(&path)?;
-        source.seek(SeekFrom::Start(0))?;
         io::copy(source, &mut target)?;
         drop(target);
         Image::new(super::open_executable(&path)?, path)
