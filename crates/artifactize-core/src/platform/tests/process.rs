@@ -192,15 +192,17 @@ pub(crate) fn pipe_grace_armed() {
 #[cfg(unix)]
 struct Left {
     record: std::path::PathBuf,
+    release: std::path::PathBuf,
     armed: bool,
     identity: std::sync::Arc<std::sync::Mutex<Option<(u32, u64)>>>,
 }
 
 #[cfg(unix)]
 impl Left {
-    fn new(record: std::path::PathBuf) -> Self {
+    fn new(record: std::path::PathBuf, release: std::path::PathBuf) -> Self {
         Self {
             record,
+            release,
             armed: true,
             identity: std::sync::Arc::new(std::sync::Mutex::new(None)),
         }
@@ -226,6 +228,9 @@ impl Drop for Left {
         if !self.armed {
             return;
         }
+        // Release the waiting child first so even an early unwind without a recorded birth
+        // identity never kills an unrelated PID or leaves the child stranded.
+        let _ = std::fs::write(&self.release, "go");
         let target = self
             .identity
             .lock()
@@ -236,31 +241,18 @@ impl Drop for Left {
                     .ok()
                     .and_then(|record| parse_recorded_process(&record))
             });
-        // Without a recorded process id the step started no process.
-        let Some((pid, start_time)) = target else {
+        // Without a verified birth identity, never risk signaling an unrelated recycled PID.
+        let Some((pid, Some(start_time))) = target else {
             return;
         };
-        if let Some(start_time) = start_time {
-            if !crate::test_os::same_process_running(pid, start_time) {
-                return;
-            }
-            crate::test_os::kill(pid);
-            // Its new parent reaps it; a panic here would abort an unwinding test, so the wait
-            // only stops at the watchdog.
-            let killed = std::time::Instant::now();
-            while crate::test_os::same_process_running(pid, start_time)
-                && killed.elapsed() < WATCHDOG
-            {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            return;
-        }
-        if !crate::test_os::running(pid) {
+        if !crate::test_os::same_process_running(pid, start_time) {
             return;
         }
         crate::test_os::kill(pid);
+        // Its new parent reaps it; a panic here would abort an unwinding test, so the wait
+        // only stops at the watchdog.
         let killed = std::time::Instant::now();
-        while !crate::test_os::gone(pid) && killed.elapsed() < WATCHDOG {
+        while crate::test_os::same_process_running(pid, start_time) && killed.elapsed() < WATCHDOG {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
@@ -273,11 +265,18 @@ impl Drop for Left {
 async fn output_of_a_descendant_that_leaves_the_session_is_collected() {
     let scratch = crate::test_os::tempdir();
     let record = scratch.path().join("left");
+    let release = scratch.path().join("release");
     // Declared after `scratch`, so it is dropped first.
-    let mut left = Left::new(record.clone());
+    let mut left = Left::new(record.clone(), release.clone());
     let command = Command {
         program: crate::test_os::steps().into(),
-        args: vec!["print".into(), "done".into(), "leave".into(), record.into()],
+        args: vec![
+            "print".into(),
+            "done".into(),
+            "leave".into(),
+            record.into(),
+            release.into(),
+        ],
         cwd: scratch.path().to_owned(),
         env: BTreeMap::from([("PATH".into(), crate::test_os::path())]),
         timeout: WATCHDOG,

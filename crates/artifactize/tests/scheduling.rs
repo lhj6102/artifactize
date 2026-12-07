@@ -123,6 +123,9 @@ impl Fixture {
         let mut command = Command::new(support::os::cli());
         // Its own process group, so Ctrl-Break reaches it alone on Windows.
         support::os::new_group(&mut command)
+            .env("ARTIFACTIZE_REMOTE", "off")
+            .env_remove("ARTIFACTIZE_REMOTE_TOKEN")
+            .env_remove("ARTIFACTIZE_REMOTE_SHARE")
             .arg("--repo")
             .arg(&self.repo)
             .arg("--state-dir")
@@ -270,6 +273,9 @@ async fn ipc_budget_decision_is_idempotent_while_an_execution_remains_running() 
             .unwrap();
             fixture._root.track(&fixture.state, &other);
             let output = Command::new(support::os::cli())
+                .env("ARTIFACTIZE_REMOTE", "off")
+                .env_remove("ARTIFACTIZE_REMOTE_TOKEN")
+                .env_remove("ARTIFACTIZE_REMOTE_SHARE")
                 .args(["verify", "--wait", "--all", "--json"])
                 .arg("--repo")
                 .arg(&other)

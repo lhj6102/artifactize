@@ -1090,7 +1090,8 @@ async fn c2_retiring_a_deferred_follower_preserves_its_original_in_another_tree(
     let newer = follower.submit(&[], None);
     follower.settled(&newer).await;
     // The older follower's request is retired by its own Run's settling, which may come after
-    // the newer Run's: wait for its saved state to change.
+    // the newer Run's: wait for its saved state to change within the fixture failure bound.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
     let retired = loop {
         let read = store::read_request(&follower.state, joined.requests[0].id.as_str())
             .await
@@ -1098,6 +1099,11 @@ async fn c2_retiring_a_deferred_follower_preserves_its_original_in_another_tree(
         if read.request.error_code().is_some() {
             break read;
         }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for follower request {} to retire: {read:?}",
+            joined.requests[0].id
+        );
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     };
     assert_eq!(

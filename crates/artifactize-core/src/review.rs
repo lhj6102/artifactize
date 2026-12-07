@@ -248,6 +248,18 @@ impl Job {
         cancel: CancellationToken,
         log: log::Sink,
     ) -> Outcome {
+        self.run_in(state, reviewer, cancel, log, None).await
+    }
+
+    #[doc(hidden)]
+    pub async fn run_in(
+        self,
+        state: PathBuf,
+        reviewer: crate::types::ReviewerId,
+        cancel: CancellationToken,
+        log: log::Sink,
+        caller_env: Option<&std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>>,
+    ) -> Outcome {
         match self {
             Job::Claim { id } => {
                 let result = async {
@@ -332,20 +344,33 @@ impl Job {
                     }
                     match answer {
                         Answer::Explicit(result) => {
-                            human::submit_and_publish(&state, &id, &reviewer, &result, cancel).await
+                            human::submit_and_publish_in(
+                                &state, &id, &reviewer, &result, cancel, caller_env,
+                            )
+                            .await
                         }
                         Answer::ExplicitWithoutDraft(result) => {
-                            human::publish_explicit_without_draft(
-                                &state, &id, &reviewer, &result, cancel,
+                            human::publish_explicit_without_draft_in(
+                                &state, &id, &reviewer, &result, cancel, caller_env,
                             )
                             .await
                         }
                         Answer::SavedDraft => {
-                            human::publish_saved_draft(&state, &id, &reviewer, None, cancel).await
+                            human::publish_saved_draft_in(
+                                &state, &id, &reviewer, None, cancel, caller_env,
+                            )
+                            .await
                         }
                         Answer::PreparedDraft(draft) => {
-                            human::publish_saved_draft(&state, &id, &reviewer, Some(draft), cancel)
-                                .await
+                            human::publish_saved_draft_in(
+                                &state,
+                                &id,
+                                &reviewer,
+                                Some(draft),
+                                cancel,
+                                caller_env,
+                            )
+                            .await
                         }
                     }
                     .map(Box::new)

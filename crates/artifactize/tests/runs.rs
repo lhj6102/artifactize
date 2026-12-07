@@ -51,7 +51,9 @@ impl Fixture {
         }
     }
     fn context(&self) -> runs::Context {
-        runs::Context::new(&self.repo, Some(&self.state), &support::os::cli()).unwrap()
+        runs::Context::new(&self.repo, Some(&self.state), &support::os::cli())
+            .unwrap()
+            .without_remote()
     }
     fn command(&self) -> Command {
         let mut command = Command::new(support::os::cli());
@@ -60,7 +62,9 @@ impl Fixture {
             .arg(&self.repo)
             .arg("--state-dir")
             .arg(&self.state)
-            .env("ARTIFACTIZE_REMOTE", "off");
+            .env("ARTIFACTIZE_REMOTE", "off")
+            .env_remove("ARTIFACTIZE_REMOTE_TOKEN")
+            .env_remove("ARTIFACTIZE_REMOTE_SHARE");
         command
     }
     fn submit(&self, key: Option<&str>) -> RunId {
@@ -233,11 +237,7 @@ async fn a1_submit_watch_disposal_and_explicit_cancel_preserve_run_and_evidence(
         "watch-attempt",
     ]);
     let confirm_attachment = |watcher: &mut owned_run::Watcher| {
-        use std::io::BufRead;
-        let mut announced = String::new();
-        std::io::BufReader::new(watcher.stderr.take().unwrap())
-            .read_line(&mut announced)
-            .unwrap();
+        let announced = watcher.first_stderr_line(WAIT_BOUND).unwrap();
         assert!(
             announced.starts_with(&format!("Started {run} ")),
             "{announced}"

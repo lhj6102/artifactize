@@ -136,23 +136,44 @@ pub async fn status(
     options: &VerifyOptions,
     cancellation: CancellationToken,
 ) -> Result<StatusView, String> {
+    status_in(repo, state_dir, selection, options, cancellation, None).await
+}
+
+#[doc(hidden)]
+pub async fn status_in(
+    repo: &Path,
+    state_dir: Option<&Path>,
+    selection: &Selection,
+    options: &VerifyOptions,
+    cancellation: CancellationToken,
+    caller_env: Option<&BTreeMap<std::ffi::OsString, std::ffi::OsString>>,
+) -> Result<StatusView, String> {
     // Options are checked before anything is read.
     super::fingerprint_parallelism(options)?;
     let config = read_workspace_declarations(repo).map_err(|error| error.to_string())?;
-    scan(config, state_dir, selection, options, cancellation, None)
-        .await
-        .map(|(view, _)| view)
+    scan_in(
+        config,
+        state_dir,
+        selection,
+        options,
+        cancellation,
+        None,
+        caller_env,
+    )
+    .await
+    .map(|(view, _)| view)
 }
 
 /// [`status`] of a workspace configuration already read, with the claims it found by eval.
 /// With `publish`, what it knows is handed there as its fingerprints come in.
-pub(crate) async fn scan(
+pub(crate) async fn scan_in(
     mut config: crate::config::RepoConfig,
     state_dir: Option<&Path>,
     selection: &Selection,
     options: &VerifyOptions,
     cancellation: CancellationToken,
     publish: Option<Publish<'_>>,
+    caller_env: Option<&BTreeMap<std::ffi::OsString, std::ffi::OsString>>,
 ) -> Result<(StatusView, BTreeMap<crate::config::EvalId, Claim>), String> {
     let parallelism = super::fingerprint_parallelism(options)?;
     // The forecast needs resolved declarations, not the expansion's syntax and sources.
@@ -171,7 +192,7 @@ pub(crate) async fn scan(
     let remote = if options.force {
         None
     } else {
-        Session::open(Some(&state), Some(&config.root))?
+        Session::open_with_env(Some(&state), Some(&config.root), caller_env)?
     };
     let targets: BTreeSet<_> = evals
         .iter()

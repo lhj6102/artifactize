@@ -317,6 +317,7 @@ pub async fn scan(
             &Selection::All,
             cancellation,
             |_| {},
+            None,
         )
         .await?;
         publish(current.clone());
@@ -336,10 +337,31 @@ pub async fn scan_scope(
     cancellation: CancellationToken,
     progress: impl FnMut(usize) + Send,
 ) -> Result<Current, String> {
+    scan_scope_in(repo, state, selection, sites, cancellation, progress, None).await
+}
+
+pub(crate) async fn scan_scope_in(
+    repo: &Path,
+    state: &Path,
+    selection: &Selection,
+    sites: Option<Arc<crate::config::SiteIndex>>,
+    cancellation: CancellationToken,
+    progress: impl FnMut(usize) + Send,
+    caller_env: Option<&BTreeMap<std::ffi::OsString, std::ffi::OsString>>,
+) -> Result<Current, String> {
     let result = async {
         let config = read_config(repo, selection, sites).await?;
         let current = declared(&config);
-        scan_config(config, current, state, selection, cancellation, progress).await
+        scan_config(
+            config,
+            current,
+            state,
+            selection,
+            cancellation,
+            progress,
+            caller_env,
+        )
+        .await
     }
     .await;
     crate::platform::release_free_memory();
@@ -377,14 +399,16 @@ async fn scan_config(
     selection: &Selection,
     cancellation: CancellationToken,
     mut progress: impl FnMut(usize) + Send,
+    caller_env: Option<&BTreeMap<std::ffi::OsString, std::ffi::OsString>>,
 ) -> Result<Current, String> {
-    let (status, cached) = crate::project::scan(
+    let (status, cached) = crate::project::scan_in(
         config,
         Some(state),
         selection,
         &VerifyOptions::default(),
         cancellation,
         Some(&mut progress),
+        caller_env,
     )
     .await?;
     current.apply_status(&status, &cached);

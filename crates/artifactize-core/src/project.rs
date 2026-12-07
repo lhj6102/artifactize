@@ -3,7 +3,9 @@
 pub mod selection;
 
 mod status;
-pub(crate) use status::scan;
+pub(crate) use status::scan_in;
+#[doc(hidden)]
+pub use status::status_in;
 pub use status::{
     ArtifactCondition, ArtifactState, Counts, EvalCondition, EvalState, StatusView, VerifyAction,
     status,

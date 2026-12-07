@@ -334,6 +334,9 @@ fn default_state_uses_one_database_and_errors_do_not_invent_results() {
     support::os::link_dir(&fixture.repo, &alias);
     let output = Command::new(support::os::cli())
         .env("ARTIFACTIZE_STATE_HOME", &fixture.home)
+        .env("ARTIFACTIZE_REMOTE", "off")
+        .env_remove("ARTIFACTIZE_REMOTE_TOKEN")
+        .env_remove("ARTIFACTIZE_REMOTE_SHARE")
         .arg("--repo")
         .arg(&alias)
         .args(["verify", "--wait", "--all", "--json"])

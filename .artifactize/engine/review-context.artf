@@ -20,6 +20,8 @@ artf verify-test-review-context : files = {
     "crates/artifactize/publish.mjs", "examples", "harness/hey-arti",
     // The hey-arti harness the CLI tests run reads the skill it checks.
     "agent-plugin/skills/hey-arti/SKILL.md",
+    // The synthetic performance benchmark reads its contract table from this spec.
+    "project-specs/perf-complexity.md",
   ]
   basis = true
 }

@@ -24,6 +24,7 @@ struct Fixture {
     repo: PathBuf,
     state: PathBuf,
     launched_pid: PathBuf,
+    launched_release: PathBuf,
 }
 
 impl Fixture {
@@ -31,6 +32,7 @@ impl Fixture {
         let root = owned_run::Root::from(support::os::tempdir());
         let repo = root.path().join("repo");
         let launched_pid = root.path().join("launched.pid");
+        let launched_release = root.path().join("launched.release");
         let child = repo.join("child");
         fs::create_dir_all(&child).unwrap();
         // Beside the child rather than around it, so that the child is no part of it.
@@ -60,7 +62,12 @@ impl Fixture {
                         "description":"Launch",
                         "kind":"launch",
                         "command":support::os::steps(),
-                        "args":["pid", support::os::path_text(&launched_pid), "block"],
+                        "args":[
+                            "pid",
+                            launched_pid.to_str().unwrap(),
+                            "wait",
+                            launched_release.to_str().unwrap(),
+                        ],
                     },
                 },
             },
@@ -105,6 +112,7 @@ impl Fixture {
             state,
             root,
             launched_pid,
+            launched_release,
         }
     }
 
@@ -118,6 +126,9 @@ impl Fixture {
         // name `cat` and `true` for PATH to find.
         support::os::new_group(&mut command)
             .env("PATH", support::os::path())
+            .env("ARTIFACTIZE_REMOTE", "off")
+            .env_remove("ARTIFACTIZE_REMOTE_TOKEN")
+            .env_remove("ARTIFACTIZE_REMOTE_SHARE")
             .current_dir(self.root.path())
             .arg("--state-dir")
             .arg(&self.state);
@@ -411,6 +422,7 @@ fn fingerprint_cli_claim_tool_correctable_submission_and_next_verify() {
     assert!(tool.status.success());
     assert!(String::from_utf8_lossy(&tool.stdout).contains("review-v1"));
     let mut launched = owned_run::Processes::protect(&fixture.root);
+    let release_gate = owned_run::FileGate::new(fixture.launched_release.clone());
     let launch = fixture
         .command()
         .args(["request", "tool", id, "child-tools_open_child"])
@@ -430,6 +442,7 @@ fn fingerprint_cli_claim_tool_correctable_submission_and_next_verify() {
         .parse()
         .unwrap();
     launched.own(launched_pid);
+    release_gate.release().unwrap();
     launched.release().unwrap();
     // GREEN takes no issue and RED needs one; a refusal never echoes the review.
     for (args, expected) in [

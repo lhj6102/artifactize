@@ -368,13 +368,14 @@ impl Fixture {
         selection: &Selection,
         sites: Arc<config::SiteIndex>,
     ) -> live::Current {
-        live::scan_scope(
+        live::scan_scope_in(
             &self.repo,
             &self.state,
             selection,
             Some(sites),
             CancellationToken::new(),
             |_| {},
+            Some(&isolated_env()),
         )
         .await
         .unwrap()
@@ -461,12 +462,14 @@ async fn human_actions(
     let state = &fixture.state;
     let reviewer = "perf-fixture".parse::<ReviewerId>().unwrap();
     let (log, mut events) = review::log::channel();
+    let env = isolated_env();
     let run_job = |job: Job| {
-        job.run(
+        job.run_in(
             state.clone(),
             reviewer.clone(),
             CancellationToken::new(),
             log.clone(),
+            Some(&env),
         )
     };
 

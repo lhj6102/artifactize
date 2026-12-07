@@ -73,6 +73,9 @@ impl Fixture {
         command
             // The declarations name `true`, `false` and `printf` for PATH to find.
             .env("PATH", support::os::path())
+            .env("ARTIFACTIZE_REMOTE", "off")
+            .env_remove("ARTIFACTIZE_REMOTE_TOKEN")
+            .env_remove("ARTIFACTIZE_REMOTE_SHARE")
             .arg("--repo")
             .arg(&self.repo)
             .arg("--state-dir")
