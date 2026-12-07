@@ -6,10 +6,11 @@ import { emit } from "@tauri-apps/api/event";
 import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/svelte";
 import { afterEach, beforeAll, expect, it, vi } from "vitest";
 import { tick } from "svelte";
-import { events } from "../ipc/client";
+import { commands, events } from "../ipc/client";
 import type {
   ChatAgentAvailability,
   ChatAgentCatalogEntry,
+  ChatAgentSessions,
   ChatBlock,
   ChatCommitOffer,
   ChatMentions,
@@ -23,6 +24,7 @@ import type {
 } from "../ipc/client";
 import { renderHosted } from "../test-host";
 import ChatMode from "./ChatMode.svelte";
+import { ChatModeState } from "./chat-state.svelte";
 import { branch, branchKey, browseView, runChip } from "../monitor/fixtures";
 
 vi.mock("../monitor/layout", () => ({
@@ -2311,4 +2313,32 @@ it("offers Commit with evidence only for an agent's session, and not while its t
   const item = await screen.findByRole("menuitem", { name: "Commit with evidence…" });
   expect(item.getAttribute("aria-disabled")).toBe("true");
   expect(item.getAttribute("title")).toBe("Stop the running turn first");
+});
+
+
+it.each([false, true])("moves an imported agent session out of the saved list without a redundant probe (concurrent refresh: %s)", async (refreshing) => {
+  const imported = { id: session.id, agent: "antigravity", title: "Terminal release plan", agentName: "Antigravity", updatedAt: null };
+  const another = { ...imported, id: "agent-other", title: "Another external conversation" };
+  const listing: ChatAgentSessions = { sessions: [imported, another], trustRequired: [] };
+  let opened: (reply: { kind: "opened"; data: string }) => void = () => {};
+  const opening = new Promise<{ kind: "opened"; data: string }>((done) => (opened = done));
+  let read: (listing: ChatAgentSessions) => void = () => {};
+  const refreshReply = new Promise<ChatAgentSessions>((done) => (read = done));
+  let listings = 0;
+  backendWith((command) => {
+    if (command === "chat_open_agent_session") return opening;
+    if (command === "chat_agent_sessions") return ++listings > 1 && refreshing ? refreshReply : listing;
+    return undefined;
+  });
+  const chat = new ChatModeState(commands, () => true);
+  await chat.listAgentSessions(session.worktree);
+  const importing = chat.openAgentSession(session.worktree, imported);
+  const reloading = refreshing ? chat.listAgentSessions(session.worktree, true) : Promise.resolve();
+  opened({ kind: "opened", data: imported.id });
+  await importing;
+  read(listing); // The explicit refresh, if any, read its inputs before the import settled.
+  await reloading;
+  expect(chat.selected).toBe(imported.id);
+  expect(listings).toBe(refreshing ? 2 : 1);
+  expect(chat.agentSessions.get(session.worktree)).toEqual({ ...listing, sessions: [another] });
 });

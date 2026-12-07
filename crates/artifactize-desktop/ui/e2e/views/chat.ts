@@ -233,10 +233,12 @@ export class Chat {
     await row.click();
     await holds(this.browser, () => this.browser.execute((name, tabs) => {
       const selected = document.querySelector('[aria-label="Chats"] button.session[aria-current="true"] .title');
+      const matches = [...document.querySelectorAll('[aria-label="Chats"] button.session .title')]
+        .filter((row) => row.textContent?.trim() === name);
       const tab = document.querySelector<HTMLElement>(`${tabs} [role="tab"][aria-selected="true"]`);
-      return selected?.textContent?.trim() === name && tab?.textContent?.trim() === "Conversation"
+      return matches.length === 1 && selected?.textContent?.trim() === name && tab?.textContent?.trim() === "Conversation"
         && tab.checkVisibility({ opacityProperty: true, visibilityProperty: true });
-    }, title, SESSION_TABS), `the saved session ${title} is selected and shows its Conversation`, ACP_IMPORT_TIMEOUT);
+    }, title, SESSION_TABS), `the saved session ${title} appears once, is selected, and shows its Conversation`, ACP_IMPORT_TIMEOUT);
   }
 
   /** The branch New chat's dialog shows chosen, if it is open. */

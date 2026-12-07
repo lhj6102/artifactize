@@ -215,6 +215,8 @@ export class ChatModeState {
   #opening = 0;
   #views = 0;
   #lists = 0;
+  /** Imports that settled after a manual agent listing began, keyed by its worktree. */
+  #importsDuringListing = new Map<string, Set<string>>();
   #providerReads = 0;
   #defaults = 0;
   #starterReads = 0;
@@ -341,11 +343,16 @@ export class ChatModeState {
   async listAgentSessions(worktree: string, refresh = false): Promise<void> {
     const previous = this.agentSessions.get(worktree);
     if (previous === "loading" || (previous !== undefined && !refresh)) return;
+    const imported = new Set<string>();
+    this.#importsDuringListing.set(worktree, imported);
     this.agentSessions.set(worktree, "loading");
     try {
-      this.agentSessions.set(worktree, await call(this.ipc.chatAgentSessions(worktree)));
+      const listing = await call(this.ipc.chatAgentSessions(worktree));
+      this.agentSessions.set(worktree, { ...listing, sessions: listing.sessions.filter((item) => !imported.has(item.id)) });
     } catch (failure) {
       this.agentSessions.set(worktree, { error: message(failure) });
+    } finally {
+      this.#importsDuringListing.delete(worktree);
     }
   }
 
@@ -362,8 +369,14 @@ export class ChatModeState {
       if (opened.kind === "trustRequired") {
         this.trustPrompt = { action: { kind: "open", session }, worktree, requirement: opened.data, busy: false, error: null };
       } else {
+        // The library just saved this entry as a Chat. Remove only that old Pane row;
+        // no agent probe is needed, even if a manual refresh is already reading the list.
+        this.#importsDuringListing.get(worktree)?.add(session.id);
+        const listing = this.agentSessions.get(worktree);
+        if (listing && listing !== "loading" && "sessions" in listing) {
+          this.agentSessions.set(worktree, { ...listing, sessions: listing.sessions.filter((item) => item.id !== session.id) });
+        }
         await Promise.all([this.open(opened.data), this.list()]);
-        void this.listAgentSessions(worktree, true);
       }
     } catch (failure) {
       this.error = message(failure);
