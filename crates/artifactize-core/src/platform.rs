@@ -51,7 +51,7 @@ pub use os::stop_requested;
 pub(crate) use os::{
     CRLF_LINE_ENDINGS, Child, ENV_NAMES_IGNORE_CASE, TEMP_VARIABLES, USER_VARIABLES,
     hide_console_window, home_directory, host_name, ipc, kill_saved_group, kill_saved_session,
-    path_from_bytes, release_free_memory, resolve_system_aliases, spawn_gated,
+    open_workspace_dir, path_from_bytes, release_free_memory, resolve_system_aliases, spawn_gated,
     transient_file_access,
 };
 

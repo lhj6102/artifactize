@@ -12,7 +12,7 @@ mod pinned;
 mod unix;
 #[cfg(windows)]
 mod windows;
-pub use pinned::{PinnedDir, PinnedFile, open_workspace_dir, open_workspace_file};
+pub use pinned::{PinnedDir, PinnedFile, open_workspace_file};
 
 #[cfg(unix)]
 pub use unix::*;

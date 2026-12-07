@@ -91,22 +91,6 @@ pub(super) fn workspace_file(parent: &File, name: &OsStr) -> io::Result<File> {
     Ok(openat(parent, name, flags, mode)?.into())
 }
 
-pub(super) fn workspace_dir(parent: &File, name: &OsStr) -> io::Result<File> {
-    let mode = Mode::RWXU | Mode::RWXG | Mode::RWXO;
-    match mkdirat(parent, name, mode) {
-        Ok(()) => {}
-        Err(rustix::io::Errno::EXIST) => {}
-        Err(error) => return Err(error.into()),
-    }
-    Ok(openat(
-        parent,
-        name,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )?
-    .into())
-}
-
 pub(super) fn single_link(file: &File) -> io::Result<bool> {
     use std::os::unix::fs::MetadataExt;
     Ok(file.metadata()?.nlink() == 1)

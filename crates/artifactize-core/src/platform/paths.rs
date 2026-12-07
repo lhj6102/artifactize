@@ -71,14 +71,13 @@ pub(crate) fn reusable_directory(parent: &Path, name: &str) -> io::Result<bool> 
 }
 
 fn ensure_directory_handle(parent: &File, name: &str) -> io::Result<File> {
+    let os_name = OsStr::new(name);
+    artifactize_foundation::platform::files::EntryName::new(os_name)
+        .ok_or(io::ErrorKind::InvalidInput)?;
     if reusable_directory_handle(parent, name)? {
-        return artifactize_foundation::platform::private::open_workspace_dir(
-            parent,
-            OsStr::new(name),
-        );
+        return super::open_workspace_dir(parent, os_name);
     }
-    let dir =
-        artifactize_foundation::platform::private::open_workspace_dir(parent, OsStr::new(name))?;
+    let dir = super::open_workspace_dir(parent, os_name)?;
     if !reusable_directory_handle(parent, name)? {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,

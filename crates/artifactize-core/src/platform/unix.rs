@@ -124,6 +124,44 @@ pub(crate) fn resolve_system_aliases(path: &Path) -> io::Result<std::path::PathB
     std::path::absolute(path)
 }
 
+/// Open or create `name` beneath a held directory handle using ordinary workspace permissions
+/// without following links on the final component.
+pub(crate) fn open_workspace_dir(
+    parent: &std::fs::File,
+    name: &std::ffi::OsStr,
+) -> io::Result<std::fs::File> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_name =
+        std::ffi::CString::new(name.as_bytes()).map_err(|_| io::ErrorKind::InvalidInput)?;
+    // SAFETY: `parent` is an open directory fd and `c_name` is a NUL-terminated single component.
+    let created = unsafe { libc::mkdirat(parent.as_raw_fd(), c_name.as_ptr(), 0o777) };
+    if created != 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::EEXIST) {
+            return Err(error);
+        }
+    }
+    // SAFETY: `parent` is an open directory fd and `c_name` is NUL-terminated.
+    let fd = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            c_name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `openat` returned a fresh owned file descriptor.
+    let dir = unsafe { std::fs::File::from_raw_fd(fd) };
+    if !dir.metadata()?.is_dir() {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
+    Ok(dir)
+}
+
 /// Register now: an interrupt, termination request or controlling-terminal hangup stops work.
 pub fn stop_requested() -> io::Result<impl Future<Output = ()> + Send + 'static> {
     let mut interrupt = signal(SignalKind::interrupt())?;
