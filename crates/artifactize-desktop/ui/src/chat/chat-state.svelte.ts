@@ -216,7 +216,7 @@ export class ChatModeState {
   #views = 0;
   #lists = 0;
   /** Imports that settled after a manual agent listing began, keyed by its worktree. */
-  #importsDuringListing = new Map<string, Set<string>>();
+  #importsDuringListing = new SvelteMap<string, SvelteSet<string>>();
   #providerReads = 0;
   #defaults = 0;
   #starterReads = 0;
@@ -343,7 +343,7 @@ export class ChatModeState {
   async listAgentSessions(worktree: string, refresh = false): Promise<void> {
     const previous = this.agentSessions.get(worktree);
     if (previous === "loading" || (previous !== undefined && !refresh)) return;
-    const imported = new Set<string>();
+    const imported = new SvelteSet<string>();
     this.#importsDuringListing.set(worktree, imported);
     this.agentSessions.set(worktree, "loading");
     try {
