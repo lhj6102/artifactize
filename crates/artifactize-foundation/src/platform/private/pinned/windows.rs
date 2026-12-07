@@ -164,6 +164,18 @@ pub(super) fn workspace_file(parent: &File, name: &OsStr) -> io::Result<File> {
     )
 }
 
+pub(super) fn workspace_dir(parent: &File, name: &OsStr) -> io::Result<File> {
+    open(
+        parent,
+        name,
+        FILE_GENERIC_READ,
+        FILE_OPEN_IF,
+        FILE_DIRECTORY_FILE,
+        true,
+        false,
+    )
+}
+
 pub(super) fn single_link(file: &File) -> io::Result<bool> {
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: this is a live file handle and a writable information structure.

@@ -26,15 +26,29 @@ pub(crate) fn target_is_dir(path: &Path) -> bool {
 
 pub(crate) use artifactize_foundation::platform::paths::{canonical_target, resolve_target};
 
-/// Whether a prospective directory can be reused, without following links or resolving
-/// another spelling on case-insensitive filesystems. Refuse case variants on all volumes so
-/// a project migrated on a case-sensitive volume can also run on a case-insensitive one.
-pub(crate) fn reusable_directory(parent: &Path, name: &str) -> io::Result<bool> {
-    let parent = super::open_directory(parent)?;
+fn open_directory_no_links(path: &Path) -> io::Result<File> {
+    let resolved = super::resolve_system_aliases(path)?;
+    let (volume, names) =
+        artifactize_tools::files::split_root(&resolved).ok_or(io::ErrorKind::InvalidInput)?;
+    let dir = names
+        .into_iter()
+        .try_fold(super::open_directory(volume)?, |directory, name| {
+            open_named(&directory, name)
+        })?;
+    if !dir.metadata()?.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "The path is not a directory.",
+        ));
+    }
+    Ok(dir)
+}
+
+fn reusable_directory_handle(parent: &File, name: &str) -> io::Result<bool> {
     let name = OsStr::new(name);
     let wanted_case = case_key(name);
     let mut found = false;
-    for entry in super::read_dir(&parent)? {
+    for entry in super::read_dir(parent)? {
         let entry = entry?;
         let actual = entry.file_name();
         if actual == name && entry.file_type()? == super::FileKind::Directory {
@@ -49,24 +63,39 @@ pub(crate) fn reusable_directory(parent: &Path, name: &str) -> io::Result<bool> 
     Ok(found)
 }
 
+/// Whether a prospective directory can be reused, without following links or resolving
+/// another spelling on case-insensitive filesystems. Refuse case variants on all volumes so
+/// a project migrated on a case-sensitive volume can also run on a case-insensitive one.
+pub(crate) fn reusable_directory(parent: &Path, name: &str) -> io::Result<bool> {
+    reusable_directory_handle(&super::open_directory(parent)?, name)
+}
+
+fn ensure_directory_handle(parent: &File, name: &str) -> io::Result<File> {
+    if reusable_directory_handle(parent, name)? {
+        return artifactize_foundation::platform::private::open_workspace_dir(
+            parent,
+            OsStr::new(name),
+        );
+    }
+    let dir =
+        artifactize_foundation::platform::private::open_workspace_dir(parent, OsStr::new(name))?;
+    if !reusable_directory_handle(parent, name)? {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "The destination must be a real directory with the exact name.",
+        ));
+    }
+    Ok(dir)
+}
+
 /// Make `name` a directory in `parent` unless a real directory of that exact name is there.
 pub(crate) fn ensure_directory(parent: &Path, name: &str) -> io::Result<()> {
-    if reusable_directory(parent, name)? {
-        return Ok(());
-    }
-    match std::fs::create_dir(parent.join(name)) {
-        Err(error)
-            if error.kind() == io::ErrorKind::AlreadyExists
-                && reusable_directory(parent, name)? =>
-        {
-            Ok(())
-        }
-        result => result,
-    }
+    let parent = open_directory_no_links(parent)?;
+    ensure_directory_handle(&parent, name).map(|_| ())
 }
 
 /// Create the missing directories of `path` beneath `root` one at a time, each a real
-/// directory of the exact name, so no link or reparse point on the way is followed.
+/// directory of the exact name, holding every checked parent handle across the creation.
 pub(crate) fn create_dirs_beneath(root: &Path, path: &Path) -> io::Result<()> {
     let relative = path.strip_prefix(root).map_err(|_| {
         io::Error::new(
@@ -74,7 +103,7 @@ pub(crate) fn create_dirs_beneath(root: &Path, path: &Path) -> io::Result<()> {
             "The directory must be inside the project.",
         )
     })?;
-    let mut parent = root.to_path_buf();
+    let mut current = open_directory_no_links(root)?;
     for component in relative.components() {
         let name = match component {
             Component::Normal(name) => name.to_str().ok_or_else(|| {
@@ -90,8 +119,7 @@ pub(crate) fn create_dirs_beneath(root: &Path, path: &Path) -> io::Result<()> {
                 ));
             }
         };
-        ensure_directory(&parent, name)?;
-        parent.push(name);
+        current = ensure_directory_handle(&current, name)?;
     }
     Ok(())
 }
@@ -320,21 +348,19 @@ pub(crate) fn copy_portable_tree(source: &File, target: &Path) -> io::Result<()>
     Ok(())
 }
 
-/// Restore bytes through a regular-file handle, refusing links and reparse points.
+/// Restore bytes through a pinned parent directory handle, refusing links and reparse points.
 pub(crate) fn restore_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
     use std::io::Write;
 
-    super::program::reject_link_ancestors(path)?;
-    let mut file = super::open_no_follow(
-        File::options().write(true).create(true).truncate(false),
-        path,
-    )?;
-    if !file.metadata()?.is_file() {
+    let (Some(parent), Some(file_name)) = (path.parent(), path.file_name()) else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "not a regular file",
+            "A restored file must have a parent folder and filename.",
         ));
-    }
+    };
+    let parent_handle = open_directory_no_links(parent)?;
+    let mut file =
+        artifactize_foundation::platform::private::open_workspace_file(&parent_handle, file_name)?;
     file.set_len(0)?;
     file.write_all(bytes)
 }

@@ -29,45 +29,98 @@ pub struct RuntimeIssue {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+enum RuntimeOutcome {
+    Green,
+    Red { issues: Vec<RuntimeIssue> },
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct RuntimeResult {
-    pub verdict: Verdict,
-    pub issues: Vec<RuntimeIssue>,
+    outcome: RuntimeOutcome,
     pub duration: Option<Duration>,
 }
 
 impl RuntimeResult {
     /// GREEN on exit 0; otherwise RED with one issue whose reason is `reason`.
     pub fn exited(exit_code: i32, reason: impl FnOnce() -> String, duration: Duration) -> Self {
-        let (verdict, issues) = if exit_code == 0 {
-            (Verdict::Green, Vec::new())
+        let outcome = if exit_code == 0 {
+            RuntimeOutcome::Green
         } else {
-            (
-                Verdict::Red,
-                vec![RuntimeIssue {
+            RuntimeOutcome::Red {
+                issues: vec![RuntimeIssue {
                     exit_code,
                     reason: reason(),
                 }],
-            )
+            }
         };
         Self {
-            verdict,
-            issues,
+            outcome,
             duration: Some(duration),
+        }
+    }
+
+    fn from_parts(
+        verdict: Verdict,
+        issues: Vec<RuntimeIssue>,
+        duration: Option<Duration>,
+    ) -> Result<Self, &'static str> {
+        let outcome = match verdict {
+            Verdict::Green => {
+                if !issues.is_empty() {
+                    return Err("a GREEN runtime result cannot carry issues");
+                }
+                RuntimeOutcome::Green
+            }
+            Verdict::Red => {
+                if issues.is_empty() {
+                    return Err("a RED runtime result requires at least one issue");
+                }
+                if issues.iter().any(|issue| issue.exit_code == 0) {
+                    return Err("a RED runtime issue cannot report exit code 0");
+                }
+                RuntimeOutcome::Red { issues }
+            }
+        };
+        Ok(Self { outcome, duration })
+    }
+
+    pub fn verdict(&self) -> Verdict {
+        match &self.outcome {
+            RuntimeOutcome::Green => Verdict::Green,
+            RuntimeOutcome::Red { .. } => Verdict::Red,
+        }
+    }
+
+    pub fn issues(&self) -> &[RuntimeIssue] {
+        match &self.outcome {
+            RuntimeOutcome::Green => &[],
+            RuntimeOutcome::Red { issues } => issues,
+        }
+    }
+
+    pub fn exit_code(&self) -> i32 {
+        match &self.outcome {
+            RuntimeOutcome::Green => 0,
+            RuntimeOutcome::Red { issues } => issues[0].exit_code,
         }
     }
 
     /// What a remote summary may carry: no captured output, only the engine's own words.
     pub fn summary(&self) -> Self {
+        let outcome = match &self.outcome {
+            RuntimeOutcome::Green => RuntimeOutcome::Green,
+            RuntimeOutcome::Red { issues } => RuntimeOutcome::Red {
+                issues: issues
+                    .iter()
+                    .map(|issue| RuntimeIssue {
+                        exit_code: issue.exit_code,
+                        reason: exited_with(issue.exit_code),
+                    })
+                    .collect(),
+            },
+        };
         Self {
-            verdict: self.verdict,
-            issues: self
-                .issues
-                .iter()
-                .map(|issue| RuntimeIssue {
-                    exit_code: issue.exit_code,
-                    reason: exited_with(issue.exit_code),
-                })
-                .collect(),
+            outcome,
             duration: self.duration,
         }
     }
@@ -106,7 +159,7 @@ impl ExecutionResult {
     pub fn verdict(&self) -> Verdict {
         match self {
             Self::Agent { verdict, .. } | Self::Human { verdict, .. } => *verdict,
-            Self::Runtime(result) => result.verdict,
+            Self::Runtime(result) => result.verdict(),
         }
     }
 
@@ -142,7 +195,7 @@ impl ExecutionResult {
                 })
                 .collect(),
             Self::Runtime(result) => result
-                .issues
+                .issues()
                 .iter()
                 .map(|issue| Issue {
                     priority: None,
@@ -156,7 +209,7 @@ impl ExecutionResult {
     /// A runtime result's exit code: its issue's, or 0 for GREEN.
     pub fn exit_code(&self) -> Option<i32> {
         match self {
-            Self::Runtime(result) => Some(result.issues.first().map_or(0, |issue| issue.exit_code)),
+            Self::Runtime(result) => Some(result.exit_code()),
             Self::Agent { .. } | Self::Human { .. } => None,
         }
     }
@@ -195,7 +248,7 @@ impl ExecutionResult {
             }
             Self::Runtime(result) => {
                 let mut value =
-                    json!({"verdict": verdict, "kind": "runtime", "issues": result.issues});
+                    json!({"verdict": verdict, "kind": "runtime", "issues": result.issues()});
                 if let Some(duration) = result.duration {
                     value["durationMs"] = json!(
                         u64::try_from(duration.as_millis())
@@ -238,11 +291,14 @@ impl TryFrom<Value> for ExecutionResult {
                     verdict,
                     issues,
                     duration_ms,
-                } => Self::Runtime(RuntimeResult {
-                    verdict,
-                    issues,
-                    duration: duration_ms.map(Duration::from_millis),
-                }),
+                } => Self::Runtime(
+                    RuntimeResult::from_parts(
+                        verdict,
+                        issues,
+                        duration_ms.map(Duration::from_millis),
+                    )
+                    .map_err(serde::de::Error::custom)?,
+                ),
             });
         }
         legacy(value)
@@ -278,6 +334,11 @@ fn legacy(value: Value) -> Result<ExecutionResult, serde_json::Error> {
                 .map(str::to_owned)
         };
         let issues = match (verdict, exit_code) {
+            (Verdict::Red, Some(0)) => {
+                return Err(Error::custom(
+                    "a RED runtime result cannot report exit code 0",
+                ));
+            }
             (Verdict::Red, Some(code)) => vec![RuntimeIssue {
                 exit_code: code,
                 reason: text("stderr").or_else(|| text("stdout")).map_or_else(
@@ -286,17 +347,19 @@ fn legacy(value: Value) -> Result<ExecutionResult, serde_json::Error> {
                 ),
             }],
             (Verdict::Red, None) => {
-                return Err(serde_json::Error::custom(
-                    "a RED runtime result without an exit code",
+                return Err(Error::custom("a RED runtime result without an exit code"));
+            }
+            (Verdict::Green, Some(code)) if code != 0 => {
+                return Err(Error::custom(
+                    "a GREEN runtime result cannot report a nonzero exit code",
                 ));
             }
-            _ => Vec::new(),
+            (Verdict::Green, _) => Vec::new(),
         };
-        return Ok(ExecutionResult::Runtime(RuntimeResult {
-            verdict,
-            issues,
-            duration: duration.map(Duration::from_millis),
-        }));
+        return Ok(ExecutionResult::Runtime(
+            RuntimeResult::from_parts(verdict, issues, duration.map(Duration::from_millis))
+                .map_err(Error::custom)?,
+        ));
     }
     let issues = if verdict == Verdict::Red {
         let mut reasons: Vec<String> = fields

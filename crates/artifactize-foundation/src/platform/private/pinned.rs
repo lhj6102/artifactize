@@ -140,6 +140,17 @@ pub fn open_workspace_file(directory: &File, name: &OsStr) -> io::Result<File> {
     Ok(file)
 }
 
+/// Open or create a directory under an already checked, not necessarily private, directory
+/// without following links or reparse points on the child entry.
+pub fn open_workspace_dir(directory: &File, name: &OsStr) -> io::Result<File> {
+    validate(name)?;
+    let dir = native::workspace_dir(directory, name)?;
+    if !dir.metadata()?.is_dir() {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
+    Ok(dir)
+}
+
 fn validate(name: &OsStr) -> io::Result<()> {
     files::EntryName::new(name)
         .map(|_| ())
