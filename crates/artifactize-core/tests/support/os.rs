@@ -800,7 +800,16 @@ fn run(steps: Vec<String>) {
             #[cfg(unix)]
             "hold-sock" => {
                 let sock = next(&mut steps);
-                if let Ok(mut stream) = std::os::unix::net::UnixStream::connect(&sock) {
+                let path = std::path::Path::new(&sock);
+                let connected = match (path.parent(), path.file_name()) {
+                    (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => {
+                        std::env::set_current_dir(parent)
+                            .ok()
+                            .and_then(|()| std::os::unix::net::UnixStream::connect(name).ok())
+                    }
+                    _ => std::os::unix::net::UnixStream::connect(path).ok(),
+                };
+                if let Some(mut stream) = connected {
                     let mut buf = [0u8; 1];
                     while let Ok(read) = std::io::Read::read(&mut stream, &mut buf) {
                         if read == 0 {

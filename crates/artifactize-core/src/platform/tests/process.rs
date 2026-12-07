@@ -199,7 +199,7 @@ struct Left {
 #[cfg(unix)]
 impl Left {
     fn bind(path: std::path::PathBuf) -> Self {
-        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let listener = crate::test_os::socket(&path);
         listener.set_nonblocking(true).unwrap();
         Self { path, listener }
     }
