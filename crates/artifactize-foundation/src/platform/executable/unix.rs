@@ -123,12 +123,16 @@ pub(super) fn prepare(launch: Launch<'_>, kind: ImageKind) -> io::Result<Prepare
                 .chain([staged.path.clone().into_os_string()]),
         );
         images.retain_script(staged);
+        // The script was digest-checked above. Stage the interpreter selected by
+        // the trusted lookup from its held descriptor, never by reopening its name.
         staged = images.stage(&mut interpreter_file)?;
         original = interpreter;
     }
 
     #[cfg(target_os = "linux")]
     let loader = if let Some(loader) = interpreter::elf::loader(&staged.file)? {
+        // Read PT_INTERP from the sealed image, then select the loader by trusted
+        // lookup. Stage its held descriptor and make exec use that sealed copy.
         let (_, mut source) = interpreter::trusted(&loader.path)?;
         let image = images.stage(&mut source)?;
         if interpreter::elf::loader(&image.file)?.is_some() {
