@@ -32,7 +32,10 @@ pub use result::{
     RunVerdict, Signoff, completion, result,
 };
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 pub use summary::{
     Action, ActionRequest, ActionStatus, ActionWaitBound, INLINE_WAIT_SECONDS, RunActionSummary,
     SignoffStatus, WaitingSignoff, summary, wait_for_action,
@@ -211,6 +214,7 @@ pub struct Context {
     pub(crate) state: PathBuf,
     executable: PathBuf,
     origin: Origin,
+    pub(crate) env_overrides: BTreeMap<String, Option<String>>,
 }
 impl Context {
     /// The canonical repository this endpoint serves.
@@ -230,7 +234,20 @@ impl Context {
                 .map_err(|e| e.to_string())?,
             executable: executable.to_path_buf(),
             origin: Origin::Cli,
+            env_overrides: BTreeMap::new(),
         })
+    }
+
+    /// Disable remote review cache lookups for isolated test runs.
+    #[doc(hidden)]
+    pub fn without_remote(mut self) -> Self {
+        self.env_overrides
+            .insert("ARTIFACTIZE_REMOTE".into(), Some("off".into()));
+        self.env_overrides
+            .insert("ARTIFACTIZE_REMOTE_TOKEN".into(), None);
+        self.env_overrides
+            .insert("ARTIFACTIZE_REMOTE_SHARE".into(), None);
+        self
     }
     /// Resolve a Run reference on this state directory, including its owning repository.
     pub async fn for_run(

@@ -153,7 +153,13 @@ pub(crate) async fn submit_run(
         return crate::runs::status(context, &existing).await;
     }
     crate::project::verify::validate_submission(&context.repo, &context.state, selection, options)?;
-    let env = platform::environment::snapshot_text();
+    let mut env = platform::environment::snapshot_text();
+    for (key, value) in &context.env_overrides {
+        env.retain(|existing, _| !existing.eq_ignore_ascii_case(key));
+        if let Some(value) = value {
+            env.insert(key.clone(), value.clone());
+        }
+    }
     let deadline = tokio::time::Instant::now() + START_TIMEOUT;
     loop {
         let mut connected = connect_or_start(context).await?;

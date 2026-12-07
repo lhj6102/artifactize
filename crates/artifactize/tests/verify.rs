@@ -53,6 +53,9 @@ impl Fixture {
         support::os::new_group(&mut command)
             .env("ARTIFACTIZE_STATE_HOME", &self.home)
             .env("ARTIFACTIZE_TEST_SECRET", "must-not-leak")
+            .env("ARTIFACTIZE_REMOTE", "off")
+            .env_remove("ARTIFACTIZE_REMOTE_TOKEN")
+            .env_remove("ARTIFACTIZE_REMOTE_SHARE")
             // Agent evals here must fail before any provider call.
             .env_remove("OPENAI_API_KEY")
             .env_remove("ANTHROPIC_API_KEY")

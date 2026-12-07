@@ -173,7 +173,7 @@ pub async fn record(
     options: &VerifyOptions,
     cancellation: CancellationToken,
 ) -> Result<store::RunView, String> {
-    let context = runs::Context::new(repo, state, fixture_worker::executable()?)?;
+    let context = runs::Context::new(repo, state, fixture_worker::executable()?)?.without_remote();
     let observation = submit_fixture(&context, selection, options).await?;
     admitted(context.state(), &observation.run, cancellation, None).await
 }
@@ -184,7 +184,8 @@ pub async fn record_deferred(
     state: &Path,
     eval: &artifactize_core::types::EvalId,
 ) -> Result<store::RunView, String> {
-    let context = runs::Context::new(repo, Some(state), fixture_worker::executable()?)?;
+    let context =
+        runs::Context::new(repo, Some(state), fixture_worker::executable()?)?.without_remote();
     let observation = submit_fixture(&context, &Selection::All, &VerifyOptions::default()).await?;
     admitted(
         context.state(),

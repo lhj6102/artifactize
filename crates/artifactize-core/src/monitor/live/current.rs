@@ -231,23 +231,33 @@ impl Current {
 
     /// Count the Artifact's copies along part paths, not by enumerating the rest of the graph.
     pub fn copies(&self, name: &ArtifactName) -> u32 {
-        fn count<'a>(
-            current: &'a Current,
-            name: &'a ArtifactName,
-            memo: &mut BTreeMap<&'a ArtifactName, u32>,
-        ) -> u32 {
-            if let Some(copies) = memo.get(name) {
-                return *copies;
+        let mut memo: BTreeMap<&ArtifactName, u32> = BTreeMap::new();
+        let mut visiting: BTreeSet<&ArtifactName> = BTreeSet::new();
+        let mut stack: Vec<(&ArtifactName, bool)> = vec![(name, false)];
+        while let Some((node, ready)) = stack.pop() {
+            if memo.contains_key(node) {
+                continue;
             }
-            let copies = current.parents.get(name).map_or(1, |parents| {
-                parents.iter().fold(0u32, |total, parent| {
-                    total.saturating_add(count(current, parent, memo))
-                })
-            });
-            memo.insert(name, copies);
-            copies
+            if ready {
+                visiting.remove(node);
+                let copies = self.parents.get(node).map_or(1, |parents| {
+                    parents.iter().fold(0u32, |total, parent| {
+                        total.saturating_add(memo.get(parent).copied().unwrap_or(1))
+                    })
+                });
+                memo.insert(node, copies);
+            } else if visiting.insert(node) {
+                stack.push((node, true));
+                if let Some(parents) = self.parents.get(node) {
+                    for parent in parents {
+                        if !memo.contains_key(parent) && !visiting.contains(parent) {
+                            stack.push((parent, false));
+                        }
+                    }
+                }
+            }
         }
-        count(self, name, &mut BTreeMap::new())
+        memo.get(name).copied().unwrap_or(1)
     }
 
     /// Whether `other` has the same Artifacts, parts and edges in the same order, whatever they

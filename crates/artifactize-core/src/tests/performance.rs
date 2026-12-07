@@ -429,9 +429,15 @@ impl Fixture {
         let receipts = Receipts::open(&self.state, &self.repo).await.unwrap();
         // The counters cover the full process. Join the Run and close its receipts before
         // measuring, so the scheduler and its reads never count as a person's action.
-        project::verify::execute(admitted.run, &receipts, CancellationToken::new())
-            .await
-            .unwrap();
+        project::verify::execute_in(
+            admitted.run,
+            &receipts,
+            CancellationToken::new(),
+            Some(isolated_env()),
+            None,
+        )
+        .await
+        .unwrap();
         receipts.close().await.unwrap();
         let finished = store::read_run(&self.state, run.as_str()).await.unwrap();
         assert_eq!(finished.run.status(), RunStatus::Yellow);
@@ -661,9 +667,15 @@ async fn scoped(
     let view = store::read_run(&fixture.state, run.as_str()).await.unwrap();
     let receipts = Receipts::open(&fixture.state, &fixture.repo).await.unwrap();
     let count = Count::with_scope(Some(fixture.declaration_files(scope)));
-    project::verify::execute(view.run, &receipts, CancellationToken::new())
-        .await
-        .unwrap();
+    project::verify::execute_in(
+        view.run,
+        &receipts,
+        CancellationToken::new(),
+        Some(isolated_env()),
+        None,
+    )
+    .await
+    .unwrap();
     record(series, "scoped-plan", axis, size, count.finish());
     receipts.close().await.unwrap();
 }
@@ -770,9 +782,15 @@ async fn run_history(series: &mut Series) {
             seed_run(&receipts, &state, view).await;
         }
         let run = seed_run(&receipts, &state, &admitted).await;
-        project::verify::execute(run, &receipts, CancellationToken::new())
-            .await
-            .unwrap();
+        project::verify::execute_in(
+            run,
+            &receipts,
+            CancellationToken::new(),
+            Some(isolated_env()),
+            None,
+        )
+        .await
+        .unwrap();
         receipts.close().await.unwrap();
         let bytes = stored_bytes(&state, &selected) as f64;
         record(
@@ -1058,11 +1076,24 @@ async fn repeated_actions(series: &mut Series) {
     .await;
 }
 
+fn isolated_env() -> Arc<BTreeMap<std::ffi::OsString, std::ffi::OsString>> {
+    let mut env = crate::platform::environment::snapshot();
+    env.retain(|key, _| {
+        let name = key.to_string_lossy();
+        !name.eq_ignore_ascii_case("ARTIFACTIZE_REMOTE")
+            && !name.eq_ignore_ascii_case("ARTIFACTIZE_REMOTE_TOKEN")
+            && !name.eq_ignore_ascii_case("ARTIFACTIZE_REMOTE_SHARE")
+    });
+    env.insert("ARTIFACTIZE_REMOTE".into(), "off".into());
+    Arc::new(env)
+}
+
 fn contract() -> String {
-    fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../project-specs/perf-complexity.md"),
-    )
-    .expect("the repository performance contract")
+    include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../project-specs/perf-complexity.md"
+    ))
+    .to_owned()
 }
 
 fn slope(samples: &[(f64, f64)]) -> f64 {

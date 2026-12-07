@@ -793,7 +793,23 @@ fn run(steps: Vec<String>) {
                 unsafe { command.pre_exec(|| {
                     if setsid() < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
                 }); }
-                UnrecordedChild(Some(command.spawn().unwrap())).record(&next(&mut steps));
+                let child = UnrecordedChild(Some(command.spawn().unwrap()));
+                let path = next(&mut steps);
+                #[cfg(target_os = "linux")]
+                {
+                    // After the parenthesized comm field, index 0 is stat field 3; birth time is field 22.
+                    let stat = std::fs::read_to_string(format!("/proc/{}/stat", child.id())).unwrap();
+                    let start = stat
+                        .rsplit_once(')')
+                        .and_then(|(_, fields)| fields.split_whitespace().nth(19))
+                        .expect("linux process start time");
+                    line(&path, &format!("{} {start}", child.id()));
+                    child.release();
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    child.record(&path);
+                }
             }
             "start-marked" => {
                 let child = blocking_child().record(&next(&mut steps));

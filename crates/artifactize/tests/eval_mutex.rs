@@ -343,10 +343,10 @@ fn a_waiting_run_reclaims_mutex_tags_when_an_external_holder_process_dies() {
 
     // Spawn an independent sacrificial holder process so its PID/start_time is genuinely live
     // when `second` starts waiting, then kill it while `second` is actively waiting on SQLite.
-    let mut external = support::os::start(
+    let mut external = owned_run::Watcher::new(support::os::start(
         Command::new(support::os::python_program())
             .args(["-c", "import time\nwhile True: time.sleep(1)\n"]),
-    );
+    ));
     let pid = external.id();
     let start_time = support::os::start_time(pid);
     let owner = artifactize_core::process::ChildIdentity {
@@ -393,8 +393,7 @@ fn a_waiting_run_reclaims_mutex_tags_when_an_external_holder_process_dies() {
             .is_some_and(|reason| reason.contains("first/hold"))
     });
     // Kill the external holder; the live waiting engine must reclaim the tag and start `wait`.
-    let _ = external.kill();
-    let _ = external.wait();
+    external.stop().unwrap();
     release(fixture.started("wait"));
     finish(second);
 }

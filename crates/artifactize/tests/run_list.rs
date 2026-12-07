@@ -21,6 +21,9 @@ use support::runs::RecordOutput;
 fn command(repo: &Path, state: &Path) -> Command {
     let mut command = Command::new(support::os::cli());
     command
+        .env("ARTIFACTIZE_REMOTE", "off")
+        .env_remove("ARTIFACTIZE_REMOTE_TOKEN")
+        .env_remove("ARTIFACTIZE_REMOTE_SHARE")
         .arg("--repo")
         .arg(repo)
         .arg("--state-dir")

@@ -190,21 +190,75 @@ pub(crate) fn pipe_grace_armed() {
 /// records in this file. The test owns it from before the run starts: it is killed when the
 /// test ends, whatever failed in between, and gone before the test's temporary directory is.
 #[cfg(unix)]
-struct Left(std::path::PathBuf);
+struct Left {
+    record: std::path::PathBuf,
+    armed: bool,
+    identity: std::sync::Arc<std::sync::Mutex<Option<(u32, u64)>>>,
+}
+
+#[cfg(unix)]
+impl Left {
+    fn new(record: std::path::PathBuf) -> Self {
+        Self {
+            record,
+            armed: true,
+            identity: std::sync::Arc::new(std::sync::Mutex::new(None)),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+#[cfg(unix)]
+fn parse_recorded_process(text: &str) -> Option<(u32, Option<u64>)> {
+    let mut parts = text.split_whitespace();
+    let pid = parts.next()?.parse().ok()?;
+    let start_time = parts.next().and_then(|value| value.parse().ok());
+    Some((pid, start_time))
+}
 
 #[cfg(unix)]
 impl Drop for Left {
     fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let target = self
+            .identity
+            .lock()
+            .unwrap()
+            .map(|(pid, start)| (pid, Some(start)))
+            .or_else(|| {
+                std::fs::read_to_string(&self.record)
+                    .ok()
+                    .and_then(|record| parse_recorded_process(&record))
+            });
         // Without a recorded process id the step started no process.
-        let Some(pid) = std::fs::read_to_string(&self.0)
-            .ok()
-            .and_then(|record| record.trim().parse().ok())
-        else {
+        let Some((pid, start_time)) = target else {
             return;
         };
+        if let Some(start_time) = start_time {
+            if !crate::test_os::same_process_running(pid, start_time) {
+                return;
+            }
+            crate::test_os::kill(pid);
+            // Its new parent reaps it; a panic here would abort an unwinding test, so the wait
+            // only stops at the watchdog.
+            let killed = std::time::Instant::now();
+            while crate::test_os::same_process_running(pid, start_time)
+                && killed.elapsed() < WATCHDOG
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            return;
+        }
+        if !crate::test_os::running(pid) {
+            return;
+        }
         crate::test_os::kill(pid);
-        // Its new parent reaps it; a panic here would abort an unwinding test, so the wait
-        // only stops at the watchdog.
         let killed = std::time::Instant::now();
         while !crate::test_os::gone(pid) && killed.elapsed() < WATCHDOG {
             std::thread::sleep(Duration::from_millis(10));
@@ -220,7 +274,7 @@ async fn output_of_a_descendant_that_leaves_the_session_is_collected() {
     let scratch = crate::test_os::tempdir();
     let record = scratch.path().join("left");
     // Declared after `scratch`, so it is dropped first.
-    let _left = Left(record.clone());
+    let mut left = Left::new(record.clone());
     let command = Command {
         program: crate::test_os::steps().into(),
         args: vec!["print".into(), "done".into(), "leave".into(), record.into()],
@@ -236,6 +290,8 @@ async fn output_of_a_descendant_that_leaves_the_session_is_collected() {
         PIPE_GRACE_ARMED.set(Some(armed));
         grace_armed
     };
+    #[cfg(target_os = "macos")]
+    let macos_capture = (left.record.clone(), std::sync::Arc::clone(&left.identity));
     let cancellation = CancellationToken::new();
     let work = process::run(command, cancellation.clone(), |_| async { Ok(()) });
     crate::test_os::scoped(cancellation, work, async move |running| {
@@ -269,6 +325,13 @@ async fn output_of_a_descendant_that_leaves_the_session_is_collected() {
                 }
             })
             .await;
+            if let Some((pid, _)) = std::fs::read_to_string(&macos_capture.0)
+                .ok()
+                .and_then(|record| parse_recorded_process(&record))
+                && let Some(start) = crate::test_os::observed_start_time(pid)
+            {
+                *macos_capture.1.lock().unwrap() = Some((pid, start));
+            }
             tokio::time::advance(process::OUTPUT_CLOSE_GRACE).await;
             let result = running.await.unwrap();
             use crate::tools::human::log::Stream::{Stderr, Stdout};
@@ -287,4 +350,6 @@ async fn output_of_a_descendant_that_leaves_the_session_is_collected() {
         }
     })
     .await;
+    #[cfg(target_os = "linux")]
+    left.disarm();
 }

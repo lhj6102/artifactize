@@ -113,14 +113,30 @@ pub fn stop_requested() -> io::Result<impl Future<Output = ()> + Send + 'static>
     })
 }
 
-/// Turns console echo off until dropped, so a pasted secret is not shown.
-pub struct HiddenInput {
+struct HiddenState {
+    count: usize,
     console: HANDLE,
     mode: CONSOLE_MODE,
 }
 
+// SAFETY: `CONSOLE_MODE` is an integer and `HANDLE` for `STD_INPUT_HANDLE` is synchronized by
+// this mutex across overlapping `HiddenInput` guards in one process.
+unsafe impl Send for HiddenState {}
+
+static HIDDEN_INPUT: std::sync::Mutex<Option<HiddenState>> = std::sync::Mutex::new(None);
+
+/// Turns console echo off until dropped, so a pasted secret is not shown.
+pub struct HiddenInput(());
+
 impl HiddenInput {
     pub fn new() -> io::Result<Self> {
+        let mut guard = HIDDEN_INPUT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(state) = guard.as_mut() {
+            state.count += 1;
+            return Ok(Self(()));
+        }
         // SAFETY: GetStdHandle only reads the process's standard handle table.
         let console = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
         if console.is_null() || console == INVALID_HANDLE_VALUE {
@@ -135,14 +151,29 @@ impl HiddenInput {
         if unsafe { SetConsoleMode(console, mode & !ENABLE_ECHO_INPUT) } == 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(Self { console, mode })
+        *guard = Some(HiddenState {
+            count: 1,
+            console,
+            mode,
+        });
+        Ok(Self(()))
     }
 }
 
 impl Drop for HiddenInput {
     fn drop(&mut self) {
-        // SAFETY: restores the mode read in `new` on the same handle.
-        unsafe { SetConsoleMode(self.console, self.mode) };
+        let mut guard = HIDDEN_INPUT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(state) = guard.as_mut() {
+            state.count -= 1;
+            if state.count == 0
+                && let Some(state) = guard.take()
+            {
+                // SAFETY: restores the mode read by the first guard on the same handle.
+                unsafe { SetConsoleMode(state.console, state.mode) };
+            }
+        }
     }
 }
 

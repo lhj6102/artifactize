@@ -382,7 +382,9 @@ async fn a_fixture_leases_the_supervisor_before_observing_saved_admission() {
     let lease = support::runs::RepoLease::new(root, &state, &repo);
     let gate = state.join("fixture-admission");
     std::fs::create_dir_all(&gate).unwrap();
-    let context = runs::Context::new(&repo, Some(&state), worker.path()).unwrap();
+    let context = runs::Context::new(&repo, Some(&state), worker.path())
+        .unwrap()
+        .without_remote();
     let accepted =
         support::runs::submit_fixture(&context, &Selection::All, &VerifyOptions::default())
             .await

@@ -138,11 +138,25 @@ pub fn stop_requested() -> io::Result<impl Future<Output = ()> + Send + 'static>
     })
 }
 
+struct HiddenState {
+    count: usize,
+    saved: libc::termios,
+}
+
+static HIDDEN_INPUT: std::sync::Mutex<Option<HiddenState>> = std::sync::Mutex::new(None);
+
 /// Turns terminal echo off until dropped, so a pasted secret is not shown.
-pub struct HiddenInput(libc::termios);
+pub struct HiddenInput(());
 
 impl HiddenInput {
     pub fn new() -> io::Result<Self> {
+        let mut guard = HIDDEN_INPUT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(state) = guard.as_mut() {
+            state.count += 1;
+            return Ok(Self(()));
+        }
         let mut termios = std::mem::MaybeUninit::uninit();
         // SAFETY: tcgetattr fills the struct on success; it is read only then.
         let saved = unsafe {
@@ -157,14 +171,25 @@ impl HiddenInput {
         if unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &hidden) } != 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(Self(saved))
+        *guard = Some(HiddenState { count: 1, saved });
+        Ok(Self(()))
     }
 }
 
 impl Drop for HiddenInput {
     fn drop(&mut self) {
-        // SAFETY: restores the attributes read in `new`.
-        unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &self.0) };
+        let mut guard = HIDDEN_INPUT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(state) = guard.as_mut() {
+            state.count -= 1;
+            if state.count == 0
+                && let Some(state) = guard.take()
+            {
+                // SAFETY: restores the attributes read by the first guard.
+                unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &state.saved) };
+            }
+        }
     }
 }
 

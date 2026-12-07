@@ -737,7 +737,7 @@ pub(crate) fn launch_engine(
     let stderr_path = state.join("engine.stderr");
     let mut options = platform::private_options();
     options.write(true).create(true).append(true);
-    let stderr = platform::open_no_follow(&mut options, &stderr_path).map_err(Error::Spawn)?;
+    let mut stderr = platform::open_no_follow(&mut options, &stderr_path).map_err(Error::Spawn)?;
     let metadata = stderr.metadata().map_err(Error::Spawn)?;
     if !metadata.is_file() {
         return Err(Error::Spawn(io::Error::new(
@@ -746,7 +746,19 @@ pub(crate) fn launch_engine(
         )));
     }
     if metadata.len() >= MAX_ENGINE_STDERR_BYTES {
-        stderr.set_len(0).map_err(Error::Spawn)?;
+        // Reopen without append mode to truncate on Windows, where append-only handles lack
+        // FILE_WRITE_DATA for `set_len(0)`.
+        drop(stderr);
+        let mut truncate = platform::private_options();
+        truncate.write(true).truncate(true);
+        drop(platform::open_no_follow(&mut truncate, &stderr_path).map_err(Error::Spawn)?);
+        stderr = platform::open_no_follow(&mut options, &stderr_path).map_err(Error::Spawn)?;
+        if !stderr.metadata().map_err(Error::Spawn)?.is_file() {
+            return Err(Error::Spawn(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "engine.stderr must be a regular file",
+            )));
+        }
     }
     let program = resolve_with(program, repo, platform::environment::var).map_err(Error::Spawn)?;
     let args = [

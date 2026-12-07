@@ -89,6 +89,7 @@ artf desktop-ui-graph = desktop-ui-part!(
     "src/monitor/SourceGraph.svelte", "src/monitor/SourceGraph.test.ts", "src/monitor/WholeNode.svelte",
     "src/monitor/camera.ts", "src/monitor/graph-find-state.svelte.ts", "src/monitor/graph-view-state.svelte.ts",
     "src/monitor/graph-workspace.svelte.ts", "src/monitor/graph.test.ts", "src/monitor/graph.ts",
+    "src/monitor/layout-cache.test.ts", "src/monitor/layout-cache.ts",
     "src/monitor/layout.test.ts", "src/monitor/layout.ts", "src/monitor/neighbours-state.svelte.ts",
     "src/monitor/parts.ts", "src/monitor/scene.test.ts", "src/monitor/scene.ts",
     "src/monitor/source-graph-state.svelte.ts",

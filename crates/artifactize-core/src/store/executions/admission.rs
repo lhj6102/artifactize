@@ -418,11 +418,14 @@ impl Receipts {
                     ],
                 )?;
                 let claim = match key {
-                    Some(key) if inserted == 0 => match active_owner(&transaction, key, profile)?
-                        .expect("conflicting active key")
-                    {
-                        ActiveOwner::Running { id, .. } => Claim::Wait(id),
-                        ActiveOwner::WaitingHuman { id, .. } => Claim::WaitHuman(id),
+                    Some(key) if inserted == 0 => match active_owner(&transaction, key, profile)? {
+                        Some(ActiveOwner::Running { id, .. }) => Claim::Wait(id),
+                        Some(ActiveOwner::WaitingHuman { id, .. }) => Claim::WaitHuman(id),
+                        None => {
+                            return Err(Error::Invalid(format!(
+                                "Conflicting active execution for key {key} has an invalid owner."
+                            )));
+                        }
                     },
                     _ => Claim::Owned,
                 };

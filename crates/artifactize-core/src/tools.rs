@@ -624,9 +624,18 @@ async fn invoke(
         context.tmp_dir = Some(command.directory().join("tmp"));
         let input = match protocol {
             ToolProtocol::Json => {
-                json!({"version":JSON_TOOL_INPUT_VERSION,"context":context,"args":args})
-                    .to_string()
-                    .into_bytes()
+                #[derive(Serialize)]
+                struct ToolInput<'a, C> {
+                    version: u32,
+                    context: &'a C,
+                    args: &'a Value,
+                }
+                serde_json::to_vec(&ToolInput {
+                    version: JSON_TOOL_INPUT_VERSION,
+                    context: &context,
+                    args: &args,
+                })
+                .map_err(|_| "Agent tool preparation failed.".to_owned())?
             }
             ToolProtocol::Plain => Vec::new(),
         };
