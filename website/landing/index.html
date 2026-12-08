@@ -56,8 +56,8 @@
   <section class="hero" aria-labelledby="hero-title">
     <div class="wrap hero-copy">
       <h1 id="hero-title">Artifactize: <em><span class="nowrap">Evaluation-driven</span></em> development for people and AI agents.</h1>
-      <p data-locale="en" class="hero-lead">Declare command checks, AI agent reviews, and human sign-offs for each part of your project—code, docs, images, or services (each an <strong>Artifact</strong>). Artifactize links their inputs in an <strong>Artifact Graph</strong> so unchanged work reuses earlier results across branches, teammates, and CI.</p>
-      <p data-locale="ko" class="hero-lead">코드, 문서, 이미지, 서비스 등 프로젝트의 구성 요소(<strong>Artifact</strong>)마다 명령 실행, AI 에이전트 리뷰, 담당자 승인 평가를 선언하세요. <strong>Artifact Graph</strong>로 입력을 연결해 두면, 브랜치·팀원·CI 환경에서도 입력이 그대로인 결과는 재사용합니다.</p>
+      <p data-locale="en" class="hero-lead">Declare command checks, AI agent reviews, and human sign-offs for each part of your project—code, docs, images, or services (each an <strong>Artifact</strong>). Artifactize links their inputs in an <strong>Artifact Graph</strong> so unchanged work reuses earlier results across branches. With a team, you can reuse results with teammates and CI too.</p>
+      <p data-locale="ko" class="hero-lead">코드, 문서, 이미지, 서비스 등 프로젝트의 구성 요소(<strong>Artifact</strong>)마다 명령 실행, AI 에이전트 리뷰, 담당자 승인 평가를 선언하세요. <strong>Artifact Graph</strong>에 평가 입력을 연결해 두면 브랜치가 달라도 입력이 그대로인 평가 결과를 다시 쓸 수 있습니다. 팀을 사용하면 팀원과 CI에서도 결과를 재사용할 수 있습니다.</p>
       <div class="cta">
         <a data-locale="en" class="btn btn-primary" href="#start">Get started <span aria-hidden="true">↓</span></a>
         <a data-locale="ko" class="btn btn-primary" href="#start">시작하기 <span aria-hidden="true">↓</span></a>
@@ -158,8 +158,8 @@ Summary: executed 2 (runtime 1, agent 1, human 0), reused 1 (human 1)</code></pr
     <ul class="audience-list">
       <li data-locale="en"><strong>Three kinds of checks on one Artifact Graph:</strong> combine command checks, read-only AI agent reviews (such as checking <code>api</code> against <code>spec</code>), and human sign-offs. People are asked to sign off only after automated checks pass.</li>
       <li data-locale="ko"><strong>세 가지 방식의 eval을 한 Artifact Graph에서 관리:</strong> 명령을 실행해 평가합니다. AI 에이전트에게는 읽기 권한만 주고 리뷰를 맡깁니다. 담당자의 승인을 받는 방법도 있습니다. 예를 들어 AI 에이전트에게 <code>api</code>와 <code>spec</code>이 일치하는지 확인해 달라고 요청할 수 있습니다. 자동으로 실행하는 eval이 모두 GREEN일 때만 담당자에게 승인을 요청합니다.</li>
-      <li data-locale="en"><strong>Content fingerprints and shared review store:</strong> each check identifies its inputs with a content fingerprint (<code>artifactsum</code>), and a shared team review store lets teammates and CI pull existing results.</li>
-      <li data-locale="ko"><strong>입력 내용으로 만든 fingerprint와 팀 공용 저장소:</strong> eval마다 입력 내용으로 fingerprint(<code>artifactsum</code>)를 만듭니다. 팀 공용 저장소를 쓰면 팀원과 CI가 모두 이전 eval 결과를 재사용할 수 있습니다.</li>
+      <li data-locale="en"><strong>Content fingerprints and the team review store:</strong> each check identifies its inputs with content fingerprints (<code>artifactsum</code>). Sign in with GitHub and <a href="/docs/guides/team-and-ci.html">create or join a team</a> to reuse matching results with teammates and CI, without running a server.</li>
+      <li data-locale="ko"><strong>입력 내용으로 만든 fingerprint와 팀 리뷰 저장소:</strong> eval마다 입력 내용으로 fingerprint(<code>artifactsum</code>)를 만듭니다. GitHub로 로그인하고 <a href="/docs/ko/guides/team-and-ci.html">팀을 만들거나 가입</a>하면 팀원과 CI가 조건이 맞는 결과를 재사용할 수 있습니다. 별도 서버는 필요하지 않습니다.</li>
       <li data-locale="en"><strong>Built for coding agents and people:</strong> the Claude Code and Codex plugin lets your coding agent shape declarations and run checks, while the desktop app lets people inspect Runs and sign off.</li>
       <li data-locale="ko"><strong>코딩 에이전트와 사람을 위한 도구:</strong> 코딩 에이전트는 Claude Code·Codex 플러그인으로 Artifact를 선언하고 eval을 실행합니다. 담당자는 데스크톱 앱에서 Run을 확인하고 승인합니다.</li>
     </ul>

@@ -44,8 +44,10 @@ Verify와 Review에는 `artifactize`를, Chat에는 [`artifactize-chat`](#chat-c
 | `cache rm KEY` | — | 해당 `KEY`의 로컬 캐시 기록을 삭제합니다. | `0` |
 | `provider` | `list`, `add NAME (--alias P \| --api openai-responses\|openai-chat\|anthropic\|gemini --url URL [--key])`, `remove NAME` | Agent eval과 Chat의 직접 연결에 쓸 사용자 지정 프로바이더를 관리합니다. | `0` |
 | `models BACKEND` | `claude`, `codex`, API 프로바이더나 사용자 지정 프로바이더 이름 | 해당 백엔드에서 사용할 수 있는 모델 ID와 표시 이름을 나열합니다. | `0` |
-| `remote` | `login URL [--share summary\|full]`, `status`, `push [--dry-run]`, `logout` | 팀 리뷰 저장소 연결을 설정하고 결과를 동기화합니다. `summary`는 최상위 `executionPaths`를 공유하고 `execution.provenance.repoPath` 및 `execution.provenance.executionPaths`가 포함된 전체 `execution` 객체는 제외합니다. `full`은 `execution` 객체를 포함합니다. | `0` (`status` 미로그인 시 `1`) |
-| `server` | `run [--listen IP:PORT]`, `token add NAME --scopes SCOPES`, `token list`, `token revoke NAME [--purge]`, `rm KEY` | 팀 리뷰 저장소 서버를 실행하고 토큰과 기록을 관리합니다. | `0` |
+| `remote` | `login [--share summary\|full]`, `status`, `push [--dry-run]`, `logout`, `rm KEY` | GitHub로 로그인하거나 로그아웃하고, 연결 상태를 확인하거나, 업로드할 결과를 미리 보고 올립니다. `rm`은 16진수 64자리 재사용 키 `KEY`의 기록을 삭제합니다(소유자만 가능). [팀 리뷰 저장소와 CI](../guides/team-and-ci.md)를 참고하세요. | 성공 시 `0` |
+| `remote team` | `create NAME`, `list`, `use NAME_OR_ID`, `join CODE`, `members`, `leave` | 팀을 만들거나 가입하면 그 팀을 사용합니다. 소속 팀 목록을 보거나 팀을 선택하고, 선택한 팀의 팀원 목록을 보거나 팀에서 나갈 수도 있습니다. | 성공 시 `0` |
+| `remote team` (소유자) | `delete NAME_OR_ID`, `invite`, `role LOGIN owner\|member`, `remove LOGIN [--purge]` | 팀을 삭제하거나, 선택한 팀의 일회용 초대를 발급하고 팀원 역할을 바꾸거나 팀원을 내보냅니다. `--purge`를 지정하면 해당 팀원이 올린 기록도 삭제합니다. | 성공 시 `0` |
+| `remote token` (소유자) | `add NAME --scopes read[,publish]`, `list`, `revoke NAME [--purge]` | 선택한 팀의 CI 토큰을 발급·조회·폐기합니다. 토큰 값은 발급할 때 한 번만 표시합니다. `--purge`를 지정하면 해당 토큰으로 올린 기록도 삭제합니다. | 성공 시 `0` |
 | `doctor` | `--repo PATH` | Verify를 실행할 준비가 됐는지 확인합니다. 상태 디렉터리, 스키마, 제한 설정, 에이전트 로그인과 API 키, 팀 리뷰 저장소, 데스크톱 앱과 새 릴리스를 점검합니다. | `0` 준비됨, `1` 심각한 오류 |
 | `limits` | `--signoff-idle-grace SECONDS` | 같은 상태 디렉터리를 쓰는 Run에 공통으로 적용할 한도를 `$STATE/limits.json`에서 조회하거나 설정합니다. | `0` |
 | `prune` | `[--older-than DURATION]`, `[--dry-run]` | 처리할 요청이 남아 있지 않은 Run(`GREEN`/`RED`/`ERROR`/`INCOMPLETE`)의 임시 출력 폴더를 삭제하고 Agent 세션을 정리합니다. `--older-than`을 생략하면 정리 대상인 Run은 완료된 시점과 관계없이 모두 정리하며, `YELLOW` 및 실행 중 Run은 건너뜁니다. | `0` |
@@ -53,6 +55,18 @@ Verify와 Review에는 `artifactize`를, Chat에는 [`artifactize-chat`](#chat-c
 | `review [REQUEST_ID]` | `--repo PATH` \| `--all`, `--reviewer NAME` | **Review**에서 대기 중인 가장 최근 Human 리뷰를 엽니다. `REQUEST_ID`를 지정하면 필터에 해당하지 않아도 그 요청을 바로 엽니다. | `0` |
 
 `run show`와 `run_show`는 새 Run을 어디서 시작했는지 `origin`에 표시합니다. 값은 `{"kind":"cli"}` 또는 `{"kind":"mcp"}`입니다. Chat에서 MCP 플러그인으로 제출한 Run도 MCP에서 시작한 것으로 표시합니다.
+
+## 팀 리뷰 저장소 인증과 공유 수준 {#remote-sharing}
+
+`remote login`은 GitHub 기기 인증을 사용합니다. `remote logout`을 실행하면 현재 세션을 무효화하고 로컬에 저장한 인증 정보도 지웁니다. 상태 디렉터리마다 공유 수준과 사용할 팀을 따로 설정합니다. 프로젝트 파일에서는 설정하지 않습니다.
+
+| 환경 변수 | 용도 |
+|---|---|
+| `ARTIFACTIZE_REMOTE` | 서비스 주소입니다(기본값 `https://api.artifactize.dev`). `off`로 설정하면 팀 리뷰 저장소를 사용하지 않습니다. |
+| `ARTIFACTIZE_REMOTE_TOKEN` | 팀에서 발급한 CI 토큰입니다. 로컬에 저장한 세션보다 우선하며, 토큰을 발급한 팀을 사용합니다. |
+| `ARTIFACTIZE_REMOTE_SHARE` | `summary`(기본값) 또는 `full`로 지정해 저장된 공유 수준을 덮어씁니다. |
+
+공유 수준에 관계없이 최상위 `executionPaths`가 있으면 포함합니다. `summary`는 `execution.provenance.repoPath`와 `execution.provenance.executionPaths`를 담은 `execution` 객체 전체를 제외합니다. `full`은 실행 중에 수집한 출력이나 로컬 체크아웃 경로가 들어갈 수 있는 `execution` 객체를 포함합니다. 어느 수준에서도 Git 원격 URL이나 다른 저장소 식별자를 별도로 붙이지 않습니다.
 
 ## 상태 디렉터리, 캐시, `limits.json` {#state-cache-and-limits}
 
@@ -133,7 +147,7 @@ Run을 제출할 때는 `verify`, 조회할 때는 `run_show`, 취소할 때는 
 | `tools_check` | 선택적 `eval`, 또는 `artifact`, `audience` (`"agent"\|"human"`), `tool` | 선언된 리뷰 도구를 정적으로 검증합니다. |
 | `doctor` | 없음 | Verify를 실행할 준비가 됐는지 확인합니다. 로컬 상태, 에이전트 로그인과 API 키, 팀 리뷰 저장소, 데스크톱 앱과 최신 릴리스를 점검합니다. |
 | `models` | **`provider`** | 내장 또는 사용자 지정 프로바이더의 모델 ID 목록을 조회합니다. |
-| `remote_status` | 없음 | 팀 리뷰 저장소 설정과 연결 가능 여부를 확인합니다. |
+| `remote_status` | 없음 | 팀 리뷰 저장소 로그인 상태, 현재 사용하는 팀, 서비스 연결 가능 여부를 확인합니다. |
 | `cache_show` | **`key`**, 선택적 `history` (불리언, 기본 `false`) | 64자리 16진수 재사용 키의 캐시 기록을 조회합니다. |
 
 프로젝트를 검증하려면 `verify`에 `{"scope":{"kind":"all"}}`을 넘기세요. 호출 결과로 받은 `run` ID는 따로 보관하세요. 제출이 곧 검증 판정은 아니며, 호스트 연결을 끊어도 Run은 계속 실행됩니다. 같은 프로젝트에서 `request_key`와 나머지 인자를 그대로 넘겨 다시 호출하면 같은 Run을 돌려줍니다. 같은 키에 다른 인자를 넘기면 호출이 거부됩니다. 저장된 요청의 결과는 `request_show`, runtime 출력은 `request_logs`로 확인합니다. Run을 취소하려면 `run_cancel`을 호출하세요.
@@ -152,7 +166,7 @@ MCP에서는 Human 승인을 요청하지 않으며 Task도 `input_required` 상
 
 모든 도구는 `title`과 구조화된 결과의 `outputSchema`를 선언합니다. `isError`인 결과에는 그 대신 `{"code":...,"message":...}`가 담깁니다. 서버는 결과, 오류 메시지, 로그에서 관리 중인 자격 증명을 가립니다. 조회 도구는 JSON을 페이지별로 나눠 `entries`와 `next_cursor`가 들어 있는 객체(`{"encoding":"json","entries":[{"offset":0,"text":"..."}],"next_cursor":...}`)로 반환합니다. 응답의 `next_cursor` 값을 다음 호출의 `cursor`에 넣어 `null`이 나올 때까지 반복 호출하세요. 모든 페이지를 받은 뒤 `entries[].text`를 순서대로 합쳐 JSON으로 파싱합니다. `wait_for_action`의 요약이 여러 페이지라면 `run_show`에 `summary: true`와 `cursor`를 넘겨 이어서 읽으세요. 그 사이 요약이 바뀌었다면 처음부터 다시 조회하세요. `config_check`로 선언을 검증하는 방법은 [Hey Arti](../agent-plugin/plugin.md#hey-arti-shape-and-audit-your-project)를 참고하세요. 에이전트가 검증 루프에서 `verify`, `run_show`, `request_show`, `request_logs`를 조합해 호출하는 방법은 [Focus then sweep](../agent-plugin/plugin.md#focus-then-sweep-iterate-on-red-evals)을 참고하세요.
 
-로그인과 로그아웃, 키 저장, Human 승인 요청의 담당 지정·담당 해제·판정 제출, 그리고 `prune`, `cache rm`, `remote push`, `session send`는 MCP에서 지원하지 않으므로 사람이 직접 CLI나 UI에서 수행하세요.
+MCP에서는 `remote_status`로 상태만 확인할 수 있습니다. 로그인과 로그아웃, 팀과 CI 토큰 관리, 팀 결과 업로드와 삭제는 사람이 직접 수행하세요. 키 저장, Human 승인 요청의 담당 지정·담당 해제·판정 제출, `prune`, `cache rm`, `session send`도 MCP에서는 지원하지 않습니다.
 
 ## Chat CLI {#chat-cli}
 

@@ -1,58 +1,62 @@
 # Team Review Store and CI
 
-A team shares reusable verdicts across developer machines and CI through one self-hosted review store (`artifactize server`). Each machine keeps its own local state and caches; the store holds completed records keyed by [reuse key](../concepts/reuse.md#the-reuse-key).
+Sign in with GitHub and create or join an Artifactize team to share review results with your teammates and CI. There is no server to set up. An Artifactize team is separate from any GitHub organization. The store keeps one record per team and [reuse key](../concepts/reuse.md#the-reuse-key), so matching results can be reused across repositories in that team. Each machine still has its own local Runs and cache.
 
-## 1. Run the review store server (`artifactize server`) {#review-store-server}
+## 1. Sign in and choose a team {#sign-in-and-choose-a-team}
 
-On your server host, create one bearer token per teammate or CI job and start the store in its own state directory:
+Run `artifactize remote login`. Artifactize prints a one-time code and opens GitHub's device page. Enter the code there and authorize Artifactize. Or go to **Settings → Team store** in the desktop app and choose **Sign in with GitHub**.
+
+Create a team and generate an invite for a teammate:
 
 ```sh
-artifactize --state-dir /srv/artifactize server token add alice --scopes read,publish,human
-artifactize --state-dir /srv/artifactize server token add bob   --scopes read,publish
-artifactize --state-dir /srv/artifactize server token add ci    --scopes read
-artifactize --state-dir /srv/artifactize server run --listen 127.0.0.1:8417
+artifactize remote team create "Example Team"
+artifactize remote team invite
 ```
 
-- **Token scopes**: `--scopes` is required and takes a comma-separated list of `read` (look up records), `publish` (upload `runtime` and `agent` verdicts), and `human` (upload Human sign-offs; requires `publish`). `token add` prints the secret token once.
-- **Managing tokens and records**:
-  ```sh
-  artifactize --state-dir /srv/artifactize server token list
-  artifactize --state-dir /srv/artifactize server token revoke alice [--purge]  # --purge deletes records alice published
-  artifactize --state-dir /srv/artifactize server rm REUSE_KEY                  # delete records for one 64-hex key
-  ```
-- **HTTPS or SSH tunnel**: `server run` listens on plain HTTP (`127.0.0.1:8417` by default), while clients require `https://` for any non-loopback address. Place a TLS reverse proxy in front of the server, or connect teammates over an SSH local port forward (`ssh -N -L 127.0.0.1:18417:127.0.0.1:8417 user@reviews-host` and log in to `http://127.0.0.1:18417/`), then run `artifactize remote status` to verify the connection.
-
-## 2. Sign in on developer machines (`artifactize remote`) {#remote-review-store-client}
-
-Configure the store client in your local state (or in the desktop app under **Settings → Remote store**), never in `.artf` files:
+An invite can be used once within seven days. Your teammate signs in and runs `artifactize remote team join CODE` with that invite code. Creating or joining a team selects it automatically. If you belong to just one team, Artifactize uses it without a separate selection. If you belong to multiple teams and none is selected, you stay signed in but do not share or look up results until you select one.
 
 ```sh
-printf '%s\n' "$TOKEN" | artifactize remote login https://reviews.example/
+artifactize remote team list
+artifactize remote team use "Example Team"
 artifactize remote status
-artifactize remote push --dry-run
-artifactize remote push
-artifactize remote logout
 ```
 
-Pass `--share full` to `remote login` if you want to share full execution records instead of the default `summary` level.
+You can also select a team by its ID. In the desktop app, choose **Create team**, **Join team**, or select one of your teams from the list in **Team store**. Use **Sign out** or `artifactize remote logout` to revoke the current session and remove it from this machine. Sign-in and team selection are local settings, not `.artf` declarations.
 
-- **Automatic lookup and publish**: when signed in with the corresponding token scopes, `verify` looks up and publishes records for evals that have a reuse key (see [Completed result reuse](../concepts/reuse.md#completed-result-reuse) for how local and remote records are selected and how `--force` disables remote lookups). `request submit` publishes Human sign-offs when the token has `human`+`publish`, and an open non-forced Run waiting on a Human sign-off settles the waiting request automatically when a matching sign-off is published elsewhere, even without a CLI watcher attached.
-- **Share levels (`summary` vs. `full`)**: `summary` (the default) lets teammates see the verdict and its issues (Agent priorities and reasons, including issues on a `GREEN` review, and Human issues), reuse key, fingerprints, declared profile (including runtime `command` and `args`), declared tool/session `execution_paths` digests, token usage, author/reviewer names, and Agent session reference, while leaving out the local repository root, captured `stdout`/`stderr`, and the full Agent conversation transcript. `full` (`--share full`) also shares the local repository root and captured runtime output (see [`remote` in the CLI Reference](../reference/cli-and-mcp.md#command-reference) for the exact record fields). Because `summary` still shares declared `execution_paths` and any text written in declared commands, `args`, or issues, never put secrets in declared arguments or issues.
-- **Offline resilience and `remote push`**: if the store is unreachable or returns HTTP 5xx, verification continues with local state. Use `verify --wait` to see the warning; an authentication (401/403), TLS, or protocol error fails the Run (`ERROR`, exit `2` with `verify --wait` or `run show RUN_ID --wait`) so you can fix the connection or re-run `artifactize remote login` (remote records whose criteria or fingerprints do not match your local project are ignored in favor of valid local cache entries or fresh execution when allowed by `--reuse-only`). Run `artifactize remote push --dry-run` to preview uploads and `artifactize remote push` to upload the latest locally produced `GREEN` or `RED` verdict per reuse key across your state directory.
-- **Environment overrides**: `ARTIFACTIZE_REMOTE` (URL or `off`), `ARTIFACTIZE_REMOTE_TOKEN`, and `ARTIFACTIZE_REMOTE_SHARE` (`summary` or `full`) override local settings.
+## 2. Share results {#share-results}
+
+`verify` looks up matching verdicts in the selected team and publishes new `GREEN` or `RED` verdicts that have reuse keys. Human sign-offs submitted by signed-in team members can also be shared. If a matching sign-off is published elsewhere while a non-forced Run is waiting, it can settle that Run's waiting request without a CLI watcher. There are no review claims across machines.
+
+- **`summary` (default):** shares the verdict and issues (including those on a `GREEN` Agent review), reuse key, fingerprints, declared profile, declared runtime `command` and `args`, digests for declared tool and session `execution_paths`, token usage, producer and reviewer names, and Agent session reference. It leaves out the local checkout path and captured runtime output. Neither share level uploads the full Agent conversation transcript.
+- **`full`:** also shares the saved execution, including the local checkout path and captured `stdout` and `stderr`. Choose `full` before signing in on desktop, or use `artifactize remote login --share full`. Review what you share: even a summary can contain sensitive text from commands, arguments, or issues. See the [CLI reference](../reference/cli-and-mcp.md#remote-sharing) for record fields.
+
+The store does not label records with the Git remote URL or any other repository identifier. The most recently **published** record for a key wins, even if its eval completed earlier. A record expires after 90 days without a read or write. See [Completed result reuse](../concepts/reuse.md#completed-result-reuse) for local comparison and `--force`.
+
+To share results you already have locally, run `artifactize remote push --dry-run` to preview what would be uploaded, then `artifactize remote push`. Push considers the latest locally produced `GREEN` or `RED` verdict per reuse key across your state directory, and does not re-upload records mirrored from the team store.
+
+If the store is unreachable, times out, or returns HTTP 5xx, verification warns and continues locally. Use `verify --wait` to see the warning. An authentication or permission failure (401 or 403), TLS failure, or invalid configuration stops the Run with `ERROR` (exit `2` with `verify --wait` or `run show RUN_ID --wait`). Check your session or CI token and team membership. The store reports lost access to a team as an error, not a cache miss.
 
 ## 3. Configure CI (`--reuse-only agent,human`) {#ci}
 
-CI should run deterministic runtime checks (tests, linters, builds) and reuse developers' Agent reviews and Human sign-offs rather than calling LLM providers or waiting for a person.
+Have an owner of the selected team issue a **`read`** token. Add it to your CI secrets when it is printed: you will not be able to see it again.
 
-Give CI a token with the **`read`** scope only and run `artifactize verify --all --wait --reuse-only agent,human`:
+```sh
+artifactize remote token add ci --scopes read
+```
 
 ```yaml
 # Inside .github/workflows/ci.yml jobs.<job>.steps:
 - run: artifactize verify --all --wait --reuse-only agent,human
   env:
-    ARTIFACTIZE_REMOTE: https://reviews.example/
     ARTIFACTIZE_REMOTE_TOKEN: ${{ secrets.ARTIFACTIZE_READ_TOKEN }}
 ```
 
-With `--reuse-only agent,human`, CI runs `runtime` checks (or reuses cached ones) and never executes `agent` or `human` checks, reusing the latest matching verdict from the team store or local cache ([Fingerprints and Reuse](../concepts/reuse.md#completed-result-reuse)). If a `--reuse-only` check reaches the reuse check but has no matching cached verdict (for example, because a sign-off is still pending at `YELLOW` or files changed after review), that check stays `STALE` without executing, dependents gated on it do not run, and the Run is **`INCOMPLETE`** if no higher-priority outcome applies (exit `4`; see [Sign-offs and the end of a Run](../concepts/runs.md#sign-offs-and-the-end-of-a-run) for Run outcome precedence).
+A CI token already belongs to a team; no team selection or GitHub sign-in is needed in CI. The default endpoint is `https://api.artifactize.dev`. `ARTIFACTIZE_REMOTE=off` disables syncing, and `ARTIFACTIZE_REMOTE_SHARE` overrides the share level. These are environment settings, not project settings.
+
+With `--reuse-only agent,human`, CI can run `runtime` checks (or reuse them) but only reuses `agent` and `human` verdicts from the team or local cache; it does not call an LLM or request a Human sign-off. If an eval reaches its reuse check and has no matching verdict (for example, a sign-off is pending or files changed after the review), it stays `STALE` and dependents gated on it do not run. If no higher-priority outcome applies, the Run is `INCOMPLETE` (exit `4`; see [Run outcomes](../concepts/runs.md#sign-offs-and-the-end-of-a-run)).
+
+To let a CI job publish results as well, issue a token with `--scopes read,publish`. CI tokens cannot publish Human sign-offs, even with `publish`.
+
+## Manage access and records {#manage-access-and-records}
+
+Run `artifactize remote team members` to see who has access and `artifactize remote team leave` to leave the selected team. Owners can issue invites, change roles, remove members, delete records, and manage CI tokens. Removing a member or revoking a token does not remove their published results unless the owner also chooses to delete those results (`--purge` in the CLI). A team must keep at least one owner. Deleting the team also deletes its records and invalidates its invites and tokens. See [CLI commands](../reference/cli-and-mcp.md#command-reference) for the complete list.

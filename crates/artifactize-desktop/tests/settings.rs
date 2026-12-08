@@ -1,7 +1,7 @@
 //! Settings at the command boundary, against the CLI tests' loopback fake for the model
-//! listings and a remote review store: the agent catalog, where each API key comes from (never
+//! listings and the team store: the agent catalog, where each API key comes from (never
 //! values), saved keys and custom providers, the Codex reviewer reading `codex login`'s sign-in in
-//! place, `models`, and `remote login|status|logout`. A child probe owns its environment,
+//! place, `models`, and the team store commands. A child probe owns its environment,
 //! separate from the shared fixture lifecycle tests running in this binary. The agents' CLI
 //! sign-ins run on Chat's host; the ACP contract tests sign them in and out.
 use artifactize_desktop::{Launch, Mode};
@@ -15,17 +15,14 @@ use tauri::{
 
 /// The CLI tests' fake provider and operating-system helpers.
 mod support;
+#[path = "settings/team_store.rs"]
+mod team_store;
 
 use support::{FakeProvider, Reply, codex, openai};
 
 const OPENAI_KEY: &str = "sk-desktop-settings-secret";
 const SAVED_KEY: &str = "sk-desktop-saved-gemini-key";
 const ENDPOINT_KEY: &str = "sk-desktop-endpoint-key-0123";
-const REMOTE_TOKEN: &str = "azt_desktopsettingstoken0123456789";
-/// Answered with a client error that echoes it back.
-/// The file whose presence makes the fake store echo credentials, named for the probe.
-const ECHO_FLAG: &str = "DESKTOP_TEST_REMOTE_ECHO";
-const ECHO_TOKEN: &str = "azt_echoedbythestore0123456789abcd";
 const PROBE_COMPLETED: &str = "settings command probe completed";
 
 fn invoke(window: &WebviewWindow<MockRuntime>, command: &str, args: Value) -> Result<Value, Value> {
@@ -62,45 +59,17 @@ impl Drop for Owned {
 
 #[test]
 fn settings_use_the_keys_codex_sign_in_listings_and_remote_store() {
-    // While the probe holds this file, the store echoes the Authorization header of every
-    // remote call in a client error, as a misbehaving proxy may after a person signed in.
     let flags = support::os::tempdir();
     let echoing = flags.path().join("echo");
-    let echo = echoing.clone();
+    let store = team_store::Store::new(echoing.clone());
     let provider = FakeProvider::start(move |request| {
-        let bearer = |token: &str| {
-            request
-                .headers
-                .get("authorization")
-                .is_some_and(|value| value == &format!("Bearer {token}"))
-        };
         match (request.method.as_str(), request.path.as_str()) {
-            (_, path) if path.starts_with("/v1/") && echo.exists() => Reply::Json(
-                400,
-                json!({"error": format!(
-                    "Bad request; Authorization: {}",
-                    request.headers.get("authorization").cloned().unwrap_or_default()
-                )}),
-            ),
-            // A store or proxy that echoes the Authorization header in a client error.
-            ("GET", "/v1/whoami") if bearer(ECHO_TOKEN) => Reply::Json(
-                400,
-                json!({"error": format!(
-                    "Bad request; Authorization: {}",
-                    request.headers.get("authorization").cloned().unwrap_or_default()
-                )}),
-            ),
-            ("GET", "/v1/whoami") if bearer(REMOTE_TOKEN) => Reply::Json(
-                200,
-                json!({"principal":"alice-laptop","scopes":["read","publish"]}),
-            ),
-            ("GET", "/v1/whoami") => Reply::Json(401, json!({"error":"Invalid or revoked token."})),
             ("GET", "/v1/models") => openai::models(&["gpt-fake"]),
             ("GET", path) if path.starts_with("/backend-api/codex/models") => Reply::Json(
                 200,
                 json!({"models":[{"slug":"gpt-6-luna","display_name":"GPT-6 Luna","visibility":"list"}]}),
             ),
-            _ => Reply::Json(404, json!({"error":"not found"})),
+            _ => store.answer(request),
         }
     });
     // The Codex CLI's own store; the probe signs it in as `codex login` does.
@@ -112,7 +81,8 @@ fn settings_use_the_keys_codex_sign_in_listings_and_remote_store() {
             ("ARTIFACTIZE_OPENAI_BASE_URL", provider.openai_base().into()),
             ("ARTIFACTIZE_CODEX_BASE_URL", provider.codex_base().into()),
             ("ARTIFACTIZE_CODEX_AUTH_URL", provider.url.clone().into()),
-            (ECHO_FLAG, echoing.into()),
+            (team_store::ECHO_FLAG, echoing.into()),
+            ("ARTIFACTIZE_REMOTE", provider.url.clone().into()),
             ("CODEX_HOME", codex_home.into()),
         ],
     );
@@ -122,7 +92,6 @@ fn settings_use_the_keys_codex_sign_in_listings_and_remote_store() {
         .env_remove("GEMINI_API_KEY");
     for variable in [
         "ARTIFACTIZE_CODEX_AUTH_FILE",
-        "ARTIFACTIZE_REMOTE",
         "ARTIFACTIZE_REMOTE_TOKEN",
         "ARTIFACTIZE_REMOTE_SHARE",
     ] {
@@ -165,6 +134,11 @@ fn settings_use_the_keys_codex_sign_in_listings_and_remote_store() {
             .any(|request| request.path.starts_with("/oauth/")),
         "{requests:?}"
     );
+    assert!(
+        requests
+            .iter()
+            .any(|request| { request.method == "DELETE" && request.path == "/v1/auth/session" })
+    );
 }
 
 #[test]
@@ -203,13 +177,7 @@ fn settings_command_probe() {
     let call = |command: &str, args: Value| invoke(&owned.window, command, args);
     let secret_free = |value: &Value| {
         let text = value.to_string();
-        for secret in [
-            OPENAI_KEY,
-            SAVED_KEY,
-            ENDPOINT_KEY,
-            REMOTE_TOKEN,
-            ECHO_TOKEN,
-        ] {
+        for secret in [OPENAI_KEY, SAVED_KEY, ENDPOINT_KEY] {
             // Not even a prefix of it.
             assert!(!text.contains(&secret[..12]), "{text}");
         }
@@ -395,82 +363,7 @@ fn settings_command_probe() {
     );
     secret_free(&models);
 
-    // Remote: not configured, a refused token saves nothing, then login, status, logout.
-    let none = call("remote_status", json!({})).unwrap();
-    assert_eq!(none["state"], json!("unconfigured"));
-    let store = format!("{provider_url}/");
-    let refused = call(
-        "remote_login",
-        json!({"url": store, "share": "summary", "token": "azt_wrongtoken0123456789abcdef"}),
-    )
-    .unwrap_err();
-    assert_eq!(refused["kind"], "account");
-    assert_eq!(
-        call("remote_status", json!({})).unwrap()["state"],
-        json!("unconfigured")
-    );
-    // Signing in with a token the store echoes back: refused, and never shown.
-    let echoed = call(
-        "remote_login",
-        json!({"url": store, "share": "summary", "token": ECHO_TOKEN}),
-    )
-    .unwrap_err();
-    secret_free(&echoed);
-    assert_eq!(
-        echoed["message"],
-        "The remote store answered HTTP 400: [withheld: it contained part of the credential sent]"
-    );
-    let invalid = call(
-        "remote_login",
-        json!({"url": "http://reviews.example/", "share": "summary", "token": REMOTE_TOKEN}),
-    )
-    .unwrap_err();
-    assert_eq!(invalid["kind"], "invalid");
-    let status = call(
-        "remote_login",
-        json!({"url": store, "share": "full", "token": format!(" {REMOTE_TOKEN}\n")}),
-    )
-    .unwrap();
-    secret_free(&status);
-    assert_eq!(
-        status,
-        json!({
-            "state": "configured",
-            "url": store,
-            "share": "full",
-            "tokenSource": "file",
-            "connection": {
-                "state": "signedIn",
-                "principal": "alice-laptop",
-                "scopes": ["read", "publish"],
-            },
-            "pushedToday": 0,
-            "pushes": [],
-        })
-    );
-    assert_eq!(call("remote_status", json!({})).unwrap(), status);
-    // A store that echoes the saved token in a client error: status and push say so, without
-    // the token.
-    let echoing = support::os::environment_variable(ECHO_FLAG).unwrap();
-    std::fs::write(&echoing, "echo").unwrap();
-    let echoed = call("remote_status", json!({})).unwrap();
-    secret_free(&echoed);
-    assert_eq!(echoed["connection"]["state"], json!("refused"));
-    assert_eq!(
-        echoed["connection"]["error"],
-        "The remote store answered HTTP 400: [withheld: it contained part of the credential sent]"
-    );
-    let failed = call("remote_push", json!({"dryRun": true})).unwrap_err();
-    secret_free(&failed);
-    assert!(
-        failed["message"].as_str().unwrap().contains("[withheld"),
-        "{failed}"
-    );
-    std::fs::remove_file(&echoing).unwrap();
-    let pushed = call("remote_push", json!({"dryRun": true})).unwrap();
-    assert_eq!(pushed["pushed"], json!(0));
-    let out = call("remote_logout", json!({})).unwrap();
-    assert_eq!(out["state"], json!("unconfigured"));
+    team_store::exercise(call);
     // The owned window and app drop before the fixture root and fake provider, also on panic.
     drop(owned);
     println!("{PROBE_COMPLETED}");

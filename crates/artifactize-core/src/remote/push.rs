@@ -2,8 +2,11 @@ use std::{collections::BTreeSet, io::Write, path::Path};
 
 use serde::Serialize;
 
-use super::session::{has_scope, record};
-use crate::{auth::remote, store::history};
+use super::session::record;
+use crate::{
+    auth::remote::{self, TokenSource},
+    store::history,
+};
 
 /// Bound retained local execution payloads per push batch while paging the whole key history.
 const PAGE_ENTRIES: usize = 100;
@@ -15,7 +18,7 @@ pub struct Push {
     /// Sent and created, or with `--dry-run` not yet in the store.
     pub pushed: usize,
     pub existing: usize,
-    /// Kept local: Human sign-offs without the human scope, or records over their limit.
+    /// Kept local: Human sign-offs with a CI token, or records over their limit.
     pub skipped: usize,
 }
 
@@ -36,16 +39,24 @@ pub async fn push_with_clock(
     dry_run: bool,
     clock: impl FnOnce() -> crate::types::Timestamp,
 ) -> Result<Push, String> {
-    let remote = remote::remote(state, repo)?.ok_or(
-        "No remote review store is configured; run `artifactize remote login URL` or set ARTIFACTIZE_REMOTE.",
-    )?;
-    let principal = remote.whoami().await.map_err(String::from)?;
-    if !has_scope(&principal, &crate::auth::remote::Scope::Publish) {
+    let remote = remote::remote(state, repo)?
+        .ok_or("The remote review store is disabled by ARTIFACTIZE_REMOTE=off.")?;
+    if remote.token_source() == TokenSource::None {
+        return Err(
+            "No remote token; run `artifactize remote login` or set ARTIFACTIZE_REMOTE_TOKEN."
+                .into(),
+        );
+    }
+    let identity = remote.whoami().await?;
+    if !identity.can_publish() {
         return Err(format!(
             "Remote token {} lacks the publish scope.",
-            principal.principal
+            identity.principal()
         ));
     }
+    let team = remote.selected_team(&identity).ok_or(
+        "No team in use. Create or join a team, or select one with `artifactize remote team use`.",
+    )?;
     let state = crate::store::state_dir(state)?;
     let mut report = Push {
         dry_run,
@@ -60,7 +71,7 @@ pub async fn push_with_clock(
         after = Some(last_key.clone());
         let mut records = Vec::new();
         for (_, execution) in &page {
-            match record(execution, &principal, remote.share) {
+            match record(execution, &identity, remote.share) {
                 Ok(record) => records.push(record),
                 Err(reason) => {
                     report.skipped += 1;
@@ -73,25 +84,20 @@ pub async fn push_with_clock(
                 }
             }
         }
-        // With the read scope, a record that is already the store's latest is not sent again.
-        let existing: BTreeSet<_> = if has_scope(&principal, &crate::auth::remote::Scope::Read) {
-            let keys: Vec<_> = records.iter().map(|record| record.key.clone()).collect();
-            remote
-                .lookup(&keys)
-                .await
-                .map_err(String::from)?
-                .into_iter()
-                .filter_map(Result::ok)
-                .map(|entry| (entry.key, entry.execution_id))
-                .collect()
-        } else {
-            BTreeSet::new()
-        };
+        let keys: Vec<_> = records.iter().map(|record| record.key.clone()).collect();
+        let existing: BTreeSet<_> = remote
+            .lookup(&team.id, &keys)
+            .await?
+            .into_iter()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.validate().is_ok() && entry.published_at.is_some())
+            .map(|entry| (entry.key, entry.execution_id))
+            .collect();
         for record in records {
-            // The store keeps each execution once; a resent record answers `created: false`.
-            let created = !existing.contains(&(record.key.clone(), record.execution_id.clone()))
-                && (dry_run || remote.publish(&record).await.map_err(String::from)?);
-            if created {
+            if !existing.contains(&(record.key.clone(), record.execution_id.clone())) {
+                if !dry_run {
+                    remote.publish(&team.id, &record).await?;
+                }
                 report.pushed += 1;
             } else {
                 report.existing += 1;

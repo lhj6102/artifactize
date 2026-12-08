@@ -1,3 +1,6 @@
+#[path = "tests/lookup.rs"]
+mod lookup;
+
 use super::*;
 
 #[test]

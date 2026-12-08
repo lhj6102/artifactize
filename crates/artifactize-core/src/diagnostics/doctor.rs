@@ -400,7 +400,7 @@ pub async fn doctor(state: Option<&Path>, repo: Option<&Path>) -> Result<DoctorR
         Ok(None) => report.add(
             "remote",
             CheckStatus::Pass,
-            "No remote review store is configured.",
+            "The remote review store is disabled.",
             Details::NoRemote { configured: false },
         ),
         Ok(Some(remote)) => {
@@ -413,8 +413,8 @@ pub async fn doctor(state: Option<&Path>, repo: Option<&Path>) -> Result<DoctorR
             if remote.token_source() == auth::remote::TokenSource::None {
                 report.add(
                     "remote",
-                    CheckStatus::Warn,
-                    "No remote token; run `artifactize remote login URL` or set ARTIFACTIZE_REMOTE_TOKEN.",
+                    CheckStatus::Pass,
+                    "Signed out of the remote review store; run `artifactize remote login` or set ARTIFACTIZE_REMOTE_TOKEN to share results.",
                     details,
                 );
             } else {

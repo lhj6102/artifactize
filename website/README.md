@@ -6,7 +6,7 @@ deployed from this directory to Cloudflare Workers (static assets).
 
 | Path | Contents |
 |---|---|
-| `landing/` | The site's pages, copied to `dist/` as is except the HTML pages, which `layout.py` writes in each of their languages with the shared header, footer and settings button from `landing/_partials/` (see [Page languages and shared parts](#page-languages-and-shared-parts)). `index.html` is the landing page: a short hero, who it is for, the scroll story (`landing/story/`, native ES modules with JSDoc types; see its `README.md`), the terminal recordings and the install block. The development board at `/board/` (`landing/board/`, native ES modules with JSDoc types) reads the repository's branches, pull requests, `main-green` tag and releases from GitHub's public API in the visitor's browser, so it stays live without a redeploy; the note it reads in pull request bodies is defined by the development skills in `.agents/skills/`. The blog (`landing/blog/`, see [Blog](#blog)). Also the shared brand fonts (`landing/fonts/`, with their OFL licenses), the promo media (`landing/media/`), `404.html`, `_headers`, `_redirects` (the Korean docs' former `/docs/kr/` addresses), the install scripts `install.sh` and `install.ps1` (served at `/install.sh` and `/install.ps1`, tested by `.github/workflows/binaries.yml`) and `.assetsignore`, which keeps `jsconfig.json`, `story/README.md` and the `*.artf` declarations out of the deployed site. The brand images and favicons are copied from `../assets/brand/` at build time, and the hero's role animation and example graph images from `../assets/others/`. |
+| `landing/` | The site's pages, copied to `dist/` as is except the HTML pages, which `layout.py` writes in each of their languages with the shared header, footer and settings button from `landing/_partials/` (see [Page languages and shared parts](#page-languages-and-shared-parts)). `index.html` is the landing page: a short hero, who it is for, the scroll story (`landing/story/`, native ES modules with JSDoc types; see its `README.md`), the desktop review recording and the install block. The development board at `/board/` (`landing/board/`, native ES modules with JSDoc types) reads the repository's branches, pull requests, `main-green` tag and releases from GitHub's public API in the visitor's browser, so it stays live without a redeploy; the note it reads in pull request bodies is defined by the development skills in `.agents/skills/`. The blog (`landing/blog/`, see [Blog](#blog)). Also the shared brand fonts (`landing/fonts/`, with their OFL licenses), the promo media (`landing/media/`), `404.html`, `_headers`, `_redirects` (the Korean docs' former `/docs/kr/` addresses), the install scripts `install.sh` and `install.ps1` (served at `/install.sh` and `/install.ps1`, tested by `.github/workflows/binaries.yml`) and `.assetsignore`, which keeps `jsconfig.json`, `story/README.md` and the `*.artf` declarations out of the deployed site. The brand images and favicons are copied from `../assets/brand/` at build time, and the hero's role animation and example graph images from `../assets/others/`. |
 | `docs/` | The user docs as two [mdBook](https://rust-lang.github.io/mdBook/) books sharing `theme/`: `en/` (built into `dist/docs/`) and its Korean translation `ko/` (built into `dist/docs/ko/`), each with `book.toml` and `src/` (`SUMMARY.md` and the chapters). |
 | `build.sh` | Builds everything into `dist/` (gitignored) and checks every internal link. |
 | `layout.py` | Copies the site's pages, brand assets and demo GIFs into a destination shared by the build and preview, and writes each page in each of its languages with the shared parts. |
@@ -14,7 +14,7 @@ deployed from this directory to Cloudflare Workers (static assets).
 | `check-links.py` | The internal link check that `build.sh` runs over `dist/`. |
 | `../assets/brand/` | The sole brand source, generated images and social cards, generator, minimum tool requirements and Artifact declarations. |
 | `make-media.sh` | Re-creates the promo media in `landing/media/` from the promo master (not the social card). |
-| `demo/` | The VHS tapes, demo projects and scripts behind the README GIFs and the landing page's terminal videos (see [Recordings](#recordings)). |
+| `demo/` | The VHS tapes, fixtures and scripts for standalone terminal recordings (see [Recordings](#recordings)). |
 | `wrangler.toml` | The Worker that serves `dist/` on `artifactize.dev`. |
 
 ## Build and preview
@@ -150,8 +150,9 @@ still builds and deploys committed assets. The logos in `demo/`, including
 
 ## Landing page media
 
-The promo video is the owner's motion graphic (1920×1080, 60 fps). The landing page
-no longer shows it; the README's GIF is rendered from the video (see Recordings).
+The landing page and root README show the desktop review loop from
+`../assets/demos/review-loop.gif`. The older promo video is the owner's motion
+graphic (1920×1080, 60 fps), no longer shown on the landing page.
 The master is not committed; `make-media.sh MASTER.mp4` writes the web versions:
 AV1 WebM and H.264 MP4 at 1600×900 and 30 fps, plus the poster (the "Reuse" frame).
 The social cards (`og.jpg`, `og.ko.jpg`) are generated by `assets/brand/build-icons.py` from the example graph.
@@ -160,16 +161,14 @@ step with the video.
 
 ## Recordings
 
-The README's GIFs and the landing page's terminal videos are real sessions
-recorded with [VHS](https://github.com/charmbracelet/vhs) from the tapes in
-`demo/`:
+`demo/` holds standalone terminal sessions recorded with
+[VHS](https://github.com/charmbracelet/vhs):
 
 | Tape | Shows | Project |
 |---|---|---|
 | `reuse.tape` | `status`, then `verify` executes everything and the next `verify` reuses it all | `demo/shop` |
 | `change.tape` | one changed file: `status` predicts one execution and names the file, `verify` re-reviews only that | `demo/shop` |
 | `human.tape` | `verify` submits and returns; its artifactize-owned Run waits for the sign-off, and `verify --wait` follows it in the foreground; in `monitor`, Enter drills from the Run to the waiting eval and opens its Detail pane beside the tree, `c` claims the request, Tab reaches the tools, an output tool runs, `g` opens the GREEN schema form and Ctrl-S submits | `demo/brand` |
-| `team.tape` | Alice's `verify` publishes to an `artifactize server`; Bob's `status` and `verify` reuse it | `demo/shop` |
 
 ```sh
 cargo build --release
@@ -180,17 +179,17 @@ website/demo/record.sh               # or: website/demo/record.sh human
 `target/release/artifactize` (set `ARTIFACTIZE_BIN` for another build). It writes
 `demo/media/NAME.gif`. Each tape starts `demo/session.sh`, which runs the shell in private
 user, mount, UTS, network and PID namespaces: user alice on host `laptop` with a
-throwaway home, state and `/tmp`, a loopback-only network for the review store, and
-no provider calls or GUI programs in the fixture. VHS itself needs a Chromium
-browser. `DEMO_WORK` must be empty; `record.sh` creates it under `TMPDIR` and cleans
-it on exit, and closing the fixture also stops its private tmux and server children.
+throwaway home, state, `/tmp` and network. The fixture makes no team store or
+provider calls and runs no GUI programs. VHS itself needs a Chromium browser.
+`DEMO_WORK` must be empty; `record.sh` creates it under `TMPDIR` and cleans it on
+exit, and closing the fixture also stops its private tmux children.
 The tapes use JetBrains Mono, so make it visible
 to fontconfig (for example through `FONTCONFIG_FILE`) or change `FontFamily` in
 `demo/settings.tape`.
 
-The README's promo GIF, `demo/media/promo.gif`, is rendered from the landing
-page's promo video by `website/demo/promo-gif.sh`: 640 px, 25 fps and 64 colours,
-with a progress bar along the bottom edge. It needs `ffmpeg`.
+`website/demo/promo-gif.sh` renders `demo/media/promo.gif` from the promo video:
+640 px, 25 fps and 64 colours, with a progress bar along the bottom edge. It
+needs `ffmpeg`.
 
 ## Deploy
 

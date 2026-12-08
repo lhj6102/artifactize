@@ -450,18 +450,36 @@ branch: string } |
 	modelsList: (provider: string) => typedError<ModelsResult, Failure>(__TAURI_INVOKE("models_list", { provider })),
 	/**  `remote status`: URL, share level, token source, reachability, principal and scopes. */
 	remoteStatus: () => typedError<RemoteStatus, Failure>(__TAURI_INVOKE("remote_status")),
+	/**  Start a GitHub sign-in. A newer attempt replaces and cancels any older one. */
+	remoteLoginStart: (share: Share) => typedError<RemoteLoginPrompt, Failure>(__TAURI_INVOKE("remote_login_start", { share })),
 	/**
-	 *  `remote login`: verify `token` with the store, then save it with remote.json. The token
-	 *  arrives in the IPC body only; it is never logged, echoed or returned.
+	 *  Open the device page of the current attempt in the system browser. If launch fails, the
+	 *  prompt remains usable: the person can still open its link by hand and complete sign-in.
 	 */
-	remoteLogin: (url: string, share: Share, token: string) => typedError<RemoteStatus, Failure>(__TAURI_INVOKE("remote_login", { url, share, token })),
-	/**
-	 *  `remote logout`: forget the stored token and remote.json; the server keeps the token
-	 *  valid until it is revoked there.
-	 */
+	remoteLoginOpen: (signIn: SignInId) => typedError<null, Failure>(__TAURI_INVOKE("remote_login_open", { signIn })),
+	/**  Ask for the current sign-in's result. The library waits for the service's polling interval. */
+	remoteLoginPoll: (signIn: SignInId) => typedError<RemoteLoginPoll, Failure>(__TAURI_INVOKE("remote_login_poll", { signIn })),
+	/**  Stop the named attempt. A stale cancel cannot stop a newer sign-in. */
+	remoteLoginCancel: (signIn: SignInId) => __TAURI_INVOKE<void>("remote_login_cancel", { signIn }),
+	/**  Revoke the stored session and read the status again. */
 	remoteLogout: () => typedError<RemoteStatus, Failure>(__TAURI_INVOKE("remote_logout")),
+	/**  Change the saved detail level for new publications. */
+	remoteSetShare: (share: Share) => typedError<RemoteStatus, Failure>(__TAURI_INVOKE("remote_set_share", { share })),
 	/**  `remote push`: re-send local GREEN/RED results the store does not have yet. */
 	remotePush: (dryRun: boolean) => typedError<Pushed, Failure>(__TAURI_INVOKE("remote_push", { dryRun })),
+	remoteTeamCreate: (name: string) => typedError<RemoteTeam, Failure>(__TAURI_INVOKE("remote_team_create", { name })),
+	remoteTeamList: () => typedError<RemoteTeam[], Failure>(__TAURI_INVOKE("remote_team_list")),
+	remoteTeamUse: (nameOrId: string) => typedError<RemoteTeam, Failure>(__TAURI_INVOKE("remote_team_use", { nameOrId })),
+	remoteTeamDelete: (nameOrId: string) => typedError<null, Failure>(__TAURI_INVOKE("remote_team_delete", { nameOrId })),
+	remoteTeamInvite: () => typedError<RemoteInvite, Failure>(__TAURI_INVOKE("remote_team_invite")),
+	remoteTeamJoin: (code: string) => typedError<RemoteTeam, Failure>(__TAURI_INVOKE("remote_team_join", { code })),
+	remoteTeamMembers: () => typedError<RemoteMember[], Failure>(__TAURI_INVOKE("remote_team_members")),
+	remoteTeamRole: (login: string, role: RemoteRole) => typedError<RemoteMember, Failure>(__TAURI_INVOKE("remote_team_role", { login, role })),
+	remoteTeamRemove: (login: string, purge: boolean) => typedError<null, Failure>(__TAURI_INVOKE("remote_team_remove", { login, purge })),
+	remoteTeamLeave: () => typedError<null, Failure>(__TAURI_INVOKE("remote_team_leave")),
+	remoteTokenAdd: (name: string, scopes: RemoteScope[]) => typedError<RemoteIssuedToken, Failure>(__TAURI_INVOKE("remote_token_add", { name, scopes })),
+	remoteTokenList: () => typedError<RemoteCiToken[], Failure>(__TAURI_INVOKE("remote_token_list")),
+	remoteTokenRevoke: (name: string, purge: boolean) => typedError<null, Failure>(__TAURI_INVOKE("remote_token_revoke", { name, purge })),
 	/**  `limits`: the idle grace Runs started now take. */
 	signoffGrace: () => typedError<SignoffGrace, Failure>(__TAURI_INVOKE("signoff_grace")),
 	/**  `limits --signoff-idle-grace SECONDS`: the Runs started afterwards take it. */
@@ -1468,14 +1486,11 @@ export type Completion = {
 	candidates: string[],
 };
 
-/**  What asking the store answered. */
-export type Connection = 
-/**  The token was accepted. */
-{ state: "signedIn"; principal: string; scopes: string[] } | 
-/**  The store answered, but not with an accepted token. */
-{ state: "refused"; error: string } | 
-/**  The store sent no HTTP response. */
-{ state: "unreachable"; error: string };
+/**
+ *  Whether there is a credential and what the store answered. `Refused` received an HTTP
+ *  response; `Unreachable` did not.
+ */
+export type Connection = { state: "signedOut" } | { state: "signedIn"; principal: string; scopes: string[]; identity: RemoteIdentity; selectedTeam: RemoteTeamSummary | null } | { state: "refused"; error: string } | { state: "unreachable"; error: string };
 
 /**  How many of a Run's evals ended in one status. */
 export type Count = {
@@ -2044,14 +2059,74 @@ export type ReleaseView = {
 	recheckMs: number,
 };
 
+export type RemoteCiToken = {
+	name: string,
+	scopes: RemoteScope[],
+	createdAt: number | null,
+	lastUsedAt: number | null,
+};
+
+export type RemoteIdentity = { kind: "user"; user: RemoteUser; teams: RemoteTeam[] } | { kind: "ci"; name: string; team: RemoteTeamSummary; scopes: RemoteScope[] };
+
+export type RemoteInvite = {
+	code: string,
+	expiresAt: number | null,
+};
+
+/**  The credential is returned only by creation, not a list or a status read. */
+export type RemoteIssuedToken = {
+	name: string,
+	scopes: RemoteScope[],
+	token: string,
+};
+
+export type RemoteLoginPoll = { kind: "pending"; interval: number } | { kind: "signedIn"; status: RemoteStatus };
+
+/**  Only the code to enter in GitHub and the page to visit, not the device credential. */
+export type RemoteLoginPrompt = {
+	signIn: SignInId,
+	userCode: string,
+	verificationUri: string,
+	interval: number,
+	expiresIn: number,
+};
+
+export type RemoteMember = {
+	/**  A GitHub account ID, in decimal text to preserve its full value in JavaScript. */
+	id: string,
+	login: string,
+	role: RemoteRole,
+};
+
+export type RemoteRole = "owner" | "member";
+
+export type RemoteScope = "read" | "publish";
+
 /**  `remote status`: never the token. */
 export type RemoteStatus = 
-/**  No remote review store is configured. */
+/**  The team store is disabled on this machine. */
 { state: "unconfigured" } | { state: "configured"; url: string; share: Share; tokenSource: TokenSource; connection: Connection; 
 /**  Number of records this machine pushed during the local civil day. */
 pushedToday: number; 
 /**  Recent pushes, oldest first. */
 pushes: Push[] };
+
+export type RemoteTeam = {
+	id: string,
+	name: string,
+	role: RemoteRole,
+};
+
+export type RemoteTeamSummary = {
+	id: string,
+	name: string,
+};
+
+export type RemoteUser = {
+	/**  A GitHub account ID, in decimal text to preserve its full value in JavaScript. */
+	id: string,
+	login: string,
+};
 
 /**  One entry of an eval's result: a text, or its issues. */
 export type ResultEntry = { kind: "text"; key: string; text: string } | { kind: "items"; key: string; items: ResultItem[] };
@@ -2324,7 +2399,7 @@ export type ShownRun =
 /**  The shown Run no longer exists or cannot be read. */
 { kind: "missing" };
 
-/**  A Codex sign-in in progress. */
+/**  A sign-in attempt in Settings. */
 export type SignInId = number;
 
 /**  The idle grace in force, and the longest one accepted, in whole seconds. */

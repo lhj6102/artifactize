@@ -40,7 +40,11 @@ const signedIn: RemoteStatus = {
   url: STORE,
   share: "summary",
   tokenSource: "file",
-  connection: { state: "signedIn", principal: "alice-laptop", scopes: ["read", "publish"] },
+  connection: {
+    state: "signedIn", principal: "alice-laptop", scopes: ["read", "publish"],
+    identity: { kind: "user", user: { id: "42", login: "alice-laptop" }, teams: [] },
+    selectedTeam: null,
+  },
   // The library reports the tally independently of the visible ledger window.
   pushedToday: 5,
   pushes: [

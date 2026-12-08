@@ -1,8 +1,10 @@
 //! CLI-JSON: every released leaf has a real JSON case or an explicit non-reporting role.
 use crate::support::{
-    Host, Project, WATCHDOG, artifact, checked_output, checked_output_with_stdin, json_output,
+    Host, Project, artifact, checked_output, checked_output_with_stdin, json_output,
     provider::{Provider, message},
-    runtime, until,
+    runtime,
+    team_store::{CI_TOKEN, LOGIN, TEAM, TeamStore},
+    until,
 };
 use serde_json::{Value, json};
 use std::{
@@ -11,7 +13,6 @@ use std::{
     io::{Seek, Write},
     process::{Command, Output, Stdio},
 };
-use tokio::io::{AsyncBufReadExt, BufReader};
 
 struct Reports {
     leaves: BTreeSet<Vec<String>>,
@@ -513,104 +514,63 @@ fn text<'a>(value: &'a Value, field: &str) -> &'a str {
 async fn team_store_reports(project: &Project, reports: &mut Reports, key: &str) {
     let status = reports.output(&mut project.command(), &["remote", "status"], None, 1);
     assert_eq!(json_output(&status), json!({"configured":false}));
-    let service_state = project.state.with_file_name("team-store");
-    let service = || project.command_for_state(&project.repo, &service_state);
-    let mut server = tokio::process::Command::from(service())
-        .args(reports.args(&["server", "run", "--listen", "127.0.0.1:0"]))
-        .stdout(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-    let mut lines = BufReader::new(server.stdout.take().unwrap()).lines();
-    let announcement: Value = tokio::time::timeout(WATCHDOG, async {
-        let mut text = String::new();
-        loop {
-            text.push_str(
-                &lines
-                    .next_line()
-                    .await
-                    .unwrap()
-                    .expect("CLI-JSON: server reports the listening address"),
-            );
-            text.push('\n');
-            match serde_json::from_str(&text) {
-                Ok(value) => break value,
-                Err(error) if error.is_eof() => continue,
-                Err(error) => panic!("CLI-JSON: invalid server address report: {error}: {text}"),
-            }
-        }
-    })
-    .await
-    .expect("CLI-JSON: server announces readiness");
-    let address: std::net::SocketAddr = text(&announcement, "listen").parse().unwrap();
-    assert!(address.ip().is_loopback() && address.port() != 0);
-    let url = format!("http://{address}/");
-    let name = "json-token";
-    let issued = json_output(&reports.output(
-        &mut service(),
-        &[
-            "server",
-            "token",
-            "add",
-            name,
-            "--scopes",
-            "read,publish,human",
-        ],
-        None,
-        0,
-    ));
-    assert_eq!(issued["name"], name);
-    assert_eq!(issued["scopes"], json!(["read", "publish", "human"]));
-    let token = text(&issued, "token");
-    let entries =
-        json_output(&reports.output(&mut service(), &["server", "token", "list"], None, 0));
-    assert_eq!(entries[0]["name"], name);
-    assert!(
-        entries[0]["createdAt"].is_string() && entries[0].get("revokedAt") == Some(&Value::Null)
-    );
-    assert!(
-        !entries.to_string().contains(token),
-        "CLI-RELEASED: listings do not print bearer tokens"
-    );
-    let client = || {
+    let store = TeamStore::start().await;
+    let mut report = |args: &[&str]| {
         let mut command = project.command();
         command
-            .env_remove("ARTIFACTIZE_REMOTE")
+            .env("ARTIFACTIZE_REMOTE", &store.url)
             .env_remove("ARTIFACTIZE_REMOTE_TOKEN")
             .env_remove("ARTIFACTIZE_REMOTE_SHARE");
-        command
+        json_output(&reports.output(&mut command, args, None, 0))
     };
-    let login =
-        json_output(&reports.output(&mut client(), &["remote", "login", &url], Some(token), 0));
-    assert_eq!(
-        login,
-        json!({"url":url,"share":"summary","principal":name,"scopes":["read","publish","human"]})
-    );
-    let remote = json_output(&reports.output(&mut client(), &["remote", "status"], None, 0));
+    let login = report(&["remote", "login"]);
+    assert_eq!(login, json!({"id":42,"login":LOGIN}));
+    let remote = report(&["remote", "status"]);
     assert_eq!(remote["configured"], true);
-    assert_eq!(remote["principal"], name);
-    let pushed =
-        json_output(&reports.output(&mut client(), &["remote", "push", "--dry-run"], None, 0));
+    assert_eq!(remote["principal"], LOGIN);
+    assert_eq!(remote["selectedTeam"]["id"], TEAM);
+    let pushed = report(&["remote", "push", "--dry-run"]);
     assert_eq!(pushed["dryRun"], true);
     assert!(pushed["pushed"].as_u64().is_some_and(|n| n > 0));
     assert_eq!(pushed["existing"], 0);
     assert!(pushed["skipped"].is_u64());
-    let removed = json_output(&reports.output(&mut service(), &["server", "rm", key], None, 0));
-    assert_eq!(removed, json!({"removed":false}));
-    let revoked = json_output(&reports.output(
-        &mut service(),
-        &["server", "token", "revoke", name],
-        None,
-        0,
-    ));
-    assert_eq!(revoked["name"], name);
-    assert!(revoked["revokedAt"].is_string());
-    assert_eq!(revoked["purgedEntries"], 0);
+    assert_eq!(report(&["remote", "rm", key]), json!({"ok": true}));
     assert_eq!(
-        json_output(&reports.output(&mut client(), &["remote", "logout"], None, 0)),
-        json!({"signedIn":false})
+        report(&["remote", "team", "create", "Fixture"])["role"],
+        "owner"
     );
-    server.kill().await.unwrap();
+    assert_eq!(report(&["remote", "team", "list"])[0]["id"], TEAM);
+    assert_eq!(report(&["remote", "team", "use", TEAM])["id"], TEAM);
+    let invite = report(&["remote", "team", "invite"]);
+    assert!(invite["expiresAt"].is_string());
+    assert_eq!(
+        report(&["remote", "team", "join", text(&invite, "code")])["id"],
+        TEAM
+    );
+    assert_eq!(report(&["remote", "team", "members"])[0]["login"], LOGIN);
+    assert_eq!(
+        report(&["remote", "team", "role", LOGIN, "owner"])["role"],
+        "owner"
+    );
+    let issued = report(&["remote", "token", "add", "ci", "--scopes", "read"]);
+    assert_eq!(
+        issued,
+        json!({"name":"ci","scopes":["read"],"token":CI_TOKEN})
+    );
+    let tokens = report(&["remote", "token", "list"]);
+    assert_eq!(tokens[0]["name"], "ci");
+    assert!(tokens[0]["createdAt"].is_string());
+    assert_eq!(tokens[0]["lastUsedAt"], Value::Null);
+    assert!(!tokens.to_string().contains(CI_TOKEN));
+    for args in [
+        &["remote", "token", "revoke", "ci"][..],
+        &["remote", "team", "remove", LOGIN],
+        &["remote", "team", "leave"],
+        &["remote", "team", "delete", TEAM],
+    ] {
+        assert_eq!(report(args), json!({"ok": true}));
+    }
+    assert_eq!(report(&["remote", "logout"]), json!({"signedIn":false}));
 }
 
 #[tokio::test]

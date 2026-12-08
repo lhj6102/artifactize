@@ -1377,79 +1377,21 @@ async fn cancellation_of_a_live_run_agrees_across_cli_mcp_and_library() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn team_review_store_shares_a_published_result_between_isolated_states() {
-    use artifactize_core::{
-        auth::remote::{self, Share},
-        remote::Session,
-    };
-    use std::process::Stdio;
-    use tokio::io::{AsyncBufReadExt, BufReader};
+    use crate::support::team_store::{CI_PUBLISH, CI_TOKEN, TeamStore};
 
     let publisher = Project::new();
     let reader = Project::new();
     let declaration = artifact("app", &runtime("check", "count"));
     publisher.declare(&declaration);
     reader.declare(&declaration);
-    let service_state = publisher.state.with_file_name("team-store");
-    let mut command =
-        tokio::process::Command::from(publisher.command_for_state(&publisher.repo, &service_state));
-    let mut server = command
-        .args(["server", "run", "--listen", "127.0.0.1:0"])
-        .kill_on_drop(true)
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut announcement = BufReader::new(server.stdout.take().unwrap()).lines();
-    let line = tokio::time::timeout(WATCHDOG, announcement.next_line())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    let url = remote::parse_url(
-        line.strip_prefix("Listening on ")
-            .expect("team store announces its real listening address"),
-    )
-    .unwrap();
-    let token = |name: &str, scopes: &str| {
-        let output = checked_output(
-            publisher
-                .command_for_state(&publisher.repo, &service_state)
-                .args(["server", "token", "add", name, "--scopes", scopes, "--json"]),
-        );
-        assert!(
-            output.status.success(),
-            "LIB-OWNS-FLOWS: the team store provisions access to the test publisher and reader"
-        );
-        json_output(&output)["token"].as_str().unwrap().to_owned()
-    };
-    let publisher_token = token("fixture-publisher", "read,publish");
-    let reader_token = token("fixture-reader", "read");
-    // The authenticated team review store is also a real HTTP service, but does
-    // not offer either Streamable HTTP MCP or the old event-stream transport.
-    assert_not_mcp_over_http(&url, &reader_token).await;
-    remote::login(
-        Some(&publisher.state),
-        Some(&publisher.repo),
-        url.clone(),
-        Share::Summary,
-        remote::BearerToken::try_from(publisher_token).unwrap(),
-    )
-    .await
-    .unwrap();
-    remote::login(
-        Some(&reader.state),
-        Some(&reader.repo),
-        url,
-        Share::Summary,
-        remote::BearerToken::try_from(reader_token).unwrap(),
-    )
-    .await
-    .unwrap();
+    let service = TeamStore::start().await;
     let published = checked_output(
         publisher
             .command()
-            .env_remove("ARTIFACTIZE_REMOTE")
+            .env("ARTIFACTIZE_REMOTE", &service.url)
+            .env("ARTIFACTIZE_REMOTE_TOKEN", CI_PUBLISH)
             .args(["verify", "--all", "--wait", "--json"]),
     );
     assert!(
@@ -1462,28 +1404,31 @@ async fn team_review_store_shares_a_published_result_between_isolated_states() {
         "ran\n",
         "VE-UNCHANGED: the publishing fixture executes and records its evidence once"
     );
-    let key = audit["requests"][0]["key"]
-        .as_str()
-        .unwrap()
-        .parse()
-        .unwrap();
-    let session = Session::open(Some(&reader.state), Some(&reader.repo))
-        .unwrap()
-        .unwrap();
-    let records = until(|| async {
-        let records = session.lookup(std::slice::from_ref(&key)).await.unwrap();
-        (!records.is_empty()).then_some(records)
-    })
-    .await;
+    let environment = [
+        ("ARTIFACTIZE_REMOTE".into(), service.url.clone().into()),
+        ("ARTIFACTIZE_REMOTE_TOKEN".into(), CI_TOKEN.into()),
+    ]
+    .into();
+    let prediction = project::status_in(
+        &reader.repo,
+        Some(&reader.state),
+        &Selection::All,
+        &VerifyOptions::default(),
+        CancellationToken::new(),
+        Some(&environment),
+    )
+    .await
+    .unwrap();
     assert_eq!(
-        records.len(),
-        1,
-        "LIB-OWNS-FLOWS: independent library client finds shared evidence without opening the publisher's state"
+        prediction.counts.reuse, 1,
+        "LIB-OWNS-FLOWS: the library finds shared evidence without opening the publisher's state"
     );
+    assert_eq!(prediction.counts.execute, 0);
     let consumer = checked_output(
         reader
             .command()
-            .env_remove("ARTIFACTIZE_REMOTE")
+            .env("ARTIFACTIZE_REMOTE", &service.url)
+            .env("ARTIFACTIZE_REMOTE_TOKEN", CI_TOKEN)
             .args(["verify", "--all", "--wait", "--json"]),
     );
     assert!(
@@ -1504,51 +1449,19 @@ async fn team_review_store_shares_a_published_result_between_isolated_states() {
         !marker.exists(),
         "VE-UNCHANGED: the remote reuse did not run the eval on the second machine"
     );
-    let forced = reader.json(
-        "VE-UNCHANGED",
-        &["verify", "--all", "--wait", "--force", "--json"],
-    );
+    let forced = json_output(&checked_output(
+        reader
+            .command()
+            .env("ARTIFACTIZE_REMOTE", &service.url)
+            .env("ARTIFACTIZE_REMOTE_TOKEN", CI_TOKEN)
+            .args(["verify", "--all", "--wait", "--force", "--json"]),
+    ));
     assert_eq!(forced["status"], "GREEN");
     assert_eq!(
         fs::read_to_string(marker).unwrap(),
         "ran\n",
-        "VE-UNCHANGED: executing this same eval on the reader writes the marker"
+        "VE-UNCHANGED: forcing this eval on the reader executes it once"
     );
-    server.kill().await.unwrap();
-}
-
-async fn assert_not_mcp_over_http(url: &url::Url, token: &str) {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let address = url.socket_addrs(|| None).unwrap()[0];
-    let initialize = json!({"jsonrpc":"2.0","id":47,"method":"initialize","params":{
-        "protocolVersion":rmcp::model::ProtocolVersion::LATEST_WITH_INITIALIZE,
-        "capabilities":{},"clientInfo":{"name":"verify-contract","version":"1"},
-    }})
-    .to_string();
-    for (method, route, body) in [
-        ("POST", "/mcp", initialize.as_str()),
-        ("POST", "/", initialize.as_str()),
-        ("GET", "/sse", ""),
-    ] {
-        let reply = tokio::time::timeout(WATCHDOG, async {
-            let mut connection = tokio::net::TcpStream::connect(address).await.unwrap();
-            connection.write_all(format!("{method} {route} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", token, body.len()).as_bytes()).await.unwrap();
-            let mut reply = String::new();
-            connection.read_to_string(&mut reply).await.unwrap();
-            reply
-        }).await.expect("MCP-STANDARD: the HTTP review-store probe does not start a persistent MCP session");
-        let (headers, body) = reply
-            .split_once("\r\n\r\n")
-            .expect("fixture received an HTTP response");
-        assert!(
-            !headers
-                .to_ascii_lowercase()
-                .contains("content-type: text/event-stream")
-                && !serde_json::from_str::<serde_json::Value>(body)
-                    .is_ok_and(|value| value["jsonrpc"] == "2.0" && value["id"] == 47),
-            "MCP-STANDARD: team review store is not an alternate MCP transport at {method} {route}: {reply}"
-        );
-    }
 }
 
 #[tokio::test]

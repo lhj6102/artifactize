@@ -117,7 +117,7 @@ fn malformed_identity_usage_errors_precede_state_access_and_missing_keys_keep_th
         vec!["review", "a/b"],
         vec!["cache", "show", "missing"],
         vec!["cache", "rm", "missing"],
-        vec!["server", "rm", "missing"],
+        vec!["remote", "rm", "missing"],
     ] {
         let json = fixture.json(&args, 2);
         assert!(
@@ -153,48 +153,21 @@ fn malformed_identity_usage_errors_precede_state_access_and_missing_keys_keep_th
 }
 
 #[test]
-fn remote_login_rejects_bad_inputs_without_echoing_credentials() {
+fn remote_login_rejects_urls_containing_credentials_without_echoing_them() {
     let fixture = Fixture::new();
     let url = "https://user:do-not-echo@example.test/";
-    let json = fixture.json(&["remote", "login", url], 2);
-    let error = json["error"].as_str().unwrap();
-    assert!(error.contains("must not contain credentials"), "{error}");
-    assert!(!error.contains("do-not-echo"), "{error}");
-
     let output = fixture
         .command()
-        .args(["remote", "login", url])
+        .env("ARTIFACTIZE_REMOTE", url)
+        .args(["remote", "login", "--json"])
         .record_output()
         .unwrap();
     assert_eq!(output.status.code(), Some(2));
-    assert!(output.stdout.is_empty());
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("must not contain credentials"), "{stderr}");
-    assert!(!stderr.contains("do-not-echo"), "{stderr}");
-
-    let mut child = Watcher::new(support::os::start(
-        fixture
-            .command()
-            .args(["remote", "login", "https://example.test", "--json"])
-            .stdin(std::process::Stdio::piped()),
-    ));
-    use std::io::Write;
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(b"do-not-echo invalid-token\n")
-        .unwrap();
-    let output = child.wait_with_output().unwrap();
-    assert_eq!(output.status.code(), Some(2));
-    let json = parse(&output);
-    let error = json["error"].as_str().unwrap();
-    assert!(
-        error.contains("printable ASCII characters without spaces"),
-        "{error}"
-    );
+    let report = parse(&output);
+    let error = report["error"].as_str().unwrap();
+    assert!(error.contains("must not contain credentials"), "{error}");
     assert!(!error.contains("do-not-echo"), "{error}");
-    assert!(output.stderr.is_empty());
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("do-not-echo"));
     assert!(!fixture.state.exists());
 }
 
@@ -329,26 +302,47 @@ async fn exit_codes_cover_outcomes_waits_and_usage_errors() {
 }
 
 #[test]
-fn remote_login_rejects_an_oversized_secret_even_when_its_prefix_trims_to_a_valid_token() {
+fn remote_status_rejects_malformed_and_oversized_ci_credentials_before_connecting() {
     let fixture = Fixture::new();
-    let mut child = Watcher::new(support::os::start(
-        fixture
+    let listener = support::os::tcp::nonblocking_loopback_listener();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    for token in [
+        "fixture-secret contains spaces".to_owned(),
+        format!("fixture-secret{}", "A".repeat(4096)),
+    ] {
+        let output = fixture
             .command()
-            .args(["remote", "login", "https://example.test", "--json"])
-            .stdin(std::process::Stdio::piped()),
-    ));
-    use std::io::Write;
-    // The prefix looks valid after trimming, but the full line is not a credential.
-    let line = format!("fixture-secret{}not-part-of-the-prefix\n", " ".repeat(8192));
-    let written = child.stdin.take().unwrap().write_all(line.as_bytes());
-    if let Err(error) = written {
-        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+            .env("ARTIFACTIZE_REMOTE", &url)
+            .env("ARTIFACTIZE_REMOTE_TOKEN", &token)
+            .args(["remote", "status", "--json"])
+            .record_output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        let report = parse(&output);
+        let error = report["error"].as_str().unwrap();
+        assert!(
+            error.contains("printable ASCII characters without spaces"),
+            "{error}"
+        );
+        assert!(!error.contains("fixture-secret"));
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("fixture-secret"));
     }
-    let output = child.wait_with_output().unwrap();
-    assert_eq!(output.status.code(), Some(2));
-    let error = parse(&output)["error"].as_str().unwrap().to_owned();
-    assert!(error.contains("line exceeds"), "{error}");
-    assert!(!error.contains("fixture-secret"));
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn the_self_hosted_server_command_is_removed() {
+    let fixture = Fixture::new();
+    let report = fixture.json(&["server", "run"], 2);
+    assert!(
+        report["error"]
+            .as_str()
+            .unwrap()
+            .contains("unrecognized subcommand")
+    );
 }
 
 #[test]

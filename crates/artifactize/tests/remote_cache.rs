@@ -1,131 +1,29 @@
-//! Read-through/write-through of the remote review store: two state directories ("machines")
-//! and one real `artifactize server` on loopback.
+//! End-to-end remote reuse through the CLI and the v1 team service protocol.
 
 #[path = "support/run.rs"]
 mod owned_run;
-use owned_run::{RunChild, Watcher};
+use owned_run::RunChild;
 
 #[path = "support/order.rs"]
 mod order;
 
 use std::{
     fs,
-    io::{BufRead, BufReader},
     path::{Path, PathBuf},
-    process::{ChildStdout, Command, Output, Stdio},
+    process::{Command, Output},
 };
 
-use rusqlite::Connection;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use support::os::{cat_program, true_program};
 
 #[path = "../../artifactize-core/tests/support/mod.rs"]
 mod support;
-use support::os::Launch;
 use support::runs::RecordOutput;
 
-struct Server {
-    state: PathBuf,
-    child: Watcher,
-    _stdout: BufReader<ChildStdout>,
-    url: String,
-}
-
-impl Server {
-    fn start(root: &Path) -> Self {
-        let state = root.join("server");
-        let child = Command::new(support::os::cli())
-            .arg("--state-dir")
-            .arg(&state)
-            .args(["server", "run", "--listen", "127.0.0.1:0"])
-            .stdout(Stdio::piped())
-            .launch();
-        let mut child = Watcher::new(child);
-        let mut stdout = BufReader::new(child.stdout.take().unwrap());
-        let mut line = String::new();
-        stdout.read_line(&mut line).unwrap();
-        let url = line
-            .trim()
-            .strip_prefix("Listening on ")
-            .unwrap()
-            .to_owned();
-        Self {
-            state,
-            child,
-            _stdout: stdout,
-            url,
-        }
-    }
-
-    /// A freshly generated token; only the server's SHA-256 of it is stored.
-    fn token(&self, name: &str, scopes: &str) -> String {
-        let output = Command::new(support::os::cli())
-            .arg("--state-dir")
-            .arg(&self.state)
-            .args(["server", "token", "add", name, "--scopes", scopes, "--json"])
-            .record_output()
-            .unwrap();
-        assert!(output.status.success());
-        let added: Value = serde_json::from_slice(&output.stdout).unwrap();
-        added["token"].as_str().unwrap().to_owned()
-    }
-
-    /// Stored (publisher, record) pairs.
-    fn entries(&self) -> Vec<(String, Value)> {
-        let db = Connection::open_with_flags(
-            self.state.join("review-store.sqlite"),
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )
-        .unwrap();
-        let mut statement = db
-            .prepare("SELECT publisher,data FROM entries ORDER BY publisher,key,completed_at")
-            .unwrap();
-        statement
-            .query_map([], |row| {
-                Ok((
-                    row.get(0)?,
-                    serde_json::from_str(&row.get::<_, String>(1)?).unwrap(),
-                ))
-            })
-            .unwrap()
-            .map(Result::unwrap)
-            .collect()
-    }
-
-    /// Seed completion and LRU ordering independently of the host clock.
-    fn completed_at(&self, execution: &str, at: &str) {
-        let db = Connection::open(self.state.join("review-store.sqlite")).unwrap();
-        let data: String = db
-            .query_row(
-                "SELECT data FROM entries WHERE execution_id=?",
-                [execution],
-                |row| row.get(0),
-            )
-            .unwrap();
-        let data = completion_fixture(&data, at);
-        assert_eq!(
-            db.execute(
-                "UPDATE entries SET completed_at=?1,last_used=?1,bytes=?2,data=?3 WHERE execution_id=?4",
-                rusqlite::params![at, data.len() as i64, data, execution]
-            )
-            .unwrap(),
-            1
-        );
-    }
-
-    fn stop(&mut self) -> std::io::Result<()> {
-        self.child.stop().map(|_| ())
-    }
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        if let Err(error) = self.stop() {
-            eprintln!("review-store fixture shutdown failed: {error}");
-        }
-    }
-}
+#[path = "support/team_store.rs"]
+mod team_store;
+use team_store::{CI_PUBLISH, CI_READ, OTHER_TEAM, SESSION, Store, TEAM};
 
 /// One machine: its own state directory, user name and remote token.
 struct Machine<'a> {
@@ -133,45 +31,59 @@ struct Machine<'a> {
     state: PathBuf,
     user: &'static str,
     url: String,
-    token: String,
+    ci_token: Option<&'static str>,
 }
 
 impl<'a> Machine<'a> {
-    fn new(root: &'a owned_run::Root, user: &'static str, url: &str, token: &str) -> Self {
+    fn new(
+        root: &'a owned_run::Root,
+        user: &'static str,
+        url: &str,
+        ci_token: Option<&'static str>,
+    ) -> Self {
         Self {
             state: root.path().join(format!("state-{user}")),
             root,
             user,
             url: url.into(),
-            token: token.into(),
+            ci_token,
         }
+    }
+
+    fn ci(root: &'a owned_run::Root, user: &'static str, url: &str, token: &'static str) -> Self {
+        Self::new(root, user, url, Some(token))
+    }
+
+    fn offline(root: &'a owned_run::Root, user: &'static str) -> Self {
+        Self::new(root, user, "off", None)
+    }
+
+    fn session(root: &'a owned_run::Root, user: &'static str, url: &str) -> Self {
+        let machine = Self::new(root, user, url, None);
+        team_store::save_session(&machine.state, url);
+        machine
     }
 
     fn command(&self, repo: &Path, args: &[&str]) -> Command {
         // Register before submission. Failed cleanup retains the common root instead
         // of deleting inputs still owned by either machine's detached workers.
         self.root.track(&self.state, repo);
-        let mut command = Command::new(support::os::cli());
+        let mut command = team_store::cli(&self.state);
         command
             .arg("--repo")
             .arg(repo)
-            .arg("--state-dir")
-            .arg(&self.state)
             .args(args)
-            .env("ARTIFACTIZE_REMOTE", &self.url)
-            .env("ARTIFACTIZE_REMOTE_TOKEN", &self.token)
-            .env_remove("ARTIFACTIZE_REMOTE_SHARE");
+            .env("ARTIFACTIZE_REMOTE", &self.url);
+        if let Some(token) = self.ci_token {
+            command.env("ARTIFACTIZE_REMOTE_TOKEN", token);
+        }
         support::os::sign_in_as(&mut command, self.user);
         command
     }
 
     /// Text stdout and stderr; neither ever contains the token.
     fn run(&self, repo: &Path, args: &[&str], code: i32) -> (String, String) {
-        checked(
-            self.command(repo, args).record_output().unwrap(),
-            code,
-            &self.token,
-        )
+        checked(self.command(repo, args).record_output().unwrap(), code)
     }
 
     fn json(&self, repo: &Path, args: &[&str], code: i32) -> Value {
@@ -180,7 +92,7 @@ impl<'a> Machine<'a> {
             .recorded()
             .unwrap();
         let saved = recorded.saved_json();
-        let (stdout, _) = checked(recorded.output, code, &self.token);
+        let (stdout, _) = checked(recorded.output, code);
         saved.unwrap_or_else(|| serde_json::from_str(&stdout).unwrap())
     }
 
@@ -206,32 +118,9 @@ impl<'a> Machine<'a> {
     }
 }
 
-/// Deterministic runtime fixture times; no verdict, approval or execution content changes.
-fn completion_fixture(data: &str, at: &str) -> String {
-    fn stamp(record: &mut Value, at: &str) {
-        record["startedAt"] = json!("2000-01-01T00:00:00.000000000Z");
-        record["completedAt"] = json!(at);
-        if let Some(provenance) = record.get_mut("provenance") {
-            provenance["completedAt"] = json!(at);
-        }
-        if let Some(execution) = record
-            .get_mut("execution")
-            .filter(|value| value.is_object())
-        {
-            stamp(execution, at);
-        }
-    }
-    let mut record: Value = serde_json::from_str(data).unwrap();
-    stamp(&mut record, at);
-    serde_json::to_string(&record).unwrap()
-}
-
 /// Text stdout and stderr, without verify's `Started RUN_ID` announcement.
-fn checked(output: Output, code: i32, token: &str) -> (String, String) {
-    let stdout = String::from_utf8(output.stdout).unwrap();
-    let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(!stdout.contains(token) && !stderr.contains(token));
-    assert_eq!(output.status.code(), Some(code), "{stdout}{stderr}");
+fn checked(output: Output, code: i32) -> (String, String) {
+    let (stdout, stderr) = team_store::output(output, code, &[SESSION, CI_READ, CI_PUBLISH]);
     assert!(stderr.matches("Started run-").count() <= 1, "{stderr}");
     let stderr = stderr
         .lines()
@@ -314,14 +203,9 @@ const OFFLINE: &str = "continuing without the remote review store";
 #[test]
 fn another_machine_reuses_a_published_verdict_and_status_predicts_it() {
     let root = owned_run::Root::from(support::os::tempdir());
-    let server = Server::start(root.path());
-    let alice = Machine::new(
-        &root,
-        "alice",
-        &server.url,
-        &server.token("alice-laptop", "read,publish"),
-    );
-    let bob = Machine::new(&root, "bob", &server.url, &server.token("bob-ci", "read"));
+    let server = Store::start();
+    let alice = Machine::session(&root, "alice", &server.http.url);
+    let bob = Machine::ci(&root, "bob", &server.http.url, CI_READ);
     let repo_a = runtime_repo(root.path(), "a", "v1");
     let repo_b = runtime_repo(root.path(), "b", "v1");
 
@@ -333,8 +217,8 @@ fn another_machine_reuses_a_published_verdict_and_status_predicts_it() {
     assert!(stderr.is_empty(), "{stderr}");
     let entries = server.entries();
     assert_eq!(entries.len(), 2);
-    for (publisher, record) in &entries {
-        assert_eq!(publisher, "alice-laptop");
+    for record in &entries {
+        assert_eq!(record["publisher"], "alice");
         assert!(
             record["producer"]["name"]
                 .as_str()
@@ -367,7 +251,11 @@ fn another_machine_reuses_a_published_verdict_and_status_predicts_it() {
         line(&text, "Summary:"),
         "Summary: executed 0 (runtime 0, agent 0, human 0), reused 2 (runtime 2, agent 0, human 0)"
     );
-    let source = entries[0].1["runId"].as_str().unwrap();
+    let app = entries
+        .iter()
+        .find(|record| record["evalId"] == "app/check")
+        .unwrap();
+    let source = app["runId"].as_str().unwrap();
     let marker = line(&text, "app/check");
     assert!(
         marker.contains("]: GREEN (reused from remote: alice@"),
@@ -377,18 +265,18 @@ fn another_machine_reuses_a_published_verdict_and_status_predicts_it() {
     let id = line(&text, "Run:").strip_prefix("Run: ").unwrap();
     let run = bob.json(&repo_b, &["run", "show", id], 0);
     assert_eq!(run["executionsStarted"], 0);
-    assert_eq!(run["requests"][0]["origin"]["publisher"], "alice-laptop");
+    assert_eq!(run["requests"][0]["origin"]["publisher"], "alice");
     assert_eq!(
         run["requests"][0]["source"],
         json!({
             "runId":source,
-            "requestId":entries[0].1["requestId"],
+            "requestId":app["requestId"],
             "kind":"remote",
         })
     );
     let key = run["requests"][0]["key"].as_str().unwrap();
     let shown = bob.json(&repo_b, &["cache", "show", key], 0);
-    assert_eq!(shown["origin"]["store"], server.url.as_str());
+    assert_eq!(shown["origin"]["store"], format!("{}/", server.http.url));
     assert!(
         shown["producer"]["name"]
             .as_str()
@@ -408,20 +296,66 @@ fn another_machine_reuses_a_published_verdict_and_status_predicts_it() {
         "Summary: executed 1 (runtime 1, agent 0, human 0), reused 1 (runtime 1, agent 0, human 0)"
     );
     assert!(stderr.is_empty(), "{stderr}");
+    assert_eq!(
+        server
+            .http
+            .requests()
+            .iter()
+            .filter(|call| call.method == "PUT")
+            .count(),
+        2,
+        "read-only CI never sends a publication"
+    );
     assert_eq!(server.entries().len(), 2);
+
+    // Removing the shared record is an owner operation on the selected team.
+    alice.json(&repo_a, &["remote", "rm", key], 0);
+    assert!(server.entries().iter().all(|record| record["key"] != key));
+}
+
+#[test]
+fn team_selection_controls_the_namespace_and_ci_uses_its_own_team() {
+    let root = owned_run::Root::from(support::os::tempdir());
+    let aurora = team_store::team(TEAM, "Aurora", "owner");
+    let borealis = team_store::team(OTHER_TEAM, "Borealis", "member");
+    let store = Store::with_routes(vec![aurora, borealis], |_| None);
+    let repo = runtime_repo(root.path(), "repo", "v1");
+    let alice = Machine::session(&root, "alice", &store.http.url);
+    let boris = Machine::session(&root, "boris", &store.http.url);
+    let ci = Machine::ci(&root, "ci", &store.http.url, CI_READ);
+    let verify = ["verify", "--all", "--wait"];
+
+    // A user in several teams with no selection can still verify locally.
+    assert_eq!(alice.json(&repo, &verify, 0)["executionsStarted"], 2);
+    assert!(
+        store
+            .http
+            .requests()
+            .iter()
+            .all(|call| call.path == "/v1/whoami")
+    );
+    team_store::select_team(&alice.state, TEAM);
+    assert_eq!(alice.json(&repo, &["remote", "push"], 0)["pushed"], 2);
+
+    // Same keys in another team's namespace miss and are evaluated again.
+    team_store::select_team(&boris.state, OTHER_TEAM);
+    assert_eq!(boris.json(&repo, &verify, 0)["executionsStarted"], 2);
+    team_store::select_team(&ci.state, OTHER_TEAM);
+    let reused = ci.json(&repo, &verify, 0);
+    assert_eq!(reused["executionsStarted"], 0);
+    assert_eq!(reused["requests"][0]["origin"]["teamId"], TEAM);
+    assert!(store.http.requests().iter().any(|call| {
+        call.path == format!("/v1/teams/{TEAM}/lookup")
+            && call.headers.get("authorization") == Some(&format!("Bearer {CI_READ}"))
+    }));
 }
 
 #[test]
 fn composition_keys_publish_and_reuse_across_machines() {
     let root = owned_run::Root::from(support::os::tempdir());
-    let server = Server::start(root.path());
-    let alice = Machine::new(
-        &root,
-        "alice",
-        &server.url,
-        &server.token("author", "read,publish"),
-    );
-    let bob = Machine::new(&root, "bob", &server.url, &server.token("reader", "read"));
+    let server = Store::start();
+    let alice = Machine::ci(&root, "alice", &server.http.url, CI_PUBLISH);
+    let bob = Machine::ci(&root, "bob", &server.http.url, CI_READ);
     let repos: Vec<_> = ["a", "b"]
         .map(|name| {
             let repo = runtime_repo(root.path(), name, "v1");
@@ -444,9 +378,9 @@ fn composition_keys_publish_and_reuse_across_machines() {
     let shared = server.entries();
     let whole = shared
         .iter()
-        .find(|(_, record)| record["evalId"] == "app/check")
+        .find(|record| record["evalId"] == "app/check")
         .unwrap();
-    assert!(whole.1["fingerprints"].get("part").is_some());
+    assert!(whole["fingerprints"].get("part").is_some());
     let second = bob.json(&repos[1], &["verify", "--all", "--wait"], 0);
     assert_eq!(second["executionsStarted"], 0);
     assert!(
@@ -475,14 +409,8 @@ fn composition_keys_publish_and_reuse_across_machines() {
 #[test]
 fn an_unreachable_store_falls_back_to_the_local_latest_with_one_warning() {
     let root = owned_run::Root::from(support::os::tempdir());
-    let mut server = Server::start(root.path());
-    let bob = Machine::new(
-        &root,
-        "bob",
-        &server.url,
-        &server.token("bob", "read,publish"),
-    );
-    server.stop().unwrap();
+    let store = support::FakeProvider::start(|_| support::Reply::Disconnect);
+    let bob = Machine::ci(&root, "bob", &store.url, CI_PUBLISH);
     let repo = runtime_repo(root.path(), "repo", "v1");
 
     let (text, stderr) = bob.run(&repo, &["verify", "--wait", "--all"], 0);
@@ -502,12 +430,34 @@ fn an_unreachable_store_falls_back_to_the_local_latest_with_one_warning() {
     let status = bob.json(&repo, &["status"], 0);
     assert_eq!(status["counts"]["reuse"], 2);
 }
+
 #[test]
-fn status_force_makes_no_remote_call_and_a_rejected_token_fails_closed() {
+fn a_503_from_lookup_is_an_outage_not_an_authorization_failure() {
+    let root = owned_run::Root::from(support::os::tempdir());
+    let store = Store::with_routes(vec![], |call| {
+        (call.path == format!("/v1/teams/{TEAM}/lookup"))
+            .then(|| team_store::error(503, "Service unavailable."))
+    });
+    let machine = Machine::ci(&root, "ci", &store.http.url, CI_PUBLISH);
+    let repo = runtime_repo(root.path(), "repo", "v1");
+    let (stdout, stderr) = machine.run(&repo, &["verify", "--wait", "--all"], 0);
+    assert!(line(&stdout, "Summary:").contains("executed 2"));
+    assert_eq!(stderr.matches(OFFLINE).count(), 1, "{stderr}");
+    assert!(
+        store
+            .http
+            .requests()
+            .iter()
+            .all(|call| call.method != "PUT")
+    );
+}
+
+#[test]
+fn status_force_does_not_contact_the_service() {
     let root = owned_run::Root::from(support::os::tempdir());
     let listener = support::os::tcp::nonblocking_loopback_listener();
     let url = format!("http://{}/", listener.local_addr().unwrap());
-    let machine = Machine::new(&root, "bob", &url, "azt_unused");
+    let machine = Machine::ci(&root, "bob", &url, CI_PUBLISH);
     let repo = runtime_repo(root.path(), "repo", "v1");
 
     let (_, stderr) = machine.run(&repo, &["status", "--force"], 1);
@@ -516,34 +466,43 @@ fn status_force_makes_no_remote_call_and_a_rejected_token_fails_closed() {
         listener.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock
     );
-
-    let server = Server::start(root.path());
-    server.token("bob", "read,publish");
-    let rejected = Machine::new(&root, "mallory", &server.url, "azt_unknown");
-    let (_, stderr) = rejected.run(&repo, &["verify", "--wait", "--all"], 2);
-    assert!(stderr.contains("rejected the token (HTTP 401)"), "{stderr}");
-    assert_eq!(
-        rejected.json(&repo, &["run", "list"], 0)[0]["status"],
-        "ERROR"
-    );
 }
+
 #[test]
-fn human_signoffs_publish_only_with_the_human_scope_and_settle_a_waiting_verify() {
+fn remote_authorization_failure_does_not_run_locally() {
+    for status in [401, 403] {
+        let root = owned_run::Root::from(support::os::tempdir());
+        let server = Store::with_routes(vec![], move |call| {
+            (call.path == format!("/v1/teams/{TEAM}/lookup"))
+                .then(|| team_store::error(status, "The token was rejected."))
+        });
+        let machine = Machine::ci(&root, "bob", &server.http.url, CI_PUBLISH);
+        let repo = runtime_repo(root.path(), "repo", "v1");
+        let (_, stderr) = machine.run(&repo, &["verify", "--wait", "--all"], 2);
+        assert!(stderr.contains(&format!("HTTP {status}")), "{stderr}");
+        assert!(!stderr.contains(OFFLINE), "{stderr}");
+        let runs = machine.json(&repo, &["run", "list"], 0);
+        assert_eq!(runs[0]["status"], "ERROR");
+        let id = runs[0]["id"].as_str().unwrap();
+        let run = machine.json(&repo, &["run", "show", id], 0);
+        assert_eq!(run["executionsStarted"], 0);
+        assert!(
+            server
+                .http
+                .requests()
+                .iter()
+                .all(|call| call.method != "PUT")
+        );
+    }
+}
+
+#[test]
+fn only_user_sessions_publish_human_signoffs_and_settle_a_waiting_verify() {
     let root = owned_run::Root::from(support::os::tempdir());
-    let server = Server::start(root.path());
-    let laptop = Machine::new(
-        &root,
-        "alice",
-        &server.url,
-        &server.token("alice-laptop", "read,publish"),
-    );
-    let signer = Machine::new(
-        &root,
-        "signer",
-        &server.url,
-        &server.token("alice-signoff", "read,publish,human"),
-    );
-    let bob = Machine::new(&root, "bob", &server.url, &server.token("bob-ci", "read"));
+    let server = Store::start();
+    let ci = Machine::ci(&root, "ci", &server.http.url, CI_PUBLISH);
+    let signer = Machine::session(&root, "signer", &server.http.url);
+    let bob = Machine::ci(&root, "bob", &server.http.url, CI_READ);
     let repo = human_repo(root.path(), "repo");
 
     // Keep Bob waiting across the ordered local and remote publication steps.
@@ -553,30 +512,36 @@ fn human_signoffs_publish_only_with_the_human_scope_and_settle_a_waiting_verify(
     let saved = waiting.human_waiting();
     assert_eq!(saved.requests[0].status().as_str(), "DEFERRED");
 
-    // A token without the human scope keeps the sign-off local. Each signer's own verify
-    // records the request and stops waiting at once.
+    // A CI publish token still keeps a Human sign-off local.
     let record = ["verify", "--all"];
-    let run = laptop.json(&repo, &record, 0);
-    let stderr = laptop.sign(&repo, &run);
+    let run = ci.json(&repo, &record, 0);
+    ci.sign(&repo, &run);
     assert!(
-        stderr.contains("stays local: remote token alice-laptop lacks the human scope"),
-        "{stderr}"
+        ci.json(&repo, &["cache", "list"], 0)
+            .as_array()
+            .is_some_and(|entries| entries.len() == 1)
     );
-    assert_eq!(server.entries(), []);
+    assert!(
+        server
+            .http
+            .requests()
+            .iter()
+            .all(|call| call.method != "PUT")
+    );
 
     let run = signer.json(&repo, &record, 0);
     assert!(signer.sign(&repo, &run).is_empty());
     let entries = server.entries();
     assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0].0, "alice-signoff");
-    assert_eq!(entries[0].1["reviewer"], "alice");
+    assert_eq!(entries[0]["publisher"], "alice");
+    assert_eq!(entries[0]["reviewer"], "alice");
 
     // Bob's wait poll finds the remote sign-off and settles his waiting request from it.
-    let (text, _) = checked(waiting.wait_with_output().unwrap(), 0, &bob.token);
+    let (text, _) = checked(waiting.wait_with_output().unwrap(), 0);
     let marker = line(&text, "brand/signoff");
     assert!(
         marker.contains(
-            "]: GREEN (reused from remote: Human sign-off by alice, published by alice-signoff, "
+            "]: GREEN (reused from remote: Human sign-off by alice, published by alice, "
         ),
         "{marker}"
     );
@@ -586,7 +551,7 @@ fn human_signoffs_publish_only_with_the_human_scope_and_settle_a_waiting_verify(
     );
 
     // A fresh machine, such as CI, reuses the sign-off from the store under --reuse-only.
-    let carol = Machine::new(&root, "carol", &server.url, &bob.token);
+    let carol = Machine::ci(&root, "carol", &server.http.url, CI_READ);
     let (text, _) = carol.run(
         &repo,
         &["verify", "--wait", "--all", "--reuse-only", "human"],
@@ -598,16 +563,15 @@ fn human_signoffs_publish_only_with_the_human_scope_and_settle_a_waiting_verify(
 #[test]
 fn remote_push_publishes_results_produced_offline_once() {
     let root = owned_run::Root::from(support::os::tempdir());
-    let server = Server::start(root.path());
-    let token = server.token("alice-laptop", "read,publish");
-    let offline = Machine::new(&root, "alice", "off", &token);
-    let alice = Machine::new(&root, "alice", &server.url, &token);
+    let server = Store::start();
+    let offline = Machine::offline(&root, "alice");
+    let alice = Machine::ci(&root, "alice", &server.http.url, CI_PUBLISH);
     let runtime = runtime_repo(root.path(), "runtime", "v1");
     let human = human_repo(root.path(), "human");
     offline.run(&runtime, &["verify", "--wait", "--all"], 0);
     let run = offline.json(&human, &["verify", "--all"], 0);
     offline.sign(&human, &run);
-    assert_eq!(server.entries(), []);
+    assert!(server.entries().is_empty());
 
     let push = |machine: &Machine, args: &[&str]| {
         machine.json(&runtime, &[&["remote", "push"][..], args].concat(), 0)
@@ -616,13 +580,10 @@ fn remote_push_publishes_results_produced_offline_once() {
         push(&alice, &["--dry-run"]),
         json!({"dryRun":true,"pushed":2,"existing":0,"skipped":1})
     );
-    assert_eq!(server.entries(), []);
+    assert!(server.entries().is_empty());
     let (stdout, stderr) = alice.run(&runtime, &["remote", "push"], 0);
     assert_eq!(stdout, "Pushed 2, already in the store 0, skipped 1.\n");
-    assert!(
-        stderr.contains("(brand/signoff): remote token alice-laptop lacks the human scope"),
-        "{stderr}"
-    );
+    assert!(stderr.contains("brand/signoff"), "{stderr}");
     assert_eq!(server.entries().len(), 2);
     assert_eq!(
         push(&alice, &[]),
@@ -630,12 +591,7 @@ fn remote_push_publishes_results_produced_offline_once() {
     );
 
     // Another machine reuses the pushed results; its mirrors are never pushed again.
-    let bob = Machine::new(
-        &root,
-        "bob",
-        &server.url,
-        &server.token("bob-laptop", "read,publish"),
-    );
+    let bob = Machine::ci(&root, "bob", &server.http.url, CI_PUBLISH);
     assert_eq!(
         bob.json(&runtime, &["verify", "--wait", "--all"], 0)["executionsStarted"],
         0
@@ -645,51 +601,41 @@ fn remote_push_publishes_results_produced_offline_once() {
         json!({"dryRun":false,"pushed":0,"existing":0,"skipped":0})
     );
 
-    let ci = Machine::new(&root, "ci", &server.url, &server.token("ci", "read"));
+    let ci = Machine::ci(&root, "ci", &server.http.url, CI_READ);
     let (_, stderr) = ci.run(&runtime, &["remote", "push"], 2);
-    assert!(
-        stderr.contains("Remote token ci lacks the publish scope."),
-        "{stderr}"
-    );
+    assert!(stderr.contains("publish scope"), "{stderr}");
 }
 
 #[test]
 fn forced_verify_publishes_without_looking_up_remote_evidence() {
     let root = owned_run::Root::from(support::os::tempdir());
-    let server = support::FakeProvider::start(|request| {
-        match (request.method.as_str(), request.path.as_str()) {
-            ("GET", "/v1/whoami") => {
-                support::Reply::Json(200, json!({"principal":"bob","scopes":["read","publish"]}))
-            }
-            ("POST", "/v1/lookup") => support::Reply::Json(200, json!({"entries":[]})),
-            ("PUT", path) if path.starts_with("/v1/entries/") => {
-                support::Reply::Json(201, json!({"created":true}))
-            }
-            _ => panic!(
-                "unexpected review-store request: {} {}",
-                request.method, request.path
-            ),
-        }
-    });
-    let bob = Machine::new(&root, "bob", &server.url, "azt_fixture");
+    let server = Store::start();
+    let bob = Machine::ci(&root, "bob", &server.http.url, CI_PUBLISH);
     let repo = runtime_repo(root.path(), "repo", "v1");
     let forced = bob.json(&repo, &["verify", "--wait", "--all", "--force"], 0);
     let request = &forced["requests"][0];
-    let publish_path = format!("/v1/entries/{}", request["key"].as_str().unwrap());
-    let observed = server.requests();
+    let publish_path = format!(
+        "/v1/teams/{TEAM}/entries/{}",
+        request["key"].as_str().unwrap()
+    );
+    let observed = server.http.requests();
     assert!(observed.iter().any(|call| {
         call.method == "PUT"
             && call.path == publish_path
             && call.body["executionId"] == request["executionId"]
     }));
-    assert!(!observed.iter().any(|call| call.path == "/v1/lookup"));
+    assert!(
+        !observed
+            .iter()
+            .any(|call| call.path == format!("/v1/teams/{TEAM}/lookup"))
+    );
 
     // A fresh, ordinary verification of the same key uses the same lookup endpoint.
-    let carol = Machine::new(&root, "carol", &server.url, "azt_fixture");
+    let carol = Machine::ci(&root, "carol", &server.http.url, CI_READ);
     carol.json(&repo, &["verify", "--wait", "--all"], 0);
-    assert!(server.requests()[observed.len()..].iter().any(|call| {
+    assert!(server.http.requests()[observed.len()..].iter().any(|call| {
         call.method == "POST"
-            && call.path == "/v1/lookup"
+            && call.path == format!("/v1/teams/{TEAM}/lookup")
             && call.body["keys"]
                 .as_array()
                 .is_some_and(|keys| keys.contains(&request["key"]))
@@ -697,28 +643,19 @@ fn forced_verify_publishes_without_looking_up_remote_evidence() {
 }
 
 #[test]
-fn the_newer_record_wins_across_local_history_and_the_store() {
-    // Explicitly ordered fixture timestamps make clock resolution and scheduling irrelevant.
+fn publication_time_orders_remote_and_local_reuse_despite_producer_clock_skew() {
+    // The server's second publication completes on a slower producer clock than the first.
     const FIRST: &str = "2000-01-01T00:00:01.000000000Z";
     const SECOND: &str = "2000-01-01T00:00:02.000000000Z";
     const THIRD: &str = "2000-01-01T00:00:03.000000000Z";
+    const FOURTH: &str = "2000-01-01T00:00:04.000000000Z";
+    const FIFTH: &str = "2000-01-01T00:00:05.000000000Z";
     let root = owned_run::Root::from(support::os::tempdir());
-    let server = Server::start(root.path());
-    let alice_token = server.token("alice-laptop", "read,publish");
-    let alice = Machine::new(&root, "alice", &server.url, &alice_token);
-    let offline = Machine::new(&root, "alice", "off", &alice_token);
-    let bob = Machine::new(
-        &root,
-        "bob",
-        &server.url,
-        &server.token("bob-laptop", "read,publish"),
-    );
-    let carol = Machine::new(
-        &root,
-        "carol",
-        &server.url,
-        &server.token("carol-ci", "read"),
-    );
+    let server = Store::start();
+    let alice = Machine::session(&root, "alice", &server.http.url);
+    let offline = Machine::offline(&root, "alice");
+    let bob = Machine::ci(&root, "bob", &server.http.url, CI_PUBLISH);
+    let carol = Machine::ci(&root, "carol", &server.http.url, CI_READ);
     // The eval fails when a `broken` file exists, which the fingerprint does not cover.
     let repo = |name: &str| {
         let repo = root.path().join(name);
@@ -750,24 +687,24 @@ fn the_newer_record_wins_across_local_history_and_the_store() {
         repo
     };
     let (repo_a, repo_b, repo_c) = (repo("a"), repo("b"), repo("c"));
+    server.stamp_next(THIRD, SECOND);
     let first = alice.json(&repo_a, &["verify", "--wait", "--all"], 0);
-    let alice_record = first["requests"][0]["executionId"].as_str().unwrap();
-    alice.completed_at(&repo_a, &first, FIRST);
-    server.completed_at(alice_record, FIRST);
+    alice.completed_at(&repo_a, &first, THIRD);
     let key = first["requests"][0]["key"].as_str().unwrap().to_owned();
     assert_eq!(server.entries().len(), 1);
 
     // Bob reviews again by force. Its RED is published as a newer record without `remote push`.
     fs::write(support::declaration::source_path(repo_b.join("broken")), "").unwrap();
+    server.stamp_next(FIRST, FOURTH);
     let forced = bob.json(&repo_b, &["verify", "--wait", "--all", "--force"], 1);
-    let bob_record = forced["requests"][0]["executionId"].as_str().unwrap();
-    bob.completed_at(&repo_b, &forced, SECOND);
-    server.completed_at(bob_record, SECOND);
+    bob.completed_at(&repo_b, &forced, FIRST);
     assert_eq!(forced["requests"][0]["key"], key.as_str());
     let entries = server.entries();
-    assert_eq!(entries.len(), 2);
-    assert_eq!(entries[1].0, "bob-laptop");
-    assert_eq!(entries[1].1["verdict"], "RED");
+    assert_eq!(entries.len(), 1, "one record per team and key");
+    assert_eq!(entries[0]["publisher"], "publish-ci");
+    assert_eq!(entries[0]["verdict"], "RED");
+    assert_eq!(entries[0]["completedAt"], FIRST);
+    assert_eq!(entries[0]["publishedAt"], FOURTH);
     assert_eq!(
         bob.json(&repo_b, &["remote", "push"], 0),
         json!({"dryRun":false,"pushed":0,"existing":1,"skipped":0})
@@ -793,13 +730,18 @@ fn the_newer_record_wins_across_local_history_and_the_store() {
     assert_eq!(history().as_array().unwrap().len(), 1);
     let newer = alice.json(&repo_a, &["verify", "--wait", "--all"], 1);
     assert_eq!(newer["requests"][0]["provenance"]["runId"], forced["id"]);
-    assert_eq!(newer["requests"][0]["origin"]["publisher"], "bob-laptop");
+    assert_eq!(newer["requests"][0]["origin"]["publisher"], "publish-ci");
     assert_eq!(history().as_array().unwrap().len(), 2);
+
+    // The mirror retains publication order when there is no connection to the service.
+    let mirrored = offline.json(&repo_a, &["verify", "--wait", "--all"], 1);
+    assert_eq!(mirrored["executionsStarted"], 0);
+    assert_eq!(mirrored["requests"][0]["provenance"]["runId"], forced["id"]);
 
     // A newer local record beats an older store one: alice reviews again offline.
     let local = offline.json(&repo_a, &["verify", "--wait", "--all", "--force"], 0);
-    offline.completed_at(&repo_a, &local, THIRD);
-    assert_eq!(server.entries().len(), 2);
+    offline.completed_at(&repo_a, &local, FIFTH);
+    assert_eq!(server.entries().len(), 1);
     let status = alice.json(&repo_a, &["status"], 0);
     assert_eq!(status["evals"][0]["state"], "PASS");
     let again = alice.json(&repo_a, &["verify", "--wait", "--all"], 0);
@@ -817,22 +759,30 @@ fn the_newer_record_wins_across_local_history_and_the_store() {
 #[test]
 fn an_undecodable_record_naming_the_token_never_gets_it_printed() {
     let root = owned_run::Root::from(support::os::tempdir());
-    let token = format!("azt_lookup{}", "0123456789abcdef".repeat(2));
-    let echoed = token.clone();
-    let store = support::FakeProvider::start(move |request| match request.path.as_str() {
-        "/v1/whoami" => {
-            support::Reply::Json(200, json!({"principal":"bob-laptop","scopes":["read"]}))
+    let token = CI_READ;
+    let store = Store::with_routes(vec![], move |request| {
+        if request.path != format!("/v1/teams/{TEAM}/lookup") {
+            return None;
         }
-        "/v1/lookup" => support::Reply::Json(
-            200,
-            json!({"entries":[{ echoed.clone(): null }, { format!("{}\n{}", &echoed[..14], &echoed[14..]): 1 }]}),
-        ),
-        _ => support::Reply::Json(404, json!({"error":"not found"})),
+        let keys = request.body["keys"].as_array().unwrap();
+        let records: serde_json::Map<String, Value> = keys
+            .iter()
+            .enumerate()
+            .map(|(index, key)| {
+                let field = if index == 0 {
+                    token.to_owned()
+                } else {
+                    format!("{}\n{}", &token[..13], &token[13..])
+                };
+                (key.as_str().unwrap().to_owned(), json!({field: null}))
+            })
+            .collect();
+        Some(support::Reply::Json(200, json!({"records": records})))
     });
-    let bob = Machine::new(&root, "bob", &format!("{}/", store.url), &token);
+    let bob = Machine::ci(&root, "bob", &store.http.url, token);
     let repo = runtime_repo(root.path(), "repo", "v1");
     let (stdout, stderr) = bob.run(&repo, &["verify", "--wait", "--all", "--json"], 0);
-    for piece in [&token[10..22], &token[token.len() - 12..]] {
+    for piece in [&token[7..19], &token[token.len() - 12..]] {
         assert!(
             !stdout.contains(piece) && !stderr.contains(piece),
             "{stdout}{stderr}"
@@ -844,9 +794,10 @@ fn an_undecodable_record_naming_the_token_never_gets_it_printed() {
     );
     assert!(
         store
+            .http
             .requests()
             .iter()
-            .any(|request| request.path == "/v1/lookup")
+            .any(|request| request.path == format!("/v1/teams/{TEAM}/lookup"))
     );
 }
 
@@ -871,9 +822,8 @@ fn tool_session_lifecycle_pins_round_trip_through_the_remote_store() {
         support::tool_sessions::script(),
     )
     .unwrap();
-    let server = Server::start(root.path());
-    let token = server.token("alice", "read,publish");
-    let consumer = Machine::new(&root, "bob", &server.url, &token);
+    let server = Store::start();
+    let consumer = Machine::ci(&root, "bob", &server.http.url, CI_READ);
     let state = root.path().join("fixture-state");
     let config = artifactize_core::config::read_workspace_config(&repo).unwrap();
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -912,7 +862,9 @@ fn tool_session_lifecycle_pins_round_trip_through_the_remote_store() {
             profile: artifactize_core::config::StoredProfile::from(eval.declaration.profile()),
             options: artifactize_core::store::ExecutionOptions::new(eval.declaration.profile()),
             execution_paths: pins.clone(),
-            result: json!({"verdict":"GREEN"}).try_into().unwrap(),
+            result: json!({"verdict":"GREEN","kind":"agent","issues":[]})
+                .try_into()
+                .unwrap(),
             usage: None,
             reviewer: None,
             producer: None,
@@ -923,16 +875,17 @@ fn tool_session_lifecycle_pins_round_trip_through_the_remote_store() {
             published_at: None,
         };
         record.validate().unwrap();
-        let (remote, _) = artifactize_core::auth::remote::login(
-            Some(&state),
-            Some(&repo),
-            artifactize_core::auth::remote::parse_url(&server.url).unwrap(),
-            artifactize_core::auth::remote::Share::Summary,
-            token.clone().try_into().unwrap(),
-        )
-        .await
-        .unwrap();
-        assert!(remote.publish(&record).await.unwrap());
+        let response = reqwest::Client::new()
+            .put(format!(
+                "{}/v1/teams/{TEAM}/entries/{}",
+                server.http.url, record.key
+            ))
+            .bearer_auth(CI_PUBLISH)
+            .json(&record)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 201);
         serde_json::to_value(pins).unwrap()
     });
     let expected: String =
@@ -945,7 +898,7 @@ fn tool_session_lifecycle_pins_round_trip_through_the_remote_store() {
     }
     let entries = server.entries();
     assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0].1["executionPaths"], pins);
+    assert_eq!(entries[0]["executionPaths"], pins);
     let reused = consumer.json(&repo, &["verify", "--wait", "--all"], 0);
     assert_eq!(reused["executionsStarted"], 0);
     assert_eq!(reused["requests"][0]["provenance"]["executionPaths"], pins);

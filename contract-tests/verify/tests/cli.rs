@@ -458,7 +458,7 @@ fn cli_reports_only_its_own_stack() {
         [
             "monitor", "review", "tools", "mcp", "provider", "plugin", "remote", "doctor", "prune",
             "limits", "models", "verify", "status", "run", "request", "session", "cache", "config",
-            "server", "help"
+            "help"
         ]
         .into_iter()
         .collect(),

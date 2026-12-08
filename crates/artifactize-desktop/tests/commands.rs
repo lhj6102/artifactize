@@ -1518,14 +1518,46 @@ fn a_replaced_state_drops_the_old_reviews_claims_and_cached_views() {
 fn a_publication_failure_after_local_settlement_is_saved_locally() {
     const ISOLATED: &str = "ARTIFACTIZE_TEST_PUBLICATION_FAILURE";
     if os::environment_variable(ISOLATED).is_none() {
+        // A loopback store grants a user session, then refuses the publication after local
+        // settlement. A CI token would skip publishing this Human sign-off entirely.
+        let server = FakeProvider::start(|request| {
+            const SESSION: &str = "fixture-user-session-never-real";
+            let session =
+                request.headers.get("authorization") == Some(&format!("Bearer {SESSION}"));
+            match (request.method.as_str(), request.path.as_str()) {
+                ("POST", "/v1/auth/device") => Reply::Json(
+                    200,
+                    json!({
+                        "deviceCode":"fixture-device", "userCode":"CODE-HERE",
+                        "verificationUri":"https://github.com/login/device", "interval":0, "expiresIn":300,
+                    }),
+                ),
+                ("POST", "/v1/auth/device/token") => Reply::Json(
+                    200,
+                    json!({
+                        "token":SESSION,"user":{"id":1,"login":"fixture"},
+                    }),
+                ),
+                ("GET", "/v1/whoami") if session => Reply::Json(
+                    200,
+                    json!({
+                        "kind":"user","user":{"id":1,"login":"fixture"},
+                        "teams":[{"id":"fixture-team","name":"Fixture team","role":"owner"}],
+                    }),
+                ),
+                ("PUT", path) if session && path.starts_with("/v1/teams/fixture-team/entries/") => {
+                    Reply::Json(403, json!({"error":"forbidden"}))
+                }
+                _ => Reply::Json(404, json!({"error":"unexpected store route"})),
+            }
+        });
         let output = os::run_test_without(
             "a_publication_failure_after_local_settlement_is_saved_locally",
-            &[(ISOLATED, "1".into())],
             &[
-                "ARTIFACTIZE_REMOTE",
-                "ARTIFACTIZE_REMOTE_TOKEN",
-                "ARTIFACTIZE_REMOTE_SHARE",
+                (ISOLATED, "1".into()),
+                ("ARTIFACTIZE_REMOTE", server.url.clone().into()),
             ],
+            &["ARTIFACTIZE_REMOTE_TOKEN", "ARTIFACTIZE_REMOTE_SHARE"],
         );
         assert!(
             output.status.success(),
@@ -1533,29 +1565,21 @@ fn a_publication_failure_after_local_settlement_is_saved_locally() {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
+        assert!(server.requests().iter().any(|request| {
+            request.method == "PUT" && request.path.starts_with("/v1/teams/fixture-team/entries/")
+        }));
         return;
     }
     let fixture = fixture();
-    // No real credentials: a loopback store signs the fake token in, then rejects what it is
-    // sent after local settlement.
-    let server = FakeProvider::start(|request| {
-        if request.method == "GET" && request.path == "/v1/whoami" {
-            Reply::Json(
-                200,
-                json!({"principal": "fixture", "scopes": ["read", "publish", "human"]}),
-            )
-        } else {
-            Reply::Json(403, json!({"error": "forbidden"}))
-        }
-    });
-    let url = format!("{}/", server.url);
     let window = window(&fixture, Mode::Review);
-    invoke(
+    let attempt = invoke(&window, "remote_login_start", json!({"share":"summary"})).unwrap();
+    let signed = invoke(
         &window,
-        "remote_login",
-        json!({"url": url, "share": "summary", "token": "azt_fixturetokenneverreal0123456789"}),
+        "remote_login_poll",
+        json!({"signIn":attempt["signIn"]}),
     )
     .unwrap();
+    assert_eq!(signed["kind"], "signedIn");
     let id = saved(&fixture, "release/signoff").request.id.to_string();
     invoke(&window, "human_open", json!({"id": id, "reload": true})).unwrap();
     invoke(&window, "human_claim", json!({"id": id, "job": 1})).unwrap();

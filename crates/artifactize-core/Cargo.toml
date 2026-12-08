@@ -21,7 +21,6 @@ artifactize-provider.workspace = true
 artifactize-harness.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 artifactize-tools.workspace = true
-axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
 base64 = "0.22"
 clap = { version = "4.5", features = ["derive"] }
 futures-util = "0.3"
@@ -37,7 +36,6 @@ semver = { version = "1.0.28", features = ["serde"] }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.11"
-socket2 = "0.6.5"
 tempfile = "3.27"
 thiserror = "2"
 time = { version = "0.3", features = ["formatting", "parsing"] }
@@ -61,7 +59,6 @@ windows-sys = { version = "0.61", features = [
     "Wdk_Storage_FileSystem",
     "Win32_Foundation",
     "Win32_Globalization",
-    "Win32_Networking_WinSock",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
@@ -75,6 +72,7 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
 # Count executed statements and VM steps at the SQLite boundary, without timing assertions.
 rusqlite = { version = "0.40.1", features = ["hooks", "trace"] }
 rig-core = { version = "=0.43.0", default-features = false, features = ["test-utils"] }

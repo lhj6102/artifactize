@@ -172,9 +172,26 @@ pub fn bindings<R: tauri::Runtime>() -> Builder<R> {
             settings::chat_agent_registry_install,
             settings::models_list,
             settings::remote_status,
-            settings::remote_login,
+            settings::remote_login_start,
+            settings::remote_login_open,
+            settings::remote_login_poll,
+            settings::remote_login_cancel,
             settings::remote_logout,
+            settings::remote_set_share,
             settings::remote_push,
+            settings::remote_team_create,
+            settings::remote_team_list,
+            settings::remote_team_use,
+            settings::remote_team_delete,
+            settings::remote_team_invite,
+            settings::remote_team_join,
+            settings::remote_team_members,
+            settings::remote_team_role,
+            settings::remote_team_remove,
+            settings::remote_team_leave,
+            settings::remote_token_add,
+            settings::remote_token_list,
+            settings::remote_token_revoke,
             settings::signoff_grace,
             settings::signoff_grace_set,
             settings::usage_report,
@@ -303,9 +320,8 @@ impl App {
         })
     }
 
-    /// A closing window cancels running Human tools, Current scans and a Codex sign-in in
-    /// progress, as quitting the terminal UI does, and stops following Chat; Chat's daemon
-    /// keeps its own sessions.
+    /// A closing window cancels running Human tools, Current scans and Settings sign-ins, and
+    /// stops following Chat; Chat's daemon keeps its own sessions.
     pub fn close(&self) -> impl std::future::Future<Output = ()> + use<> {
         self.human.cancel_all();
         self.chat.close();

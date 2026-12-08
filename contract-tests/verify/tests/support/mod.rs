@@ -1,6 +1,7 @@
 mod client;
 pub(crate) mod platform;
 pub(crate) mod provider;
+pub(crate) mod team_store;
 pub(crate) mod wire;
 
 pub(crate) use client::Host;

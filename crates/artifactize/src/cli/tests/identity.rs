@@ -17,7 +17,7 @@ fn all_run_request_and_reuse_key_arguments_retain_valid_wire_strings() {
         vec!["review", id],
         vec!["cache", "show", key.as_str()],
         vec!["cache", "rm", key.as_str()],
-        vec!["server", "rm", key.as_str()],
+        vec!["remote", "rm", key.as_str()],
     ];
     for command in commands {
         Cli::try_parse_from(std::iter::once("artifactize").chain(command)).unwrap();
@@ -87,7 +87,7 @@ fn malformed_identity_arguments_are_clap_usage_errors() {
         for command in [
             ["cache", "show", key],
             ["cache", "rm", key],
-            ["server", "rm", key],
+            ["remote", "rm", key],
         ] {
             assert_eq!(
                 Cli::try_parse_from(std::iter::once("artifactize").chain(command))

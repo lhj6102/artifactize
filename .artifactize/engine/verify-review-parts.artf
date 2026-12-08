@@ -56,7 +56,6 @@ artf engine-core-review-tools = rust-production-part!(
 artf engine-core-team = rust-production-part!(
   package = "artifactize-core", paths = [
     "src/auth.rs", "src/auth", "src/remote.rs", "src/remote",
-    "src/server.rs", "src/server",
   ],
 )
 
@@ -115,7 +114,7 @@ artf engine-core-internal-tests-review-tools = rust-private-test-part!(
 
 artf engine-core-internal-tests-team = rust-private-test-part!(
   package = "artifactize-core", paths = [
-    "src/auth", "src/remote", "src/server",
+    "src/auth", "src/remote",
   ],
 )
 
@@ -158,7 +157,7 @@ artf engine-cli-internal-tests-reuse = rust-private-test-part!(
   package = "artifactize", paths = [
     "tests/cache.rs", "tests/content_fingerprint.rs", "tests/fingerprint.rs", "tests/maintenance.rs",
     "tests/provenance.rs", "tests/receipts.rs", "tests/remote_cache.rs", "tests/remote_client.rs",
-    "tests/remote_record.rs", "tests/reuse_summary.rs", "tests/server.rs", "tests/state_version.rs",
+    "tests/remote_record.rs", "tests/reuse_summary.rs", "tests/state_version.rs",
   ],
 )
 

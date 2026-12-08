@@ -22,7 +22,7 @@ numbered!(
     JobId
 );
 numbered!(
-    /// A Codex sign-in in progress.
+    /// A sign-in attempt in Settings.
     SignInId
 );
 numbered!(

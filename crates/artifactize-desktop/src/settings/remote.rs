@@ -1,4 +1,5 @@
-//! The shared remote review store: sign in and out, its status, and pushing results.
+//! The shared team review store: status, sign-out, share and pushing results.
+use super::{RemoteIdentity, RemoteTeamSummary};
 use crate::{App, Failure};
 use artifactize_core::auth::remote;
 use serde::{Deserialize, Serialize};
@@ -49,7 +50,7 @@ pub enum TokenSource {
     rename_all_fields = "camelCase"
 )]
 pub enum RemoteStatus {
-    /// No remote review store is configured.
+    /// The team store is disabled on this machine.
     Unconfigured,
     Configured {
         url: String,
@@ -70,7 +71,8 @@ pub struct Push {
     pub count: u32,
 }
 
-/// What asking the store answered.
+/// Whether there is a credential and what the store answered. `Refused` received an HTTP
+/// response; `Unreachable` did not.
 #[derive(Debug, Clone, Serialize, Type)]
 #[serde(
     tag = "state",
@@ -78,15 +80,19 @@ pub struct Push {
     rename_all_fields = "camelCase"
 )]
 pub enum Connection {
-    /// The token was accepted.
+    SignedOut,
     SignedIn {
         principal: String,
         scopes: Vec<String>,
+        identity: Box<RemoteIdentity>,
+        selected_team: Option<RemoteTeamSummary>,
     },
-    /// The store answered, but not with an accepted token.
-    Refused { error: String },
-    /// The store sent no HTTP response.
-    Unreachable { error: String },
+    Refused {
+        error: String,
+    },
+    Unreachable {
+        error: String,
+    },
 }
 
 impl RemoteStatus {
@@ -96,9 +102,17 @@ impl RemoteStatus {
             return Self::Unconfigured;
         };
         let connection = match status.connection {
-            remote::Connection::SignedIn { principal, scopes } => Connection::SignedIn {
-                principal: principal.to_string(),
+            remote::Connection::SignedOut => Connection::SignedOut,
+            remote::Connection::SignedIn {
+                principal,
+                scopes,
+                identity,
+                selected_team,
+            } => Connection::SignedIn {
+                principal,
                 scopes: scopes.into_iter().map(|scope| scope.to_string()).collect(),
+                identity: Box::new(identity.into()),
+                selected_team: selected_team.map(Into::into),
             },
             remote::Connection::Refused { error } => Connection::Refused { error },
             remote::Connection::Unreachable { error } => Connection::Unreachable { error },
@@ -139,7 +153,7 @@ fn fixed_time() -> Result<Option<artifactize_core::types::Timestamp>, Failure> {
         .transpose()
 }
 
-async fn remote_status_of(app: &App) -> Result<RemoteStatus, Failure> {
+pub(super) async fn remote_status_of(app: &App) -> Result<RemoteStatus, Failure> {
     let state = Some(app.launch.state.as_path());
     let status = remote::status(state, app.launch.settings_repo())
         .await
@@ -161,40 +175,25 @@ pub async fn remote_status(app: tauri::State<'_, App>) -> Result<RemoteStatus, F
     remote_status_of(&app).await
 }
 
-/// `remote login`: verify `token` with the store, then save it with remote.json. The token
-/// arrives in the IPC body only; it is never logged, echoed or returned.
-#[tauri::command]
-#[specta::specta]
-pub async fn remote_login(
-    app: tauri::State<'_, App>,
-    url: String,
-    share: Share,
-    token: String,
-) -> Result<RemoteStatus, Failure> {
-    let url = remote::parse_url(&url).map_err(Failure::Invalid)?;
-    remote::login(
-        Some(&app.launch.state),
-        app.launch.settings_repo(),
-        url,
-        share.into(),
-        token
-            .trim()
-            .to_owned()
-            .try_into()
-            .map_err(Failure::Account)?,
-    )
-    .await
-    .map_err(Failure::Account)?;
-    remote_status_of(&app).await
-}
-
-/// `remote logout`: forget the stored token and remote.json; the server keeps the token
-/// valid until it is revoked there.
+/// Revoke the stored session and read the status again.
 #[tauri::command]
 #[specta::specta]
 pub async fn remote_logout(app: tauri::State<'_, App>) -> Result<RemoteStatus, Failure> {
+    app.settings.remote_sign_in.stop();
     remote::logout(Some(&app.launch.state), app.launch.settings_repo())
+        .await
         .map_err(Failure::Account)?;
+    remote_status_of(&app).await
+}
+
+/// Change the saved detail level for new publications.
+#[tauri::command]
+#[specta::specta]
+pub async fn remote_set_share(
+    app: tauri::State<'_, App>,
+    share: Share,
+) -> Result<RemoteStatus, Failure> {
+    remote::set_share(Some(&app.launch.state), share.into()).map_err(Failure::Account)?;
     remote_status_of(&app).await
 }
 

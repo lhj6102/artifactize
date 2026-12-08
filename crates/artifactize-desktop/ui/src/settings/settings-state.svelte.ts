@@ -805,13 +805,9 @@ export class SettingsState {
   }
 
   async remoteLogin() {
-    // The token leaves this state before the store is even asked.
-    const typed = this.token;
     this.token = "";
     this.remoteNotice = null;
-    this.working = true;
-    await this.#remoteCall(() => call(this.#commands.remoteLogin(this.url.trim(), this.share, typed)));
-    this.working = false;
+    this.remoteError = "Use artifactize remote login to sign in with GitHub, then check status here.";
   }
 
   async remoteLogout() {
