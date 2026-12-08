@@ -1,5 +1,6 @@
 import { readAgentCatalogues } from "../chat/model-providers";
 import { McpState } from "./mcp-state.svelte";
+import { TeamStoreState } from "./team-store-state.svelte";
 import { createContext } from "svelte";
 import { SvelteMap } from "svelte/reactivity";
 import {
@@ -22,9 +23,6 @@ import {
   type ModelsResult,
   type Provider,
   type Providers,
-  type Pushed,
-  type RemoteStatus,
-  type Share,
   type SignoffGrace,
   type Target,
   type UsageReport,
@@ -127,10 +125,6 @@ function draftOf(custom: CustomProvider): Draft {
     : { ...blank(), name: custom.name, api: target.api, url: target.url, saved: target.key ?? false };
 }
 
-/** The principal the store named, when it was reachable and named one. */
-export const principalOf = (status: RemoteStatus | null) =>
-  status?.state === "configured" && status.connection.state === "signedIn" ? status.connection.principal : null;
-
 /** An agent's sign-in in progress: the URL its CLI printed once it has, and the code typed to
  * finish it by hand. */
 export type SigningIn = { agent: string; attempt: number | null; prompt: AgentPrompt | null; code: string };
@@ -150,10 +144,6 @@ const LOADING = { kind: "loading" } as const;
 /** What the Settings modal holds: the snapshots it read, what is typed and what is under way,
  * and the library commands that change them. */
 export class SettingsState {
-  /** Numbers the remote-store calls: only the newest answer is shown. */
-  remoteCalls = $state(0);
-  /** Outstanding store reads or mutations, for the section's accessible busy state. */
-  remotePending = $state(0);
   /** The built-in agents as the agent catalog describes them; read once. */
   agentInfos = $state.raw<AgentInfo[]>([]);
   /** Chat's agents: the built-in ones, the Registry installs and the custom agents. */
@@ -191,13 +181,6 @@ export class SettingsState {
   #cancelling = false;
   models = $state.raw<ModelsListing | null>(null);
   listing = $state(false);
-  remote = $state.raw<RemoteStatus | null>(null);
-  remoteError = $state<string | null>(null);
-  remoteNotice = $state.raw<{ text: string; dryRun: boolean } | null>(null);
-  url = $state("");
-  share = $state<Share>("summary");
-  token = $state("");
-  working = $state(false);
   /** The sign-off idle grace in force, as limits.json holds it. */
   grace = $state.raw<SignoffGrace | null>(null);
   /** The seconds typed for it; filled in with the one in force whenever that is read. */
@@ -211,18 +194,21 @@ export class SettingsState {
 
   /** The MCP tab's servers and the built-in Artifactize server (J-SET-MCP). */
   readonly mcp: McpState;
+  /** The Team store tab's store, teams and CI tokens (J-SET-REMOTE, J-SET-TEAM). */
+  readonly team: TeamStoreState;
 
   readonly #commands: Commands;
 
   constructor(commands: Commands) {
     this.#commands = commands;
     this.mcp = new McpState(commands);
+    this.team = new TeamStoreState(commands);
   }
 
   /** Read everything again: another process may have signed in, saved a key or changed a
    * custom provider. */
   async load() {
-    await Promise.all([this.loadAgents(), this.loadProviders(), this.loadRemote(), this.loadGrace(), this.mcp.load()]);
+    await Promise.all([this.loadAgents(), this.loadProviders(), this.team.load(), this.loadGrace(), this.mcp.load()]);
   }
 
   /** The chosen built-in agent, from the agent catalog. */
@@ -781,56 +767,6 @@ export class SettingsState {
     return { kind: "models", models: [] };
   }
 
-  /** Each remote call is numbered; only the newest one may show what it found, so a slow
-   * status check never shows a store signed in after a sign-out. */
-  async #remoteCall(run: () => Promise<RemoteStatus>) {
-    const mine = ++this.remoteCalls;
-    this.remotePending += 1;
-    this.remoteError = null;
-    try {
-      const status = await run();
-      if (mine !== this.remoteCalls) return;
-      this.remote = status;
-    } catch (failure) {
-      if (mine === this.remoteCalls) this.remoteError = message(failure);
-    } finally {
-      this.remotePending -= 1;
-    }
-  }
-
-  /** Read the store's status again; a push's result gives way to it. */
-  async loadRemote() {
-    this.remoteNotice = null;
-    await this.#remoteCall(() => call(this.#commands.remoteStatus()));
-  }
-
-  async remoteLogin() {
-    this.token = "";
-    this.remoteNotice = null;
-    this.remoteError = "Use artifactize remote login to sign in with GitHub, then check status here.";
-  }
-
-  async remoteLogout() {
-    this.remoteNotice = null;
-    this.working = true;
-    await this.#remoteCall(() => call(this.#commands.remoteLogout()));
-    this.working = false;
-  }
-
-  async push(dryRun: boolean) {
-    this.remoteError = null;
-    this.working = true;
-    try {
-      const report: Pushed = await call(this.#commands.remotePush(dryRun));
-      this.remoteNotice = { dryRun, text: `${dryRun ? "Would push" : "Pushed"} ${report.pushed}, already in the store ${report.existing}, skipped ${report.skipped}.` };
-      // What was pushed today counts this push from now on; its result stays the status line.
-      if (!dryRun) await this.#remoteCall(() => call(this.#commands.remoteStatus()));
-    } catch (failure) {
-      this.remoteError = message(failure);
-    } finally {
-      this.working = false;
-    }
-  }
 }
 
 /** The library's model listing, each model serving Chat and, for an API provider, Review. */

@@ -334,8 +334,8 @@ it("reopens Settings on Agents from the bar and shortcut", async () => {
   const gear = await screen.findByRole("button", { name: "Settings" });
   await fireEvent.click(gear);
   const settings = await screen.findByRole("dialog", { name: "Settings" });
-  await fireEvent.click(within(settings).getByRole("tab", { name: "Remote store" }));
-  expect(within(settings).getByRole("tab", { name: "Remote store" }).getAttribute("aria-selected")).toBe("true");
+  await fireEvent.click(within(settings).getByRole("tab", { name: "Team store" }));
+  expect(within(settings).getByRole("tab", { name: "Team store" }).getAttribute("aria-selected")).toBe("true");
   await fireEvent.click(within(settings).getByRole("button", { name: "Close" }));
   await waitFor(() => expect(screen.queryByRole("dialog", { name: "Settings" })).toBeNull());
   await fireEvent.keyDown(window, { key: ",", ctrlKey: true });
