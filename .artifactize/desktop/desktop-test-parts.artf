@@ -10,7 +10,7 @@ artf! desktop-test-part(paths) : files = {
 }
 
 artf desktop-test-harness = desktop-test-part!(paths = ["harness"])
-artf desktop-test-cases = desktop-test-part!(paths = ["tests/bindings.rs", "tests/commands.rs", "tests/settings.rs"])
+artf desktop-test-cases = desktop-test-part!(paths = ["tests/bindings.rs", "tests/commands.rs", "tests/settings.rs", "tests/settings"])
 artf desktop-test-fixtures = desktop-test-part!(paths = ["tests/support"])
 
 // The release check traces these build inputs into the platform and frontend entry points.
