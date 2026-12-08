@@ -910,17 +910,15 @@ impl<'a> Snapshot<'a> {
         self.field(platform::paths::fingerprint_bytes(target));
         let executable = platform::image::executable(&file).map_err(|e| e.to_string())?;
         self.field(&[u8::from(executable)]);
-        // Compiled helpers cannot be re-checked by the source loader at execution time.
-        // A Python self-extracting entry is the exception: its pinned ZIP bytes are read
-        // as data by the loader, and the native stub is never run.
+        // Compiled files cannot be re-checked by the source loader at execution time.
+        // Python site packages and npm install roots routinely hold native extensions
+        // and prebuilt binaries of unrelated or optional packages, so leave them out of
+        // the stage: an import or launch that needs one fails instead of running
+        // unverified code. A Python self-extracting entry is the exception: its pinned
+        // ZIP bytes are read as data by the loader, and the native stub is never run.
         if platform::image::native(&mut file)? && !target.starts_with("script") {
-            if target.starts_with("lib") {
-                // Unrelated Python site packages can contain native extensions. Omit
-                // those files; the loader will refuse a non-source import that needs one.
-                self.field(b"excluded native Python extension");
-                return Ok(());
-            }
-            return Err("Cannot verify a native helper in the staged agent package. Use the provider's direct native executable or a source-only launcher.".into());
+            self.field(b"excluded native image");
+            return Ok(());
         }
         let mut output = self
             .draft
