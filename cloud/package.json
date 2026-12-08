@@ -1,0 +1,20 @@
+{
+  "name": "artifactize-cloud",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@12.5.1",
+  "scripts": {
+    "check": "tsc --noEmit",
+    "test": "vitest run",
+    "verify": "pnpm run check && pnpm run test"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "5.20260708.1",
+    "@types/node": "24.19.0",
+    "esbuild": "0.28.1",
+    "miniflare": "4.20260708.1",
+    "typescript": "6.0.3",
+    "vitest": "5.0.2",
+    "wrangler": "4.110.0"
+  }
+}
