@@ -62,22 +62,23 @@ fn manifest(executable: &Path, expected: &str) -> io::Result<Option<Manifest>> {
     }
     let image = read_image(executable, expected)?;
     let elf = goblin::elf::Elf::parse(&image).map_err(io::Error::other)?;
+    if elf.dynamic.as_ref().is_some_and(|dynamic| {
+        dynamic.dyns.iter().any(|entry| {
+            use goblin::elf::dynamic::{DT_AUDIT, DT_DEPAUDIT};
+            // An audit/filter/auxiliary object is selected outside ordinary dependencies.
+            const DT_AUXILIARY: u64 = 0x7fff_fffd;
+            const DT_FILTER: u64 = 0x7fff_ffff;
+            matches!(
+                entry.d_tag,
+                DT_AUDIT | DT_DEPAUDIT | DT_AUXILIARY | DT_FILTER
+            )
+        })
+    }) {
+        return Err(refused());
+    }
     let result = if let Some(interpreter) = elf.interpreter {
         let interpreter = PathBuf::from(interpreter);
-        if !interpreter.is_absolute()
-            || elf.dynamic.as_ref().is_some_and(|dynamic| {
-                dynamic.dyns.iter().any(|entry| {
-                    use goblin::elf::dynamic::{DT_AUDIT, DT_DEPAUDIT};
-                    // An audit/filter/auxiliary object is selected outside ordinary dependencies.
-                    const DT_AUXILIARY: u64 = 0x7fff_fffd;
-                    const DT_FILTER: u64 = 0x7fff_ffff;
-                    matches!(
-                        entry.d_tag,
-                        DT_AUDIT | DT_DEPAUDIT | DT_AUXILIARY | DT_FILTER
-                    )
-                })
-            })
-        {
+        if !interpreter.is_absolute() {
             return Err(refused());
         }
         let search = elf
@@ -114,9 +115,12 @@ fn manifest(executable: &Path, expected: &str) -> io::Result<Option<Manifest>> {
             dependencies,
             search,
         })
-    } else if elf.dynamic.is_some() || !elf.libraries.is_empty() {
+    } else if !elf.libraries.is_empty() {
+        // Without a loader nothing resolves these names; refuse an image that expects one.
         return Err(refused());
     } else {
+        // The kernel maps only a static image. A static-pie keeps a dynamic segment
+        // solely to relocate itself, so it has no loader inputs either.
         None
     };
     let mut cache = cache.lock().expect("native loader manifest cache");
@@ -235,3 +239,6 @@ fn check_preload() -> io::Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

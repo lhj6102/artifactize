@@ -362,9 +362,45 @@ fn an_agent_argument_cannot_name_workspace_code_by_an_explicit_location() {
     .unwrap();
 }
 
+async fn read_text(stream: impl tokio::io::AsyncRead + Unpin) -> String {
+    use tokio::io::AsyncReadExt;
+    let mut text = String::new();
+    let _ = stream.take(16_384).read_to_string(&mut text).await.unwrap();
+    text
+}
+
+/// Runs a planned, staged launch to completion and returns its output and success.
+async fn run_staged(
+    launcher: Launcher,
+    workspace: &Path,
+    env: &Environment,
+) -> (String, String, bool) {
+    let mut child = artifactize_foundation::platform::process::spawn_verified(
+        artifactize_foundation::platform::executable::Launch {
+            executable: launcher.executable,
+            directory: platform::open_verified_worktree(workspace).unwrap(),
+            cwd: workspace,
+            args: &launcher.args,
+            environment: env,
+        },
+    )
+    .await
+    .unwrap();
+    let (stdout, stderr) = (
+        child.stdout().take().unwrap(),
+        child.stderr().take().unwrap(),
+    );
+    let (stdout, stderr, status) =
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            tokio::join!(read_text(stdout), read_text(stderr), child.wait())
+        })
+        .await
+        .unwrap();
+    (stdout, stderr, status.unwrap().success())
+}
+
 #[tokio::test]
 async fn staged_code_is_checked_when_the_runtime_loads_it() {
-    use tokio::io::AsyncReadExt;
     let base = test_os::tempdir();
     let workspace = base.path().join("workspace");
     let package = base.path().join("package");
@@ -411,43 +447,13 @@ async fn staged_code_is_checked_when_the_runtime_loads_it() {
             true,
         )
         .unwrap();
-        let stage = launcher.stage.unwrap();
+        let stage = launcher.stage.as_ref().unwrap();
         stage.verify().unwrap();
         // Simulate a changed source after pre-exec admission verified the entire stage.
         fs::write(stage.path().join(staged), changed).unwrap();
-        let mut child = artifactize_foundation::platform::process::spawn_verified(
-            artifactize_foundation::platform::executable::Launch {
-                executable: launcher.executable,
-                directory: platform::open_verified_worktree(&workspace).unwrap(),
-                cwd: &workspace,
-                args: &launcher.args,
-                environment: &env,
-            },
-        )
-        .await
-        .unwrap();
-        let (stdout, stderr) = (
-            child.stdout().take().unwrap(),
-            child.stderr().take().unwrap(),
-        );
-        let stdout = async {
-            let mut text = String::new();
-            let _ = stdout.take(16_384).read_to_string(&mut text).await.unwrap();
-            text
-        };
-        let stderr = async {
-            let mut text = String::new();
-            let _ = stderr.take(16_384).read_to_string(&mut text).await.unwrap();
-            text
-        };
-        let (stdout, stderr, status) =
-            tokio::time::timeout(std::time::Duration::from_secs(30), async {
-                tokio::join!(stdout, stderr, child.wait())
-            })
-            .await
-            .unwrap();
+        let (stdout, stderr, success) = run_staged(launcher, &workspace, &env).await;
         assert!(
-            stdout.is_empty() && !status.unwrap().success(),
+            stdout.is_empty() && !success,
             "{runtime} ran the changed source: {stdout}"
         );
         assert!(
@@ -455,6 +461,63 @@ async fn staged_code_is_checked_when_the_runtime_loads_it() {
             "{runtime}: {stderr}"
         );
     }
+}
+
+#[tokio::test]
+async fn an_npm_root_with_native_files_stages_and_runs_without_them() {
+    use std::io::Read;
+    let base = test_os::tempdir();
+    let workspace = base.path().join("workspace");
+    let modules = base.path().join("global").join("node_modules");
+    let agent = modules.join("agent");
+    let other = modules.join("other").join("vendor");
+    fs::create_dir(&workspace).unwrap();
+    fs::create_dir_all(agent.join("native")).unwrap();
+    fs::create_dir_all(&other).unwrap();
+    // Only the leading bytes identify a native image; nothing runs these files.
+    let mut native = [0; 64];
+    fs::File::open(std::env::current_exe().unwrap())
+        .unwrap()
+        .read_exact(&mut native[..4])
+        .unwrap();
+    let addon = agent.join("native").join("addon.node");
+    fs::write(&addon, native).unwrap();
+    fs::write(other.join("tool"), native).unwrap();
+    fs::write(agent.join("package.json"), r#"{"type":"module"}"#).unwrap();
+    // An optional addon, loaded the way npm packages fall back when it is unavailable.
+    let entry = agent.join("cli.mjs");
+    fs::write(
+        &entry,
+        "import { createRequire } from 'node:module';\n\
+         const require = createRequire(import.meta.url);\n\
+         let clipboard = 'none';\n\
+         try { require('./native/addon.node'); clipboard = 'native'; } catch {}\n\
+         console.log(`ready ${clipboard}`);\n",
+    )
+    .unwrap();
+    let node = platform::program::resolve(Path::new("node"), &workspace).expect("node");
+    let spec = custom(&node, vec![platform::path_text(&entry)]);
+    let sources = Sources::discover(Some(&workspace)).unwrap();
+    let env = spec.build_env(true);
+    let launcher = Launcher::plan(
+        &spec,
+        Arguments::Launch(&spec.args),
+        &workspace,
+        &sources,
+        &env,
+        true,
+    )
+    .unwrap();
+    let stage = launcher.stage.as_ref().unwrap();
+    stage.verify().unwrap();
+    assert!(
+        !platform::entry_exists(&stage.path().join("node_modules/agent/native/addon.node"))
+            .unwrap()
+    );
+
+    let (stdout, stderr, success) = run_staged(launcher, &workspace, &env).await;
+    assert!(success, "{stderr}");
+    assert_eq!(stdout.trim(), "ready none", "{stderr}");
 }
 
 // Creating symlinks on Windows can require privileges the native test suite does not have.
