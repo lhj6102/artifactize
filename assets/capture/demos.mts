@@ -23,7 +23,9 @@
 //      checkout, in Chat's Graph view opened by `graph --repo`, with its scan status line, the
 //      fitted graph and the release in the graph's top-left corner. One blank
 //      step says 0.1.0–0.6.0 had no Artifacts yet; the graph starts at 0.7.0 and ends at the
-//      newest release. examples/ is left out. Declarations the current app no longer reads
+//      newest release. It plays in about 15 s however many releases there are: the blank step
+//      and the newest release stay long enough to read, and the releases between share the
+//      rest equally, so the graph is seen growing. examples/ is left out. Declarations the current app no longer reads
 //      are converted once to the current format: 0.7–0.8's artifactize.json, and dependency
 //      evals, whose relations become references; then the built CLI's own `config migrate`
 //      converts each release's definitions, in its tree or in `.artifactize/`, into the `.artf`
@@ -66,8 +68,11 @@ const SHOWN_ENTRY = 'main[aria-label="Verify"]:not([hidden]) [aria-label="Pane e
 const VERIFY_MODE = '[aria-label="Bottom bar"] [aria-label="Modes"] button[aria-label="Verify"][aria-current="page"]';
 /** Demo A plays back this many times faster than it ran. */
 const SPEED = 8;
-/** The GIFs' width, frame rate and palette; one step of demo B stays this long. */
-const GIF = { width: WIDTH, fps: 25, colours: 128, step: 1.6, hold: 1.5 };
+/** The GIFs' width, frame rate and palette; demo A's tries each hold their last frame this long. */
+const GIF = { width: WIDTH, fps: 25, colours: 128, hold: 1.5 };
+/** Demo B's length in seconds, whatever the number of releases: its blank step before 0.7.0
+ * and its newest release stay long enough to read, and the releases between share the rest. */
+const GROWTH = { length: 15, before: 1.5, newest: 2.5 };
 /** The progress bar: its height in GIF pixels and its colour, the introduction video's. */
 const PROGRESS = { height: 4, colour: "0x3EE08F", track: "0xE3E8EE" };
 /** The statuses' colours as the app's theme sets them: GREEN, RED, running and waiting. */
@@ -629,13 +634,15 @@ async function graphGrowth(candidate: Candidate, work: string): Promise<Recordin
     const first = tags.findIndex((tag) => tag === "v0.7.0");
     if (first < 0) throw new Error("this checkout's history has no v0.7.0 release");
     const steps = tags.slice(first).map((tag) => ({ ref: tag, caption: tag.slice(1) }));
+    // Each release but the newest stays a whole number of the GIF's frames, at least one.
+    const between = Math.max(1, Math.round((GROWTH.length - GROWTH.before - GROWTH.newest) / Math.max(steps.length - 1, 1) * GIF.fps)) / GIF.fps;
     const frames = join(work, "growth");
     mkdirSync(frames);
     const segments: Segment[] = [];
     // 0.1.0–0.6.0 had no graph to draw: their one step is a blank card with its caption.
     const blank = join(frames, "before.png");
     run("ffmpeg", ["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", `color=c=0xFAFAFA:s=${WIDTH}x${HEIGHT}`, "-pix_fmt", "rgb24", "-frames:v", "1", blank]);
-    segments.push({ frames: [{ file: blank, at: 0 }], speed: 1, caption: "0.1.0–0.6.0 · no Artifacts yet", hold: GIF.step });
+    segments.push({ frames: [{ file: blank, at: 0 }], speed: 1, caption: "0.1.0–0.6.0 · no Artifacts yet", hold: GROWTH.before });
     // Each step is committed to the checkout's main branch, whose Current the app shows.
     mkdirSync(fixture.repo, { recursive: true });
     git(fixture, fixture.repo, "init", "-q", "--initial-branch=main", fixture.repo);
@@ -772,7 +779,7 @@ async function graphGrowth(candidate: Candidate, work: string): Promise<Recordin
       at = await corner(browser, ".current .canvas", `${CHAT_MAIN} .status-line`);
       const file = join(frames, `${step.caption}.png`);
       await writeFrame(browser, file);
-      segments.push({ frames: [{ file, at: 0 }], speed: 1, caption: step.caption, hold: GIF.step });
+      segments.push({ frames: [{ file, at: 0 }], speed: 1, caption: step.caption, hold: index === steps.length - 1 ? GROWTH.newest : between });
     }
     return { segments, at };
   } finally { if (existsSync(scope.root)) await stop(); }
