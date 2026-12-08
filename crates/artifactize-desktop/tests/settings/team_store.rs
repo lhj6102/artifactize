@@ -11,7 +11,7 @@ const CI: &str = "fixture-CI-token-shown-once";
 const LOGIN: &str = "alice-fixture";
 const ALICE: u64 = 9_007_199_254_740_995;
 const BOB: u64 = 42;
-const PAGE: &str = "https://github.com/login/device";
+pub(super) const PAGE: &str = "https://github.com/login/device";
 const FIXED_DATE: &str = "2026-01-12T12:00:00Z";
 const FIXED_MILLIS: f64 = 1_768_219_200_000.0;
 

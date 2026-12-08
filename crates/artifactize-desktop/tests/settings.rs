@@ -48,6 +48,31 @@ struct Owned {
     app: tauri::App<MockRuntime>,
 }
 
+impl Owned {
+    fn new(root: &std::path::Path) -> Self {
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let launch = Launch {
+            mode: Mode::Monitor,
+            state: root.join("state"),
+            repo: Some(repo),
+            reviewer: "alice".parse().unwrap(),
+            request: None,
+            chat_state: None,
+        };
+        let app = artifactize_desktop::app(mock_builder(), launch)
+            // Settings commands do not observe live hints. Keep this fixture free of an
+            // app-lifetime subscription on Tauri's process-global test runtime.
+            .setup(|_| Ok(()))
+            .build(mock_context(noop_assets()))
+            .unwrap();
+        let window = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+        Self { window, app }
+    }
+}
+
 impl Drop for Owned {
     fn drop(&mut self) {
         use tauri::Manager;
@@ -153,27 +178,7 @@ fn settings_command_probe() {
         .into_string()
         .unwrap();
     let root = support::os::tempdir();
-    let repo = root.path().join("repo");
-    std::fs::create_dir_all(&repo).unwrap();
-    let state = root.path().join("state");
-    let launch = Launch {
-        mode: Mode::Monitor,
-        state: state.clone(),
-        repo: Some(repo),
-        reviewer: "alice".parse().unwrap(),
-        request: None,
-        chat_state: None,
-    };
-    let app = artifactize_desktop::app(mock_builder(), launch)
-        // Settings commands do not observe live hints. Keep this fixture free of an
-        // app-lifetime subscription on Tauri's process-global test runtime.
-        .setup(|_| Ok(()))
-        .build(mock_context(noop_assets()))
-        .unwrap();
-    let window = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
-        .build()
-        .unwrap();
-    let owned = Owned { window, app };
+    let owned = Owned::new(root.path());
     let call = |command: &str, args: Value| invoke(&owned.window, command, args);
     let secret_free = |value: &Value| {
         let text = value.to_string();
@@ -367,4 +372,77 @@ fn settings_command_probe() {
     // The owned window and app drop before the fixture root and fake provider, also on panic.
     drop(owned);
     println!("{PROBE_COMPLETED}");
+}
+
+#[test]
+fn remote_login_opens_the_browser_while_a_poll_is_in_flight() {
+    let flags = support::os::tempdir();
+    let browser = support::os::BrowserOpenProbe::new(flags.path());
+    let polling = flags.path().join("polling");
+    let release = flags.path().join("release");
+    let store = FakeProvider::start({
+        let polling = polling.clone();
+        let release = release.clone();
+        move |request| match (request.method.as_str(), request.path.as_str()) {
+            ("POST", "/v1/auth/device") => Reply::Json(
+                200,
+                json!({"deviceCode":"fixture-code","userCode":"ABCD-EFGH",
+                    "verificationUri":team_store::PAGE,"interval":0,"expiresIn":300}),
+            ),
+            ("POST", "/v1/auth/device/token") => {
+                assert_eq!(request.body, json!({"deviceCode":"fixture-code"}));
+                support::os::publish_file(&polling, "");
+                support::os::wait_until(CONCURRENCY_WATCHDOG, || release.is_file());
+                Reply::Json(428, json!({"error":"Pending","pending":true,"interval":0}))
+            }
+            _ => panic!("unexpected route: {} {}", request.method, request.path),
+        }
+    });
+    let mut command = support::os::test_command(
+        "remote_login_concurrency_probe",
+        &[
+            ("ARTIFACTIZE_REMOTE", store.url.clone().into()),
+            (POLLING, polling.into()),
+            (RELEASE_POLL, release.into()),
+        ],
+    );
+    browser.configure(&mut command);
+    command
+        .arg("--ignored")
+        .env_remove("ARTIFACTIZE_REMOTE_TOKEN");
+    let child = support::os::start(&mut command);
+    let output =
+        support::os::finish_within(child, "remote login command probe", CONCURRENCY_WATCHDOG);
+    assert!(output.status.success(), "{output:?}");
+    browser.assert_handoff(team_store::PAGE);
+}
+
+/// Bound a hung fixture; request arrival and release files, not elapsed time, order it.
+const CONCURRENCY_WATCHDOG: std::time::Duration = std::time::Duration::from_secs(30);
+const POLLING: &str = "DESKTOP_TEST_DEVICE_POLLING";
+const RELEASE_POLL: &str = "DESKTOP_TEST_RELEASE_DEVICE_POLL";
+
+#[test]
+#[ignore = "launched with an owned fake store and browser opener"]
+fn remote_login_concurrency_probe() {
+    let root = support::os::tempdir();
+    let owned = Owned::new(root.path());
+    let window = &owned.window;
+    let prompt = invoke(window, "remote_login_start", json!({"share":"summary"})).unwrap();
+    let attempt = json!({"signIn":prompt["signIn"]});
+    let polling = std::path::PathBuf::from(support::os::environment_variable(POLLING).unwrap());
+    let release =
+        std::path::PathBuf::from(support::os::environment_variable(RELEASE_POLL).unwrap());
+    std::thread::scope(|scope| {
+        let poll = scope.spawn(|| invoke(window, "remote_login_poll", attempt.clone()));
+        support::os::wait_until(CONCURRENCY_WATCHDOG, || polling.is_file());
+        let open = invoke(window, "remote_login_open", attempt.clone());
+        // Always release the reply before making assertions, so a failed open cannot strand it.
+        support::os::publish_file(&release, "");
+        assert_eq!(open, Ok(Value::Null));
+        assert_eq!(
+            poll.join().unwrap().unwrap(),
+            json!({"kind":"pending","interval":0})
+        );
+    });
 }

@@ -5,6 +5,7 @@ use artifactize_core::auth::remote::{self, DeviceFlow, DevicePoll};
 use serde::Serialize;
 use specta::Type;
 use std::{
+    ffi::OsStr,
     sync::{Arc, Mutex, OnceLock, atomic::AtomicU32},
     time::Duration,
 };
@@ -13,8 +14,13 @@ use tokio_util::sync::CancellationToken;
 struct Attempt {
     id: SignInId,
     share: Share,
-    flow: OnceLock<tokio::sync::Mutex<DeviceFlow>>,
+    started: OnceLock<Started>,
     cancelled: CancellationToken,
+}
+
+struct Started {
+    verification_uri: String,
+    flow: tokio::sync::Mutex<DeviceFlow>,
 }
 
 #[derive(Default)]
@@ -33,7 +39,7 @@ impl RemoteSignIn {
         let attempt = Arc::new(Attempt {
             id: SignInId::allocate(&self.started),
             share,
-            flow: OnceLock::new(),
+            started: OnceLock::new(),
             cancelled: CancellationToken::new(),
         });
         if let Some(previous) = current.replace(attempt.clone()) {
@@ -69,12 +75,10 @@ impl RemoteSignIn {
 }
 
 impl Attempt {
-    fn flow(&self) -> Result<tokio::sync::MutexGuard<'_, DeviceFlow>, Failure> {
-        self.flow
+    fn started(&self) -> Result<&Started, Failure> {
+        self.started
             .get()
-            .ok_or_else(|| Failure::Missing("GitHub has not given a sign-in code yet.".into()))?
-            .try_lock()
-            .map_err(|_| Failure::Account("A GitHub sign-in action is already running.".into()))
+            .ok_or_else(|| Failure::Missing("GitHub has not given a sign-in code yet.".into()))
     }
 
     async fn run<T>(&self, action: impl Future<Output = Result<T, String>>) -> Result<T, Failure> {
@@ -124,7 +128,11 @@ pub async fn remote_login_start(
         interval: Duration::from_secs(prompt.interval).into(),
         expires_in: Duration::from_secs(prompt.expires_in).into(),
     };
-    assert!(attempt.flow.set(tokio::sync::Mutex::new(flow)).is_ok());
+    let started = Started {
+        verification_uri: view.verification_uri.clone(),
+        flow: tokio::sync::Mutex::new(flow),
+    };
+    assert!(attempt.started.set(started).is_ok());
     Ok(view)
 }
 
@@ -137,8 +145,18 @@ pub async fn remote_login_open(
     sign_in: SignInId,
 ) -> Result<(), Failure> {
     let attempt = app.settings.remote_sign_in.get(sign_in)?;
-    let flow = attempt.flow()?;
-    attempt.run(flow.open()).await
+    // The library checked this URI when it accepted the prompt. Opening it does not
+    // need the device credential or the lock held by a poll waiting on GitHub.
+    let target = OsStr::new(&attempt.started()?.verification_uri);
+    artifactize_tools::opener::open_cancellable(target, &attempt.cancelled)
+        .await
+        .map_err(|error| {
+            if attempt.cancelled.is_cancelled() {
+                cancelled()
+            } else {
+                Failure::Account(error.to_string())
+            }
+        })
 }
 
 #[derive(Debug, Clone, Serialize, Type)]
@@ -156,7 +174,11 @@ pub async fn remote_login_poll(
     sign_in: SignInId,
 ) -> Result<RemoteLoginPoll, Failure> {
     let attempt = app.settings.remote_sign_in.get(sign_in)?;
-    let mut flow = attempt.flow()?;
+    let mut flow = attempt
+        .started()?
+        .flow
+        .try_lock()
+        .map_err(|_| Failure::Account("A GitHub sign-in poll is already running.".into()))?;
     let result = attempt
         .run(flow.poll(
             Some(&app.launch.state),
