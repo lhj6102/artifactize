@@ -33,7 +33,6 @@ pub mod runs;
 pub mod runtime;
 pub mod scope;
 mod secret;
-pub mod server;
 pub mod store;
 pub mod task;
 pub mod tools;

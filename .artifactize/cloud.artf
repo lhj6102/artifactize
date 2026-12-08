@@ -1,0 +1,71 @@
+// The seam builds the actual CLI from these sources; changing either side
+// invalidates the result without making other reviews prerequisites for the seam.
+artf cloud-cli-build-inputs : files = {
+  path = "./"
+  select = [
+    "rust-toolchain.toml",
+    "crates/artifactize/Cargo.toml", "crates/artifactize/src",
+    "crates/artifactize-core/Cargo.toml", "crates/artifactize-core/src",
+    "crates/artifactize-foundation/Cargo.toml", "crates/artifactize-foundation/src",
+    "crates/artifactize-harness/Cargo.toml", "crates/artifactize-harness/src",
+    "crates/artifactize-mcp/Cargo.toml", "crates/artifactize-mcp/src",
+    "crates/artifactize-provider/Cargo.toml", "crates/artifactize-provider/src",
+    "crates/artifactize-tools/Cargo.toml", "crates/artifactize-tools/src",
+  ]
+  basis = true
+}
+
+artf cloud-review-store : files = {
+  path = "cloud/"
+  select = [
+    ".gitignore", "README.md", "migrations", "package.json", "pnpm-lock.yaml",
+    "pnpm-workspace.yaml", "src", "tests", "tsconfig.json", "wrangler.toml",
+  ]
+
+  eval worker-tests : runtime(
+    command = "pnpm",
+    args = ["--config.verify-deps-before-run=install", "--config.frozen-lockfile=true", "run", "verify"],
+    timeout_ms = 600000,
+  ) = {
+    title = "The Worker typecheck and HTTP contract tests pass"
+  }
+
+  eval cli-round-trip : runtime(
+    command = "pnpm",
+    args = ["--config.verify-deps-before-run=install", "--config.frozen-lockfile=true", "run", "test:cli"],
+    timeout_ms = 900000,
+  ) = {
+    title = "The CLI and Worker exchange and reuse a review across two signed-in machines"
+    deps = [cloud-cli-build-inputs, engine-cargo-manifest, engine-cargo-lock]
+  }
+
+  eval follows-test-rules : standard = {
+    title = "Cloud tests follow the code checklist"
+    red_at = "P1"
+    instruction = "Read the TEST- rules in @{artf rules-code-style} and review the TypeScript tests and fixtures of @{artf self} against them. Follow calls into the Worker for context only. Each issue names the rule and the code that violates it."
+  }
+
+  eval store-contract : strict = {
+    title = "The Worker enforces the team store's trust and storage boundaries"
+    red_at = "P1"
+    instruction = """
+      Review the Worker code, SQL migrations and Wrangler configuration of @{artf self}.
+      GitHub device authorization yields an Artifactize user session. The GitHub access
+      token is used once for /user and never stored. Session, invite and CI credentials
+      are random and stored only as SHA-256 hashes; credentials never leave the service
+      in logs. A team is accessible only to its members or, for record reads and scoped
+      writes, its own CI tokens. A different team's ID gives 404, and CI has no team
+      administration or Human publishing access. Invites expire after seven days and
+      can be redeemed once. A team retains at least one owner, including after concurrent
+      role and membership changes. Member and CI token revocation with purge removes
+      only the records attributable to that publisher. Teams own all their records;
+      deleting a team removes its memberships, invites, tokens and record index.
+      The server stamps publisher and publishedAt and serves just the newest record per
+      (team, reuse key). Records are limited to 256 KiB without execution and 16 MiB
+      with it, with the body in R2. Lookups return only present keys. Daily cleanup
+      expires records idle for 90 days; both reads and writes count as activity.
+      Report observable violations of those guarantees or cases the HTTP tests would
+      falsely pass. Cite the guarantee and the code that causes the behavior.
+    """
+  }
+}

@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::HashMap,
     io::Write,
     path::Path,
     sync::{
@@ -13,7 +13,7 @@ use tokio::sync::OnceCell;
 
 use super::Record;
 use crate::{
-    auth::remote::{self, Failure, Principal, Remote, Share},
+    auth::remote::{self, Failure, Identity, Remote, Scope, Share, TeamSummary, TokenSource},
     store::{Execution, Receipts, Request},
 };
 
@@ -27,10 +27,15 @@ pub(crate) const REFRESH: Duration = Duration::from_secs(1);
 /// continues without the remote. Every other failure is an error.
 pub struct Session {
     remote: Remote,
-    principal: OnceCell<Option<Principal>>,
+    target: OnceCell<Option<Target>>,
     offline: AtomicBool,
     looked_up: Mutex<HashMap<crate::types::ReuseKey, Instant>>,
     diagnostic: Option<(std::path::PathBuf, crate::types::RunId)>,
+}
+
+struct Target {
+    identity: Identity,
+    team: TeamSummary,
 }
 
 impl Session {
@@ -75,17 +80,17 @@ impl Session {
         caller_env: Option<&std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>>,
         diagnostic: Option<(std::path::PathBuf, crate::types::RunId)>,
     ) -> Result<Option<Arc<Self>>, String> {
-        Ok(
-            remote::remote_with_env(state, repo, caller_env)?.map(|remote| {
+        Ok(remote::remote_with_env(state, repo, caller_env)?
+            .filter(|remote| remote.token_source() != TokenSource::None)
+            .map(|remote| {
                 Arc::new(Self {
                     remote,
-                    principal: OnceCell::new(),
+                    target: OnceCell::new(),
                     offline: AtomicBool::new(false),
                     looked_up: Mutex::default(),
                     diagnostic,
                 })
-            }),
-        )
+            }))
     }
 
     fn failed<T: Default>(&self, failure: Failure) -> Result<T, String> {
@@ -105,21 +110,24 @@ impl Session {
         Ok(T::default())
     }
 
-    /// The token's principal and scopes, asked once; `None` while the remote is unavailable.
-    async fn principal(&self) -> Result<Option<&Principal>, String> {
+    /// Resolve once to the user's selected team or the CI token's own team.
+    async fn target(&self) -> Result<Option<&Target>, String> {
         if self.offline.load(Ordering::SeqCst) {
             return Ok(None);
         }
-        let principal = self
-            .principal
+        let target = self
+            .target
             .get_or_try_init(|| async {
                 match self.remote.whoami().await {
-                    Ok(principal) => Ok(Some(principal)),
+                    Ok(identity) => Ok(self
+                        .remote
+                        .selected_team(&identity)
+                        .map(|team| Target { identity, team })),
                     Err(failure) => self.failed(failure),
                 }
             })
             .await?;
-        Ok(principal.as_ref())
+        Ok(target.as_ref())
     }
 
     /// Read-only: the latest remote record of each key as a self-contained execution, not yet
@@ -128,25 +136,21 @@ impl Session {
         if keys.is_empty() {
             return Ok(Vec::new());
         }
-        let Some(principal) = self.principal().await? else {
+        let Some(target) = self.target().await? else {
             return Ok(Vec::new());
         };
-        if !has_scope(principal, &crate::auth::remote::Scope::Read) {
+        if !target.identity.scopes().contains(&Scope::Read) {
             return Ok(Vec::new());
         }
-        let entries = match self.remote.lookup(keys).await {
+        let entries = match self.remote.lookup(&target.team.id, keys).await {
             Ok(entries) => entries,
             Err(failure) => return self.failed(failure),
         };
-        let requested: BTreeSet<_> = keys.iter().map(crate::types::ReuseKey::as_str).collect();
         let mut executions = Vec::new();
         for entry in entries {
             // A record that does not validate is skipped; reviewing locally is always correct.
             let mirrored = entry.and_then(|record| {
-                if !requested.contains(record.key.as_str()) {
-                    return Err("the store returned an unrequested key".into());
-                }
-                record.mirror(self.remote.url().as_str())
+                record.mirror_for_team(self.remote.url().as_str(), &target.team.id)
             });
             match mirrored {
                 Ok(execution) => executions.push(execution),
@@ -159,7 +163,7 @@ impl Session {
     }
 
     /// Look up the store's latest record of each key and mirror it into the local history when
-    /// it completed after the key's latest local record, so the normal reuse path takes the
+    /// it was published after the key's latest local record, so the normal reuse path takes the
     /// newer of the two. Each key is looked up at most once per second.
     pub async fn refresh(
         &self,
@@ -207,45 +211,40 @@ impl Session {
     }
 
     /// Publish a result whose local settle published its cache entry. Nothing is sent while
-    /// the remote is unavailable or without the publish scope; Human results need `human`.
+    /// the remote is unavailable or without the publish scope; Human results need a user.
     async fn publish(&self, execution: &Execution) -> Result<(), String> {
-        let Some(principal) = self.principal().await? else {
+        let Some(target) = self.target().await? else {
             return Ok(());
         };
-        if !has_scope(principal, &crate::auth::remote::Scope::Publish) {
+        if !target.identity.can_publish() {
             return Ok(());
         }
-        let record = match record(execution, principal, self.remote.share) {
+        let record = match record(execution, &target.identity, self.remote.share) {
             Ok(record) => record,
             Err(reason) => {
                 self.warn(&format!("This result stays local: {reason}."));
                 return Ok(());
             }
         };
-        match self.remote.publish(&record).await {
-            Ok(_) => Ok(()),
+        match self.remote.publish(&target.team.id, &record).await {
+            Ok(()) => Ok(()),
             Err(failure) => self.failed(failure),
         }
     }
 }
 
-pub(super) fn has_scope(principal: &Principal, scope: &crate::auth::remote::Scope) -> bool {
-    principal.scopes.contains(scope)
-}
-
-/// The record a publishing token may send for a local result, or why it stays local.
+/// The record a publishing identity may send for a local result, or why it stays local.
 pub(super) fn record(
     execution: &Execution,
-    principal: &Principal,
+    identity: &Identity,
     share: Share,
 ) -> Result<Record, String> {
-    if execution.profile.kind() == crate::config::ProfileKind::Human
-        && !has_scope(principal, &crate::auth::remote::Scope::Human)
+    if matches!(
+        execution.result(),
+        Some(crate::store::ExecutionResult::Human { .. })
+    ) && matches!(identity, Identity::Ci { .. })
     {
-        return Err(format!(
-            "remote token {} lacks the human scope",
-            principal.principal
-        ));
+        return Err("CI tokens cannot publish Human sign-offs".into());
     }
     Record::new(execution, share == Share::Full)
 }

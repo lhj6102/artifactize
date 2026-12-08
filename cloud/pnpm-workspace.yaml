@@ -1,0 +1,6 @@
+# esbuild and workerd set up their platform binaries. Wrangler's optional image
+# processing is unused by the review store.
+allowBuilds:
+  esbuild: true
+  sharp: false
+  workerd: true

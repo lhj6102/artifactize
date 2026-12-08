@@ -11,7 +11,7 @@ English · [한국어](assets/readme/README.kr.md) · Homepage: [artifactize.dev
 
 Artifactize checks your project piece by piece—from code and documents to images and the running app—with tests, AI agent reviews, and human sign-offs. Each reviewed piece is an **Artifact**, each check on it is an **eval**, and each verification session is a **Run** that records the checks and their results so you and your teammates can trust what AI agents changed without watching every step.
 
-Test runners check code and review bots check pull requests in isolation. Artifactize connects tests, AI agent reviews, and human sign-offs on one **Artifact Graph**, a project-wide map of your Artifacts and the inputs each check reads: only checks whose inputs changed run again, while unchanged checks reuse their earlier results across branches, teammates, and CI.
+Test runners check code and review bots check pull requests in isolation. Artifactize connects tests, AI agent reviews, and human sign-offs on one **Artifact Graph**, a project-wide map of your Artifacts and the inputs each check reads: only checks whose inputs changed run again, while unchanged checks reuse earlier results across branches. With the [team review store](https://artifactize.dev/docs/guides/team-and-ci.html), teammates and CI can reuse them too.
 
 ## At a glance
 
@@ -112,7 +112,7 @@ Arti reads your repository, asks what matters to your team, and proposes Artifac
 |---|---|
 | **Artifact Graph** | Declare each file, folder, or live URI with an `artf` statement under `.artifactize/`, with `path`, `parts`, and the inputs its evals name (`@{artf spec}`), so dependencies are explicit; macros write what repeats once. |
 | **Three kinds of checks** | Combine `runtime` commands (tests, linters), `agent` reviews (LLM judgment with read-only tools), and `human` sign-offs in one workflow. |
-| **Input-based reuse** | Content fingerprints (`artifactsum` by default) track what each check reads; unchanged inputs reuse earlier verdicts across branches, teammates, and CI. |
+| **Input-based reuse** | Content fingerprints (`artifactsum` by default) track what each check reads. Sign in with GitHub and create or join an Artifactize team to share and reuse matching verdicts with teammates and CI, without running a server. |
 | **Durable Runs** | `artifactize verify` runs in the background while agents fix failing checks, and requests human sign-offs only after automated checks pass. |
 | **Desktop app** | Work with a coding agent or provider model in **Chat**, track Runs in **Verify** and read declarations as code on a Current, and claim or complete Human reviews in **Review**. |
 | **Artifact viewers** | Give an Artifact a type to reuse its review tools. Open files, Markdown, or scoped Artifactize declarations in a dedicated viewer. Use Point in supported viewers to add a location to your review. |

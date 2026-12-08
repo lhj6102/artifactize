@@ -44,15 +44,29 @@ Most `artifactize` subcommands accept `--repo PATH`, `--state-dir PATH`, and `--
 | `cache rm KEY` | — | Deletes local cache records for `KEY`. | `0` |
 | `provider` | `list`, `add NAME (--alias P \| --api openai-responses\|openai-chat\|anthropic\|gemini --url URL [--key])`, `remove NAME` | Manages custom providers that Agent evals and direct Chat models can use. | `0` |
 | `models BACKEND` | `claude`, `codex`, an API provider or a custom provider | Lists available model IDs and display names from the backend. | `0` |
-| `remote` | `login URL [--share summary\|full]`, `status`, `push [--dry-run]`, `logout` | Configures and syncs with a team review store (`summary` shares top-level `executionPaths` and omits the full `execution` object including `execution.provenance.repoPath` and `execution.provenance.executionPaths`; `full` includes `execution`). | `0` (`1` not signed in on `status`) |
-| `server` | `run [--listen IP:PORT]`, `token add NAME --scopes SCOPES`, `token list`, `token revoke NAME [--purge]`, `rm KEY` | Runs and administers the team review store. | `0` |
-| `doctor` | `--repo PATH` | Checks Verify readiness: state directory, schema, limits, the agents' sign-ins and API keys, remote store, desktop app, and latest release. | `0` ready, `1` hard error |
+| `remote` | `login [--share summary\|full]`, `status`, `push [--dry-run]`, `logout`, `rm KEY` | Signs in with GitHub, checks status, previews or publishes eligible results, signs out, or deletes a record for the 64-hex `KEY` (owner only). See [Team Review Store and CI](../guides/team-and-ci.md). | `0` on success |
+| `remote team` | `create NAME`, `list`, `use NAME_OR_ID`, `join CODE`, `members`, `leave` | Creates or joins a team and selects it, lists or selects teams, lists members of the selected team, or leaves it. | `0` on success |
+| `remote team` (owner) | `delete NAME_OR_ID`, `invite`, `role LOGIN owner\|member`, `remove LOGIN [--purge]` | Deletes a team, issues a single-use invite, changes a member's role, or removes a member from the selected team. `--purge` also deletes records that member published. | `0` on success |
+| `remote token` (owner) | `add NAME --scopes read[,publish]`, `list`, `revoke NAME [--purge]` | Issues, lists, or revokes CI tokens for the selected team. A new secret is shown only once. `--purge` also deletes records that token published. | `0` on success |
+| `doctor` | `--repo PATH` | Checks Verify readiness: state directory, schema, limits, the agents' sign-ins and API keys, team store, desktop app, and latest release. | `0` ready, `1` hard error |
 | `limits` | `--signoff-idle-grace SECONDS` | Shows or sets limits in `$STATE/limits.json` (shared by Runs using that state directory). | `0` |
 | `prune` | `[--older-than DURATION]`, `[--dry-run]` | Removes scratch output folders of finished `GREEN`/`RED`/`ERROR`/`INCOMPLETE` Runs that have no unsettled requests (omitting `--older-than` prunes all eligible finished Runs regardless of age; `YELLOW` and open Runs are skipped) and trims Agent sessions. | `0` |
 | `monitor [PATH \| --repo PATH \| --all]` | `--json` | Opens the desktop app in **Verify**. `PATH` or `--repo PATH` selects an initial branch or project folder; `--all` (the default) starts without a selection. With `--json`, prints a snapshot of the live catalog instead of opening the app: `branches` with their Runs, `selected` (or `null`), and `unreadable`. | `0` |
 | `review [REQUEST_ID]` | `--repo PATH` \| `--all`, `--reviewer NAME` | Opens **Review** on the newest waiting Human review or on `REQUEST_ID` directly, even outside the filter. | `0` |
 
 `run show` and `run_show` report the source of a new Run in `origin`: `{"kind":"cli"}` or `{"kind":"mcp"}`. A Run submitted through the MCP plugin in Chat also has MCP origin.
+
+## Team store credentials and sharing {#remote-sharing}
+
+`remote login` uses the GitHub device flow. `remote logout` revokes the current session and removes its locally saved credential. Share level and team choice are per state directory. These settings do not come from project files.
+
+| Environment variable | Use |
+|---|---|
+| `ARTIFACTIZE_REMOTE` | The service URL (defaults to `https://api.artifactize.dev`); `off` disables the team store. |
+| `ARTIFACTIZE_REMOTE_TOKEN` | A team-issued CI token. Overrides the locally saved session; the token determines the team. |
+| `ARTIFACTIZE_REMOTE_SHARE` | `summary` (default) or `full`; overrides the saved share level. |
+
+Both share levels include the top-level `executionPaths` when present. `summary` leaves out the full `execution` object (including `execution.provenance.repoPath` and `execution.provenance.executionPaths`). `full` includes `execution`, which may contain captured output and the local checkout path. No Git remote URL or other repository label is added at either level.
 
 ## State, cache, and `limits.json` {#state-cache-and-limits}
 
@@ -131,9 +145,9 @@ Use `verify`, `run_show`, and `run_cancel` to submit, read, and cancel Runs. The
 | `request_show` | **`id`** | Full saved request JSON. |
 | `session_show` | **`reference`**, optional `summary` (boolean, default `false`) | Reads a saved Agent review conversation (or summary). |
 | `tools_check` | optional `eval`, or `artifact`, `audience` (`"agent"\|"human"`), `tool` | Static validation of declared review tools. |
-| `doctor` | none | Checks Verify readiness: local state, the agents' sign-ins and API keys, remote store, desktop app, and latest release. |
+| `doctor` | none | Checks Verify readiness: local state, the agents' sign-ins and API keys, team store, desktop app, and latest release. |
 | `models` | **`provider`** | Lists model IDs for a built-in or custom provider. |
-| `remote_status` | none | Checks remote review store configuration and reachability. |
+| `remote_status` | none | Checks team store sign-in, the team in use, and service reachability. |
 | `cache_show` | **`key`**, optional `history` (boolean, default `false`) | Reads cached record(s) for a 64-hex reuse key. |
 
 To verify a project, call `verify` with `{"scope":{"kind":"all"}}`. Keep the returned `run` ID: submission is not a verdict, and the Run continues if the host disconnects. Retrying with the same `request_key` and arguments in the same project returns the same Run; the same key with different arguments is refused. Use `request_show` for a saved request's result or `request_logs` for runtime output. Only `run_cancel` cancels the Run.
@@ -152,7 +166,7 @@ Successful `verify`, `run_show`, and `run_cancel` results carry their Run as a l
 
 Every tool declares a `title` and an `outputSchema` for its structured result; a result with `isError` carries `{"code":...,"message":...}` instead. The server hides managed credentials in results, errors, and logs. Inspection tools return JSON in paged envelopes (`{"encoding":"json","entries":[{"offset":0,"text":"..."}],"next_cursor":...}`); concatenate `entries[].text` and pass `next_cursor` as `cursor` on the same inspection until `next_cursor` is `null`. For a paged action wait, continue with `run_show`, `summary: true`, and the cursor; if the summary changed, read it again. See [Hey Arti](../agent-plugin/plugin.md#hey-arti-shape-and-audit-your-project) for declaration validation with `config_check` and [Focus then sweep](../agent-plugin/plugin.md#focus-then-sweep-iterate-on-red-evals) for how an agent combines `verify`, `run_show`, `request_show`, and `request_logs` across a verification loop.
 
-MCP deliberately omits signing in and out, saving keys, Human claim/submit/unclaim, `prune`, `cache rm`, `remote push`, and `session send` so human authority and destructive maintenance stay with the person.
+MCP provides `remote_status` for inspection, not for signing in or out, managing teams and CI tokens, or pushing or deleting team results. It also omits saving keys, Human claim/submit/unclaim, `prune`, `cache rm`, and `session send` so human authority and destructive maintenance stay with the person.
 
 ## Chat CLI
 

@@ -1,0 +1,26 @@
+name = "artifactize-api"
+main = "src/index.ts"
+compatibility_date = "2026-07-08"
+workers_dev = false
+preview_urls = false
+routes = [{ pattern = "api.artifactize.dev", custom_domain = true }]
+
+[vars]
+GITHUB_CLIENT_ID = "Ov23liOSFdGjKeNdP8cr"
+
+# Invite credentials appear in URL paths. Do not log incoming requests.
+[observability]
+enabled = false
+
+[[d1_databases]]
+binding = "DB"
+database_name = "artifactize-teams"
+database_id = "6279d6d6-d883-41fb-a8df-8c63b56a7773"
+migrations_dir = "migrations"
+
+[[r2_buckets]]
+binding = "RECORDS"
+bucket_name = "artifactize-team-records"
+
+[triggers]
+crons = ["0 3 * * *"]

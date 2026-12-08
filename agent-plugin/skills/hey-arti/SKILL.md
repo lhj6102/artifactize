@@ -28,7 +28,7 @@ needs, in their terms, and link the page for the rest.
 | An **eval** is one check on an Artifact that ends in a **verdict** recording whether the work met the agreed criteria: `GREEN` means it passed, and `RED` means the check found something that needs attention. The reviewer is a command (runtime), a model (Agent) or a person (Human). | [Evals: Runtime, Agent, and Human](https://artifactize.dev/docs/concepts/evals.html) |
 | An eval names each input it uses: for example, an app review whose instruction names `@{artf spec}` tells artifactize which spec it relies on, so a spec change makes the earlier app review stale even if the app itself was not edited, while unrelated checks keep their verdicts. | [Eval dependencies](https://artifactize.dev/docs/concepts/artifacts.html#eval-dependencies), [Fingerprints and Reuse](https://artifactize.dev/docs/concepts/reuse.html) |
 | Running **verify** answers what the developer needs to know: which agreed checks are satisfied, which earlier reviews still count, and what needs attention next. | [Runs and Workflows](https://artifactize.dev/docs/concepts/runs.html) |
-| Agent and Human reviewers inspect the project through read-only tools from the toolsets an Artifact composes (a runtime eval runs its declared `command` and `args` directly), and teammates and CI share reusable verdicts through the team review store (`artifactize server` / `remote`) and inspect or run checks through MCP and the CLI. | [Tools](https://artifactize.dev/docs/guides/tools.html), [Team & CI](https://artifactize.dev/docs/guides/team-and-ci.html), [CLI & MCP](https://artifactize.dev/docs/reference/cli-and-mcp.html) |
+| Agent and Human reviewers inspect the project through read-only tools from the toolsets an Artifact composes (a runtime eval runs its declared `command` and `args` directly), and teammates and CI share reusable verdicts through the cloud team review store (`artifactize remote`) and inspect or run checks through MCP and the CLI. | [Tools](https://artifactize.dev/docs/guides/tools.html), [Team & CI](https://artifactize.dev/docs/guides/team-and-ci.html), [CLI & MCP](https://artifactize.dev/docs/reference/cli-and-mcp.html) |
 
 ## 2. Working with a client
 
@@ -183,11 +183,16 @@ use `kind = "launch"` or `"output"` directly) so artifactize starts it on the fi
 Agent tool call and stops it at review end. Give the Agent reviewer read-only tools that
 look at it.
 
-**Working as a team and in CI**: set up the shared review store following
-[Team Review Store and CI](https://artifactize.dev/docs/guides/team-and-ci.html); keep
-credentials in its login flow, never in declarations. CI uses a read-only token and
+**Working as a team and in CI**: have the developer sign in with GitHub in
+**Settings → Team store** or with `artifactize remote login`, and create or join an
+Artifactize team. If they belong to multiple teams and none is selected, they choose one
+with `artifactize remote team use NAME_OR_ID` before syncing. Use `remote_status` to
+inspect the connection; leave sign-in and access management to the team. Have an owner
+issue a `read` CI token and pass it from CI secrets into the job's environment as
+`ARTIFACTIZE_REMOTE_TOKEN`. Never ask for the token in chat or put credentials in declarations. CI runs
 `artifactize verify --all --wait --reuse-only agent,human`, so runtime checks run (or reuse
 when cached) while Agent and Human verdicts must be reused rather than produced in CI.
+See [Team Review Store and CI](https://artifactize.dev/docs/guides/team-and-ci.html).
 
 **At the Human boundary**: name the waiting requests (`request_list`,
 `request_show`), give the person the criteria and how to review (`artifactize review REQUEST_ID`

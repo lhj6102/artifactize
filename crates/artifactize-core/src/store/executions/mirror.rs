@@ -5,7 +5,7 @@ use rusqlite::{OptionalExtension, params};
 
 impl Receipts {
     /// Add a remote result to its key's history as a self-contained execution when it
-    /// completed after the key's latest local record, which it then replaces as the one reused;
+    /// is newer than the key's latest local record, which it then replaces as the one reused;
     /// `None` when the local record is as new. The mirrored record settles a local Human wait
     /// for the key.
     pub async fn mirror_execution(
@@ -32,12 +32,12 @@ impl Receipts {
                 let transaction =
                     db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
                 if lookup(&transaction, key)?
-                    .is_some_and(|local| !execution.completed_after(&local))
+                    .is_some_and(|local| !execution.newer_for_reuse_than(&local))
                 {
                     transaction.commit()?;
                     return Ok((None, false));
                 }
-                // A mirror kept after `cache rm` or GC is reused for the same remote execution.
+                // A mirror kept after `cache rm` or GC is reused for the same publication.
                 transaction.execute(
                     "INSERT INTO executions(id,key,eval_def_hash,status,owner_pid,owner_start_time,data) VALUES (?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING",
                     params![

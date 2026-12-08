@@ -323,6 +323,9 @@ impl Producer {
 #[serde(rename_all = "camelCase")]
 pub struct Origin {
     pub store: crate::types::StoreUrl,
+    /// Older unscoped mirrors retain their existing completion-based order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_id: Option<String>,
     pub publisher: crate::types::TokenName,
     pub published_at: crate::types::Timestamp,
 }
@@ -338,9 +341,27 @@ impl Execution {
             .filter(|_| self.origin.is_none())
     }
 
-    /// Whether this record completed after `other`, comparing `completedAt` as instants.
-    pub fn completed_after(&self, other: &Execution) -> bool {
-        self.completed_at() > other.completed_at()
+    /// The cache orders cloud mirrors by the service's clock, not the producer's.
+    pub(crate) fn reuse_at(&self) -> Option<crate::types::Timestamp> {
+        let completed = self.completed_at()?;
+        Some(
+            self.origin
+                .as_ref()
+                .filter(|origin| origin.team_id.is_some())
+                .map_or(completed, |origin| origin.published_at),
+        )
+    }
+
+    pub(crate) fn newer_for_reuse_than(&self, other: &Execution) -> bool {
+        match self.reuse_at().cmp(&other.reuse_at()) {
+            std::cmp::Ordering::Greater => true,
+            // When two PUTs share a clock tick, the service returned the current record.
+            std::cmp::Ordering::Equal if self.id != other.id => {
+                matches!((&self.origin, &other.origin), (Some(incoming), Some(previous))
+                    if incoming.team_id.is_some() && incoming.team_id == previous.team_id && incoming.store == previous.store)
+            }
+            _ => false,
+        }
     }
 
     pub fn verdict(&self) -> Option<Verdict> {

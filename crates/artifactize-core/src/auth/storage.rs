@@ -21,7 +21,7 @@ pub(crate) enum Tokens {
 }
 
 impl Tokens {
-    fn folder(self) -> &'static str {
+    pub(super) fn folder(self) -> &'static str {
         match self {
             Self::Codex | Self::Remote | Self::Providers => "auth",
         }

@@ -629,6 +629,49 @@ fn main() {
     }
 }
 
+/// Observe a URL handoff without changing default browser associations or launching a browser.
+pub struct BrowserOpenProbe {
+    program: std::path::PathBuf,
+    record: std::path::PathBuf,
+}
+
+impl BrowserOpenProbe {
+    pub fn new(root: &Path) -> Self {
+        #[cfg(unix)]
+        let opener = OPENER;
+        #[cfg(windows)]
+        let opener = "browser-open-probe";
+        let program = compiled_program(
+            root,
+            opener,
+            r#"fn main() {
+    let target = std::env::args().next_back().expect("URL");
+    let record = std::env::var_os("ARTIFACTIZE_OPENER_RECORD").expect("record path");
+    std::fs::write(record, target).unwrap();
+}
+"#,
+        );
+        Self {
+            program,
+            record: root.join("browser-handoff"),
+        }
+    }
+
+    pub fn configure(&self, command: &mut Command) {
+        command.env(RECORD, &self.record);
+        #[cfg(unix)]
+        command.env("PATH", self.program.parent().unwrap());
+        #[cfg(windows)]
+        command
+            .env("ARTIFACTIZE_E2E_BROWSER_NODE", &self.program)
+            .env("ARTIFACTIZE_E2E_BROWSER_PROGRAM", &self.program);
+    }
+
+    pub fn assert_handoff(&self, url: &str) {
+        assert_eq!(fs::read_to_string(&self.record).unwrap(), url);
+    }
+}
+
 /// A program in `directory` that prints `output` and exits with `code`.
 pub fn exiting_program(directory: &Path, code: i32, output: &str) -> String {
     path_text(&compiled_program(

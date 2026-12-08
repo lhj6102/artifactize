@@ -39,10 +39,8 @@ mod workflow;
 use dispatch::Context;
 use render::{outcome_code, print_json};
 mod request;
-mod server;
 mod session;
 use request::RequestCommand;
-use server::ServerCommand;
 use session::SessionCommand;
 
 use std::{num::NonZeroU32, path::PathBuf};
@@ -264,11 +262,6 @@ pub enum Command {
     Config {
         #[command(subcommand)]
         command: ConfigCommand,
-    },
-    /// Serve or administer a shared remote review store (review-store.sqlite).
-    Server {
-        #[command(subcommand)]
-        command: ServerCommand,
     },
 }
 

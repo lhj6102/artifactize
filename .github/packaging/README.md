@@ -184,11 +184,11 @@ from its Start shortcut, then runs the MSIX seam.
 The MSIX seam takes the retained `.msix` (packed with SDK schema validation), checks that
 the retained `.msixupload` carries exactly that package, signs a *copy* with a throwaway
 certificate, installs via `Add-AppxPackage`, invokes the WindowsApps `artifactize` execution
-alias and its tools facade, then runs offline `artifactize server token list` and a
+alias and its tools facade, then runs a local
 Runtime-only verification that creates a unique new AppData file in a child PowerShell
-process (no provider calls). The unpackaged shell checks that both SQLite databases
-are package-private and that real `%LOCALAPPDATA%\artifactize` was not created. Logs
-record the actual database paths, runner OS and whether the child's new AppData file
+process (no provider calls). The unpackaged shell checks that the SQLite state database
+is package-private and that real `%LOCALAPPDATA%\artifactize` was not created. Logs
+record the actual database path, runner OS and whether the child's new AppData file
 was redirected. Last, it starts the desktop app from its Start entry and waits for its
 window. This checks a fresh runner, not migration from existing unpackaged state. The test removes its package, certificate and probe files.
 

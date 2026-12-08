@@ -1,5 +1,5 @@
 // Settings as a person reads it: a modal over the screen with its tabs (Agents, MCP, Usage,
-// Review, Notifications, Schedules, Remote store), the Agents tab's one list of agents and API
+// Review, Notifications, Schedules, Team store), the Agents tab's one list of agents and API
 // providers with each one's setup, the MCP servers, what Chat and Agent evals cost, the sign-off
 // grace, the scheduled verifies and the shared review store; each action waits for what it shows.
 import { clickAt, pointerGapClick, visibleCenter } from "../input.ts";
@@ -111,7 +111,7 @@ export class Settings {
   }
 
   /** Click the tab `name`: it shows. */
-  async tab(name: "Agents" | "MCP" | "Usage" | "Review" | "Notifications" | "Schedules" | "Remote store"): Promise<Shown> {
+  async tab(name: "Agents" | "MCP" | "Usage" | "Review" | "Notifications" | "Schedules" | "Team store"): Promise<Shown> {
     await this.browser.$(SETTINGS).$(`[role="tab"]=${name}`).click();
     return this.until((shown) => shown.tabs.some((tab) => tab.name === name && tab.selected), `the ${name} tab shown`);
   }
@@ -369,16 +369,16 @@ export class Settings {
     await holds(this.browser, () => input.isSelected(), `${name} is ${value}`);
   }
 
-  /** The shared review store's facts by name (Store URL, Share level, Status), or what it says
+  /** The team store's facts by name (GitHub account, Team, Share level, Status), or what it says
    * while signed out. */
   remote(): Promise<Record<string, string>> {
     return this.browser.execute((selector) => {
       const section = document.querySelector(`${selector} section[aria-labelledby="remote-title"]`);
       const facts: Record<string, string> = {};
-      for (const term of section?.querySelectorAll('dl[aria-label="Remote store"] > dt') ?? []) {
+      for (const term of section?.querySelectorAll('dl[aria-label="Team store"] > dt') ?? []) {
         facts[term.textContent?.trim() ?? ""] = (term.nextElementSibling as HTMLElement | null)?.innerText.replace(/\s+/g, " ").trim() ?? "";
       }
-      const said = section?.querySelector<HTMLElement>('p[aria-label="Remote store"]')?.innerText.trim();
+      const said = section?.querySelector<HTMLElement>('p[aria-label="Team store"]')?.innerText.trim();
       if (said) facts.Said = said;
       return facts;
     }, SETTINGS);

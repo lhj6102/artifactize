@@ -1,11 +1,10 @@
 // Settings: the modal and its tabs, the Agents tab's one list (the agents' own CLI sign-ins and
 // what each can do, the API providers' keys, custom providers and their models, the Registry),
 // opening on Agents for a new person, the MCP servers Chat gives its agents, the scheduled
-// verifies, the shared review store and the sign-off grace.
+// verifies, the team store (GitHub sign-in, teams, CI tokens, pushes) and the sign-off grace.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { renameSync } from "node:fs";
-import { isDeepStrictEqual } from "node:util";
 import { AGY_LINK, AGY_MENTION_ANSWER, AGY_MENTION_PROMPT, AGY_PLAN_ARTIFACTS, AGY_PLAN_PROMPT, AGY_PLAN_REVISE, AGY_PLAN_STEP, AGY_PLAN_TITLE, AGY_SAVED_PROMPT, AGY_SAVED_REPLY, AGY_SAVED_TITLE, AGY_STOP_FINAL, AGY_STOP_PROMPT, AGY_STOP_TOOL } from "../fixtures/agy-protocol.ts";
 import { AGY_ANSWER, AGY_COMMAND, AGY_COMMAND_ANSWER, AGY_COMMAND_EXIT, AGY_COMMAND_OUTPUT, AGY_COMMAND_TITLE, AGY_MODELS, AGY_PARTIAL, AGY_PERMISSION_FILES, AGY_PERMISSION_OPTIONS, AGY_PERMISSION_PROMPT, AGY_PERMISSION_TITLE, AGY_PROMPT, agyChose, antigravity, SIGN_IN_CODE, SIGN_IN_URL } from "../fixtures/antigravity.ts";
 import { browserHandoffs, standInBrowser } from "../fixtures/browser.ts";
@@ -24,7 +23,11 @@ const SAVED = "gm-saved-0123456789";
 /** An MCP server's header value: write-only, so Settings never shows it again. */
 const MCP_HEADER = "Bearer mcp-e2e-0123456789";
 const MCP_URL = "https://mcp.example.invalid/mcp";
-const TOKEN = "azt_e2esettingstoken0123456789abcdef";
+/** The team store's session for alice, and the CI token it issues once. */
+const SESSION = "azs_e2esession0123456789abcdef";
+const CI_TOKEN = "azt_e2ecitoken0123456789abcdef";
+/** The code GitHub asks alice to enter. */
+const USER_CODE = "WDJB-MJHT";
 
 /** The keys and custom providers this machine has set up, as `provider list --json` prints them. */
 async function providers(fixture: Fixture): Promise<{ keys: { provider: string; source: string; saved: boolean }[]; custom: Record<string, unknown> }> {
@@ -67,7 +70,7 @@ export const scenarios: Scenario[] = [
         { name: "Review", selected: false },
         { name: "Notifications", selected: false },
         { name: "Schedules", selected: false },
-        { name: "Remote store", selected: false },
+        { name: "Team store", selected: false },
       ]);
       const group = (name: string) => shown.entries.filter((entry) => entry.group === name).map((entry) => entry.name);
       assert.deepEqual(group("Agents"), [...AGENTS, "Add from Registry", "Custom agent"]);
@@ -633,74 +636,111 @@ export const scenarios: Scenario[] = [
   }),
 
   scenario({
-    id: "settings-remote",
-    title: "the Remote store tab signs in to a shared review store, shows its URL and share level as facts and its status in one line, Check status reads it again, a push says what it pushed, and Sign out signs out",
-    journeys: ["J-SET-REMOTE", "J-SET-REMOTE-STATUS"],
+    id: "settings-team-store",
+    title: "the Team store tab signs in with GitHub, its code shown while the browser opens GitHub's page, then shows the account, the team in use and the share level as facts with its status in one line; it creates a team and uses it, shows an invite code, adds a CI token shown once until dismissed, pushes a result to the team, Check status reads the status again, and Sign out signs out",
+    journeys: ["J-SET-REMOTE", "J-SET-REMOTE-STATUS", "J-SET-TEAM", "J-SET-TEAM-TOKENS"],
     prepare: async (own) => {
       const fixture = createEvals(own, ["publish"]);
       const { id, runId, evalId } = request(fixture, "app/publish");
       const saved = cliJson<{ key: string; executionId: string; result: unknown; execution: unknown }>(fixture, ["request", "show", id]);
       assert.match(saved.key, /^[0-9a-f]{64}$/);
       assert.ok(saved.executionId && saved.execution && saved.result, "the fixture has a local reusable result before signing in");
-      const route = `/v1/entries/${saved.key}`;
       const expected = { key: saved.key, evalId, runId, requestId: id, executionId: saved.executionId, verdict: "GREEN", result: saved.result, execution: saved.execution };
-      const principal = nativePath(own.root, "remote-principal");
-      const received = nativePath(own.root, "remote-received");
-      writeText(principal, "alice-laptop");
+      const received = nativePath(own.root, "store-received");
       writeText(received, "");
+      // The team store as its HTTP contract has it, for one GitHub account: GitHub confirms the
+      // sign-in once the browser has opened its device page.
+      const ALICE = { id: 42, login: "alice" };
+      let confirmed = false;
+      const teams: { id: string; name: string; role: "owner" }[] = [];
+      const tokens: { name: string; scopes: string[]; createdAt: string; lastUsedAt: null }[] = [];
       const store = await serveLoopbackHttp((request, response) => {
-        const answer = (status: number, body: unknown) => response.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
-        if (request.headers.authorization === `Bearer ${TOKEN}` && request.method === "PUT" && request.url === route) {
-          let body = "";
-          request.setEncoding("utf8").on("data", (chunk: string) => { body += chunk; });
-          request.once("end", () => {
-            let record: Record<string, unknown>;
-            try {
-              record = JSON.parse(body) as Record<string, unknown>;
-            } catch {
-              return answer(400, { error: "Expected a JSON result." });
-            }
-            if (!record || !Object.entries(expected).every(([key, value]) => isDeepStrictEqual(record[key], value))) {
-              return answer(400, { error: "The entry does not match the fixture's saved full result." });
-            }
-            if (readText(received)) return answer(200, { created: false });
-            appendText(received, `${JSON.stringify({ route, record })}\n`);
-            return answer(200, { created: true });
-          });
-          return;
-        }
-        request.resume();
-        if (request.headers.authorization !== `Bearer ${TOKEN}`) return answer(401, { error: "Invalid or revoked token." });
-        if (request.method === "GET" && request.url === "/v1/whoami") return answer(200, { principal: readText(principal), scopes: ["read", "publish"] });
-        if (request.method === "POST" && request.url === "/v1/lookup") return answer(200, { entries: [] });
-        return answer(404, { error: "Not found." });
+        const answer = (status: number, body?: unknown) => {
+          if (body === undefined) return response.writeHead(status).end();
+          response.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
+        };
+        let body = "";
+        request.setEncoding("utf8").on("data", (chunk: string) => { body += chunk; });
+        request.once("end", () => {
+          const json = () => (body ? JSON.parse(body) as Record<string, unknown> : {});
+          const path = request.url ?? "";
+          if (request.method === "GET" && path === "/device") {
+            confirmed = true;
+            return response.writeHead(200, { "content-type": "text/html" }).end("<p>Device activated</p>");
+          }
+          if (request.method === "POST" && path === "/v1/auth/device") {
+            return answer(200, { deviceCode: "device-1", userCode: USER_CODE, verificationUri: `${store.url}/device`, interval: 1, expiresIn: 900 });
+          }
+          if (request.method === "POST" && path === "/v1/auth/device/token") {
+            if (json().deviceCode !== "device-1") return answer(400, { error: "Unknown device code." });
+            return confirmed ? answer(200, { token: SESSION, user: ALICE }) : answer(428, { error: "Waiting for GitHub.", pending: true, interval: 1 });
+          }
+          if (request.headers.authorization !== `Bearer ${SESSION}`) return answer(401, { error: "Sign in again." });
+          const team = teams[0];
+          if (request.method === "GET" && path === "/v1/whoami") return answer(200, { kind: "user", user: ALICE, teams });
+          if (request.method === "DELETE" && path === "/v1/auth/session") return answer(204);
+          if (request.method === "GET" && path === "/v1/teams") return answer(200, teams);
+          if (request.method === "POST" && path === "/v1/teams") {
+            teams.push({ id: "team-1", name: json().name as string, role: "owner" });
+            return answer(201, teams[0]);
+          }
+          if (!team) return answer(404, { error: "No such team." });
+          const base = `/v1/teams/${team.id}`;
+          if (request.method === "POST" && path === `${base}/invites`) return answer(201, { code: "INV-SHOP-1", expiresAt: "2026-01-19T12:00:00Z" });
+          if (request.method === "GET" && path === `${base}/members`) return answer(200, [{ ...ALICE, role: "owner" }]);
+          if (request.method === "GET" && path === `${base}/tokens`) return answer(200, tokens);
+          if (request.method === "POST" && path === `${base}/tokens`) {
+            const { name, scopes } = json() as { name: string; scopes: string[] };
+            tokens.push({ name, scopes, createdAt: "2026-01-12T12:00:00Z", lastUsedAt: null });
+            return answer(201, { name, scopes, token: CI_TOKEN });
+          }
+          if (request.method === "POST" && path === `${base}/lookup`) return answer(200, { records: {} });
+          if (request.method === "PUT" && path.startsWith(`${base}/entries/`)) {
+            appendText(received, `${JSON.stringify({ path, record: json() })}\n`);
+            return answer(201, { publishedAt: "2026-01-12T12:00:00Z", publisher: ALICE.login });
+          }
+          return answer(404, { error: "Not found." });
+        });
       });
       own.defer(() => store.close());
-      const env = { ...environment(fixture), ARTIFACTIZE_REMOTE: undefined, ARTIFACTIZE_E2E_DATE: String(Date.UTC(2026, 0, 12, 12) / 1000) };
-      return { fixture, env, data: { url: `${store.url}/`, principal, received, route, expected } };
+      const env = standInBrowser(fixture, { ...environment(fixture), ARTIFACTIZE_REMOTE: store.url, ARTIFACTIZE_E2E_DATE: String(Date.UTC(2026, 0, 12, 12) / 1000) });
+      return { fixture, env, data: { device: `${store.url}/device`, received, route: `/v1/teams/team-1/entries/${saved.key}`, expected } };
     },
-    run: async (app, { data: { url, principal, received, route, expected } }) => {
+    run: async (app, { fixture, data: { device, received, route, expected } }) => {
       await app.settings.open();
-      await app.settings.tab("Remote store");
-      await app.settings.enter("remote-url", url);
-      await app.settings.enter("remote-token", TOKEN);
+      await app.settings.tab("Team store");
+      await app.settings.remoteUntil((shown) => shown.Said === "Signed out", "signed out, the button that signs in shown");
       await app.settings.choose("share", "full");
-      await app.settings.button("Sign in to the store");
-      const facts = await app.settings.remoteUntil((shown) => shown.Status === "Signed in · alice-laptop (scopes: read, publish) · 0 pushed today", "signed in, its status in one line");
-      assert.equal(facts["Store URL"], url);
+      await app.settings.button("Sign in with GitHub");
+      // GitHub's code while it waits; the browser opening GitHub's page confirms it here.
+      await app.settings.factUntil("remote-code", (code) => code === USER_CODE, "the code to enter on GitHub");
+      const facts = await app.settings.remoteUntil((shown) => shown.Status === "Signed in · alice · no team in use · 0 pushed today", "signed in, its status in one line");
+      assert.equal(facts["GitHub account"], "alice");
+      assert.equal(facts.Team, "None");
       assert.equal(facts["Share level"], "full");
-      assert.equal(await app.settings.hasField("remote-token"), false, "without the fields that sign in");
-      writeText(principal, "alice-desktop");
-      await app.settings.button("Check status");
-      await app.settings.remoteUntil((shown) => shown.Status === "Signed in · alice-desktop (scopes: read, publish) · 0 pushed today", "Check status read the status again");
+      assert.ok(browserHandoffs(fixture).includes(device), "the browser was handed GitHub's device page");
+      assert.equal(await app.settings.usable("Sign in with GitHub"), false, "without the button that signs in");
+
+      await app.settings.enter("team-name", "shop");
+      await app.settings.button("Create team");
+      await app.settings.remoteUntil((shown) => shown.Team === "shop", "the new team is in use");
+      await app.settings.button("Invite");
+      await app.settings.factUntil("invite-code", (code) => code === "INV-SHOP-1", "the invite code shown");
+
+      await app.settings.enter("token-name", "ci");
+      await app.settings.button("Add token");
+      await app.settings.factUntil("issued-token", (token) => token === CI_TOKEN, "the new CI token shown once");
+      await app.settings.button("Dismiss");
+      await app.settings.factUntil("issued-token", (token) => token === "", "the CI token gone once dismissed");
+
       await app.settings.button("Push results");
       await app.settings.remoteUntil((shown) => /^Pushed 1, already in the store 0, skipped 0\./.test(shown.Status ?? ""), "the push's result takes the status line");
-      const { route: path, record } = JSON.parse(readText(received)) as { route: string; record: Record<string, unknown> };
-      assert.equal(path, route, "the store persisted the result at its reuse key");
-      assert.deepEqual(Object.fromEntries(Object.keys(expected).map((key) => [key, record[key]])), expected, "the store persisted the exact saved result and its full execution");
+      const { path, record } = JSON.parse(readText(received).trim().split("\n").at(-1) ?? "") as { path: string; record: Record<string, unknown> };
+      assert.equal(path, route, "the result went to the team in use at its reuse key");
+      assert.deepEqual(Object.fromEntries(Object.keys(expected).map((key) => [key, record[key]])), expected, "the store got the exact saved result and its full execution");
       await app.settings.button("Check status");
-      await app.settings.remoteUntil((shown) => shown.Status === "Signed in · alice-desktop (scopes: read, publish) · 1 pushed today", "what was pushed today counted");
-      await app.settings.button("Sign out of the store");
+      await app.settings.remoteUntil((shown) => shown.Status === "Signed in · alice · shop · 1 pushed today", "Check status read the status again, what was pushed today counted");
+      await app.settings.button("Sign out");
       await app.settings.remoteUntil((shown) => shown.Said === "Signed out", "signed out");
     },
   }),

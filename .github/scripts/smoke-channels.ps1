@@ -77,13 +77,7 @@ try {
     Remove-Item Env:ARTIFACTIZE_STATE_HOME, Env:XDG_STATE_HOME -ErrorAction SilentlyContinue
     $state = Join-Path $env:LOCALAPPDATA 'artifactize'
     if (Test-Path $state) { throw 'State seam requires a fresh disposable runner' }
-    & $alias server token list
-    if ($LASTEXITCODE -ne 0) { throw 'Packaged artifactize state write failed' }
     $private = Join-Path $env:LOCALAPPDATA "Packages\$($installed.PackageFamilyName)"
-    $databases = @(Get-ChildItem $private -Recurse -Filter 'review-store.sqlite' -ErrorAction SilentlyContinue)
-    if ($databases.Count -ne 1) { throw "Expected one package-private review-store.sqlite, found $($databases.Count)" }
-    if (Test-Path $state) { throw 'MSIX wrote state to real LOCALAPPDATA\artifactize' }
-    Write-Host "MSIX review-store database: $($databases[0].FullName)"
     Write-Host "MSIX virtualization runner: $([Environment]::OSVersion.VersionString)"
 
     # A real Runtime eval exercises artifactize's worker/child-process launch path.

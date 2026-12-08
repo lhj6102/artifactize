@@ -2,8 +2,7 @@
 
 use super::{
     Cli, Command, ConfigCommand, Invocation, Parsed, RunCommand, account, cache, config,
-    interactive, maintenance, plugin, provider, remote, request, run, server, session, status,
-    workflow,
+    interactive, maintenance, plugin, provider, remote, request, run, session, status, workflow,
 };
 use clap::CommandFactory;
 use std::{io, path::PathBuf};
@@ -214,10 +213,6 @@ async fn execute_general(command: Option<Command>, context: Context) -> Result<u
                 context.json,
             )
             .await
-        }
-        Some(Command::Server { command }) => {
-            let state = artifactize_core::store::state_dir(context.state_dir.as_deref())?;
-            server::execute(&state, command, context.json).await
         }
         Some(Command::Request { command }) => {
             let state = artifactize_core::store::state_dir(context.state_dir.as_deref())?;

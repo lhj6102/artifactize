@@ -195,7 +195,7 @@ pub fn tools() -> Vec<Tool> {
         tool(
             ReadTool::Remote,
             "Show the remote store",
-            "Inspect configured review store, token source and reachability; never disclose the token.",
+            "Inspect the team review store, sign-in, team in use and reachability; never disclose the token.",
             Map::new(),
             &[],
         ),

@@ -1,6 +1,6 @@
 //! The key history: every completed GREEN/RED execution of a reuse key whose history columns
-//! (`completed_at`, `bytes`, `last_used`) are set. The latest by completion time is the one
-//! reused; the cache GC and `cache rm` clear the columns and keep the execution.
+//! (`completed_at`, `bytes`, `last_used`) are set. The latest by local completion or cloud publication
+//! time is the one reused; the cache GC and `cache rm` clear the columns and keep the execution.
 
 use std::path::Path;
 
@@ -28,7 +28,7 @@ const EVICT_BATCH: usize = 256;
 pub(super) const RECORD: &str =
     "e.completed_at IS NOT NULL AND e.status IN ('GREEN','RED') AND e.key IS NOT NULL";
 
-/// The latest record of a key first: the newest completion, then the most recently stored.
+/// The latest record of a key first: the newest reuse timestamp, then the most recently stored.
 pub(super) const LATEST: &str = "e.completed_at DESC, e.rowid DESC";
 
 /// One record of a key's history, or with `cache list` the latest record of each key.
@@ -238,24 +238,22 @@ pub async fn remove(state: &Path, key: &str) -> Result<bool, String> {
     connection.finish(result).await
 }
 
-/// The history columns of a completed record: its sortable completion time and size, or
+/// The history columns of a completed record: its sortable reuse timestamp and size, or
 /// `None` when it does not join its key's history (no key, no verdict, or over the entry
 /// limit).
 pub(super) fn columns(
     execution: &Execution,
     bytes: usize,
 ) -> Result<Option<(crate::types::Timestamp, i64)>, Error> {
-    let (Some(_), Some(_), Some(completed_at)) = (
-        &execution.key,
-        execution.verdict(),
-        &execution.completed_at(),
-    ) else {
+    let (Some(_), Some(_), Some(reuse_at)) =
+        (&execution.key, execution.verdict(), execution.reuse_at())
+    else {
         return Ok(None);
     };
     if bytes > MAX_ENTRY_BYTES {
         return Ok(None);
     }
-    Ok(Some((*completed_at, bytes as i64)))
+    Ok(Some((reuse_at, bytes as i64)))
 }
 
 /// Mark a reused record as used now.

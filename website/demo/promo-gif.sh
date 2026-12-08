@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Render the README's promo GIF from the landing page's promo video:
+# Render a promo GIF from the web promo video:
 # 640 px wide, 25 fps, 64 colours, with a 3 px progress bar along the bottom edge.
 # The video's film grain is smoothed first; without that every frame differs and
 # the GIF grows about four times larger.

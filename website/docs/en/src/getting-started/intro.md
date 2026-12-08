@@ -13,7 +13,7 @@ Artifactize lets you declare how each part of a project is verified and reuses e
 
 1. **Declare checks first.** Declare each Artifact in the small `.artf` language under `.artifactize/`, with macros for what repeats, and specify who evaluates it (`runtime`, `agent`, or `human`) and which other Artifacts it reads.
 2. **Build and iterate.** Run `artifactize verify --all --wait` (or let your coding agent run it through the plugin). Each verification is recorded as a durable **Run**.
-3. **Reuse and sign off.** Unchanged work reuses earlier results locally, across teammates via the team review store, and in CI. Human sign-offs are requested only after an Artifact's machine checks pass.
+3. **Reuse and sign off.** Unchanged work reuses earlier results locally. Sign in with GitHub and use the [team review store](/docs/guides/team-and-ci.html) to share matching results with teammates and CI. Human sign-offs are requested only after an Artifact's machine checks pass.
 
 ## Where to go next
 

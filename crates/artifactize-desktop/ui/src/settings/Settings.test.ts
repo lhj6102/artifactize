@@ -1,7 +1,7 @@
 // Settings against a mocked command boundary: the Agents tab (the agents' CLI sign-ins, their
 // Chat readiness, Registry consent and models, the API providers' key sources without values, saved keys and
-// custom providers), the Remote store tab (the store's masked token, which leaves the screen's
-// state when submitted), the MCP tab (the built-in server per project, the person's servers with
+// custom providers), the Team store tab (the GitHub sign-in's code, the account's teams, the
+// team in use's members and its CI tokens, a new token shown once), the MCP tab (the built-in server per project, the person's servers with
 // write-only secrets), the Review tab (the sign-off idle grace the next Runs take) and the Usage
 // tab (what Chat and Agent evals cost, as the library sums them).
 import { renderHosted } from "../test-host";
@@ -22,33 +22,52 @@ import type {
   ChatMcpEdit,
   ChatMcpServer,
   Provider,
+  RemoteCiToken,
+  RemoteMember,
   RemoteStatus,
+  RemoteTeam,
+  Share,
   UsageReport,
 } from "../ipc/client";
 
-const STORE = "http://127.0.0.1:8417/";
-const TOKEN = "azt_secret-store-token";
+const STORE = "https://api.artifactize.dev";
+const CI_TOKEN = "azt_ci-secret-token";
 const KEY = "sk-secret-provider-key";
 const LOGIN_URL = "https://claude.example/oauth/authorize?code=true";
+const DEVICE = "https://github.com/login/device";
 
 /** The tests' clock: local noon of a fixed day, so a midnight never falls inside a test. */
 const NOON = new Date(2026, 10, 14, 12).getTime();
 
-const none: RemoteStatus = { state: "unconfigured" };
-const signedIn: RemoteStatus = {
-  state: "configured",
-  url: STORE,
-  share: "summary",
-  tokenSource: "file",
-  connection: { state: "signedIn", principal: "alice-laptop", scopes: ["read", "publish"] },
-  // The library reports the tally independently of the visible ledger window.
-  pushedToday: 5,
-  pushes: [
-    { at: NOON - 2 * 86400000, count: 9 },
-    { at: NOON - 3600000, count: 2 },
-    { at: NOON, count: 3 },
-  ],
-};
+const ALICE: RemoteMember = { id: "42", login: "alice", role: "owner" };
+const BOB: RemoteMember = { id: "7", login: "bob", role: "member" };
+const SHOP: RemoteTeam = { id: "t1", name: "shop", role: "owner" };
+
+/** The store's status as the library reports it, signed in as alice or signed out. */
+function storeStatus(signedIn: boolean, teams: RemoteTeam[], selected: RemoteTeam | null, share: Share = "summary", pushedToday = 5): RemoteStatus {
+  return {
+    state: "configured",
+    url: STORE,
+    share,
+    tokenSource: signedIn ? "file" : "none",
+    connection: signedIn
+      ? {
+        state: "signedIn", principal: "alice", scopes: ["read", "publish"],
+        identity: { kind: "user", user: { id: ALICE.id, login: ALICE.login }, teams },
+        selectedTeam: selected ? { id: selected.id, name: selected.name } : null,
+      }
+      : { state: "signedOut" },
+    // The library reports the tally independently of the visible ledger window.
+    pushedToday,
+    pushes: [
+      { at: NOON - 2 * 86400000, count: 9 },
+      { at: NOON - 3600000, count: 2 },
+      { at: NOON, count: 3 },
+    ],
+  };
+}
+const signedOut = storeStatus(false, [], null);
+const signedIn = storeStatus(true, [SHOP], SHOP);
 
 /** The built-in agents as the agent catalog lists them, a few of them. */
 const AGENTS: AgentInfo[] = [
@@ -168,7 +187,10 @@ function backend(
     readStatus?: (id: string, stored: AgentStatus) => AgentStatus | Promise<AgentStatus>;
     prompt?: () => Promise<NativeStart<AgentPrompt, AgentStatus>>;
     wait?: () => Promise<AgentStatus>;
-    login?: (token: string) => RemoteStatus | Error;
+    /** Signed in to the team store from the start, in these teams with these members. */
+    store?: { teams: RemoteTeam[]; members: Record<string, RemoteMember[]> };
+    /** GitHub confirms a sign-in when this settles. */
+    confirm?: () => Promise<void>;
     /** The Registry agent signs itself in over ACP, and is not signed in until it does. */
     acpSignIn?: boolean;
     usage?: UsageReport;
@@ -183,7 +205,19 @@ function backend(
   };
   let installed: ChatAgentCatalogEntry | null = null;
   let acpSignedIn = false;
-  let remote = none;
+  // The team store as the library keeps it for alice: her teams, the one in use, each team's
+  // members, the team in use's CI tokens and what was pushed today.
+  let storeSignedIn = !!options.store;
+  let teams: RemoteTeam[] = options.store?.teams ?? [];
+  let selected: string | null = teams[0]?.id ?? null;
+  const members: Record<string, RemoteMember[]> = { ...options.store?.members };
+  let tokens: RemoteCiToken[] = [];
+  let share: Share = "summary";
+  let pushedToday = 5;
+  const store = () => storeStatus(storeSignedIn, teams, teams.find((team) => team.id === selected) ?? null, share, pushedToday);
+  const refuse = (text: string) => {
+    throw { kind: "account", message: text };
+  };
   let grace = 120;
   const environment = new Set(["openai"]);
   const saved = new Set<string>();
@@ -313,19 +347,76 @@ function backend(
         if (payload.provider === "anthropic") return { kind: "failed", error: "The provider refused to list models." };
         return { kind: "models", models: [{ slug: "gpt-fake", displayName: "GPT Fake", efforts: [], defaultEffort: null }] };
       case "remote_status":
-        return remote;
-      case "remote_login": {
-        const result = options.login?.(payload.token as string) ?? signedIn;
-        if (result instanceof Error) throw { kind: "account", message: result.message };
-        remote = result;
-        return result;
-      }
-      case "remote_push":
-        if (!payload.dryRun && remote.state === "configured") remote = { ...remote, pushedToday: remote.pushedToday + 2, pushes: [...remote.pushes, { at: NOON, count: 2 }] };
-        return { pushed: 2, existing: 1, skipped: 0 };
+        return store();
+      case "remote_login_start":
+        share = payload.share as Share;
+        return { signIn: 1, userCode: "WDJB-MJHT", verificationUri: DEVICE, interval: 5, expiresIn: 900 };
+      case "remote_login_open":
+      case "remote_login_cancel":
+        return null;
+      case "remote_login_poll":
+        return (options.confirm?.() ?? Promise.resolve()).then(() => {
+          storeSignedIn = true;
+          return { kind: "signedIn", status: store() };
+        });
       case "remote_logout":
-        remote = none;
-        return none;
+        storeSignedIn = false;
+        return store();
+      case "remote_push":
+        if (!payload.dryRun) pushedToday += 2;
+        return { dryRun: payload.dryRun, pushed: 2, existing: 1, skipped: 0 };
+      case "remote_team_create": {
+        const team: RemoteTeam = { id: `t${teams.length + 2}`, name: payload.name as string, role: "owner" };
+        teams = [...teams, team];
+        members[team.id] = [ALICE];
+        selected = team.id;
+        return team;
+      }
+      case "remote_team_list":
+        return teams;
+      case "remote_team_use": {
+        const team = teams.find((one) => one.id === payload.nameOrId || one.name === payload.nameOrId) ?? refuse("No such team.");
+        selected = team.id;
+        return team;
+      }
+      case "remote_team_delete":
+        teams = teams.filter((team) => team.id !== payload.nameOrId);
+        selected = teams.length === 1 ? teams[0].id : null;
+        return null;
+      case "remote_team_invite":
+        return { code: "INV-SHOP-1", expiresAt: NOON + 7 * 86400000 };
+      case "remote_team_join": {
+        if (payload.code !== "INV-BLOG") refuse("This invite was already used or has expired.");
+        const team: RemoteTeam = { id: "t9", name: "blog", role: "member" };
+        teams = [...teams, team];
+        members[team.id] = [{ ...BOB, role: "owner" }, { ...ALICE, role: "member" }];
+        selected = team.id;
+        return team;
+      }
+      case "remote_team_members":
+        return members[selected ?? ""] ?? [];
+      case "remote_team_role": {
+        const list = members[selected ?? ""];
+        members[selected ?? ""] = list.map((member) => (member.login === payload.login ? { ...member, role: payload.role as RemoteMember["role"] } : member));
+        return members[selected ?? ""].find((member) => member.login === payload.login);
+      }
+      case "remote_team_remove":
+        members[selected ?? ""] = members[selected ?? ""].filter((member) => member.login !== payload.login);
+        return null;
+      case "remote_team_leave":
+        teams = teams.filter((team) => team.id !== selected);
+        selected = null;
+        return null;
+      case "remote_token_add": {
+        const scopes = payload.scopes as RemoteCiToken["scopes"];
+        tokens = [...tokens, { name: payload.name as string, scopes, createdAt: NOON, lastUsedAt: null }];
+        return { name: payload.name, scopes, token: CI_TOKEN };
+      }
+      case "remote_token_list":
+        return tokens;
+      case "remote_token_revoke":
+        tokens = tokens.filter((token) => token.name !== payload.name);
+        return null;
       case "usage_report":
         return options.usage ?? USAGE;
       case "chat_branches":
@@ -432,7 +523,7 @@ describe("Settings", () => {
     backend();
     renderHosted(Settings, { active: true });
     expect(screen.getByRole("tab", { name: "Agents" }).getAttribute("aria-selected")).toBe("true");
-    expect(screen.getAllByRole("tab").map((tab) => tab.textContent)).toEqual(["Agents", "MCP", "Usage", "Review", "Notifications", "Schedules", "Remote store"]);
+    expect(screen.getAllByRole("tab").map((tab) => tab.textContent)).toEqual(["Agents", "MCP", "Usage", "Review", "Notifications", "Schedules", "Team store"]);
     // Codex already signed in: Chat and Review are both ready.
     await waitFor(() => expect(rowText("Codex")).toBe("Connected Codex Chat Review"));
     expect(rowText("Claude")).toBe("Not connected Claude (Chat) (Review)");
@@ -445,9 +536,9 @@ describe("Settings", () => {
     expect(within(groups[0]).getAllByRole("button").at(-2)?.textContent).toBe("Add from Registry");
     expect(within(groups[0]).getAllByRole("button").at(-1)?.textContent).toBe("Custom agent");
     expect(within(groups[1]).getAllByRole("button").at(-1)?.textContent).toBe("Custom provider");
-    // No store: the fields that sign in to one, and nothing said about the normal state.
-    await fireEvent.click(screen.getByRole("tab", { name: "Remote store" }));
-    await screen.findByRole("button", { name: "Sign in to the store" });
+    // Signed out of the team store: the button that signs in, and nothing said about the normal state.
+    await fireEvent.click(screen.getByRole("tab", { name: "Team store" }));
+    await screen.findByRole("button", { name: "Sign in with GitHub" });
     expect(screen.queryByTestId("remote-status")).toBeNull();
   });
 
@@ -883,33 +974,29 @@ describe("Settings", () => {
     expect(new AppState().notices.on).toBe(false);
   });
 
-  it("masks the store token and drops it from the screen once submitted, refused or not", async () => {
-    let attempts = 0;
-    const calls = backend({ login: () => (++attempts === 1 ? new Error("Invalid or revoked token.") : signedIn) });
+  it("signs in with GitHub: the code and GitHub's page while it waits, then the account, team and share as facts, pushes and signs out", async () => {
+    let confirm = () => {};
+    const calls = backend({ confirm: () => new Promise<void>((done) => (confirm = done)), store: undefined });
     renderHosted(Settings, { active: true });
-    await fireEvent.click(await screen.findByRole("tab", { name: "Remote store" }));
-    const token = await screen.findByLabelText<HTMLInputElement>("Token");
-    expect(token.type).toBe("password");
-    expect(token.autocomplete).toBe("off");
-    await fireEvent.input(screen.getByLabelText("Store URL"), { target: { value: STORE } });
-    await fireEvent.input(token, { target: { value: TOKEN } });
-    await fireEvent.click(screen.getByRole("button", { name: "Sign in to the store" }));
-    expect(token.value).toBe("");
-    await screen.findByText("Invalid or revoked token.");
-    await waitFor(() => expect(screen.getByRole("region", { name: "Shared review store" }).getAttribute("aria-busy")).toBe("false"));
-    expect(document.body.innerHTML).not.toContain(TOKEN);
-
-    await fireEvent.input(token, { target: { value: TOKEN } });
-    await fireEvent.click(screen.getByLabelText("full"));
-    await fireEvent.click(screen.getByRole("button", { name: "Sign in to the store" }));
-    expect(token.value).toBe("");
-    // Signed in: the store's URL and share level as facts, its status, and no fields that sign in.
-    expect((await screen.findByTestId("remote-principal")).textContent).toBe("alice-laptop (scopes: read, publish)");
+    await fireEvent.click(await screen.findByRole("tab", { name: "Team store" }));
+    await fireEvent.click(await screen.findByLabelText("full"));
+    await fireEvent.click(screen.getByRole("button", { name: "Sign in with GitHub" }));
+    expect((await screen.findByTestId("remote-code")).textContent).toBe("WDJB-MJHT");
+    expect(screen.getByTestId("remote-link").textContent).toBe(DEVICE);
+    expect(screen.getByText("Waiting for GitHub…")).toBeTruthy();
+    expect(calls.find((call) => call.cmd === "remote_login_start")?.args).toEqual({ share: "full" });
+    await waitFor(() => expect(calls.some((call) => call.cmd === "remote_login_open")).toBe(true));
+    confirm();
+    // Signed in: the account, the team in use and the share level as facts, without the sign-in.
+    expect((await screen.findByTestId("remote-principal")).textContent).toBe("alice");
+    expect(screen.getByTestId("remote-team").textContent).toBe("None");
     expect(screen.getByTestId("remote-pushed").textContent).toBe("5 pushed today");
-    expect(screen.getByTestId("remote-status").textContent).toBe(STORE);
-    expect(screen.queryByLabelText("Token")).toBeNull();
-    expect(calls.filter((call) => call.cmd === "remote_login").at(-1)?.args).toEqual({ url: STORE, share: "full", token: TOKEN });
-    expect(document.body.innerHTML).not.toContain(TOKEN);
+    expect(screen.queryByRole("button", { name: "Sign in with GitHub" })).toBeNull();
+    // No team in use yet: nothing to push to.
+    expect((screen.getByRole("button", { name: "Push results" }) as HTMLButtonElement).disabled).toBe(true);
+    await fireEvent.input(screen.getByLabelText("Team name"), { target: { value: "shop" } });
+    await fireEvent.click(screen.getByRole("button", { name: "Create team" }));
+    await waitFor(() => expect(screen.getByTestId("remote-team").textContent).toBe("shop"));
 
     await fireEvent.click(screen.getByRole("button", { name: "Push (dry run)" }));
     await screen.findByText(/Would push 2/);
@@ -921,10 +1008,95 @@ describe("Settings", () => {
     await screen.findByTestId("remote-principal");
     expect(screen.getByTestId("remote-pushed").textContent).toBe("7 pushed today");
 
-    await fireEvent.click(screen.getByRole("button", { name: "Sign out of the store" }));
-    // Signed out: the fields and the button that sign in come back.
-    await screen.findByRole("button", { name: "Sign in to the store" });
+    await fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
+    // Signed out: the button that signs in comes back, the teams go.
+    await screen.findByRole("button", { name: "Sign in with GitHub" });
     expect(screen.queryByTestId("remote-principal")).toBeNull();
+    expect(screen.queryByRole("region", { name: "Teams" })).toBeNull();
+  });
+
+  it("cancels a sign-in GitHub has not confirmed, back to the button that signs in", async () => {
+    const calls = backend({ confirm: () => new Promise<void>(() => {}) });
+    renderHosted(Settings, { active: true });
+    await fireEvent.click(await screen.findByRole("tab", { name: "Team store" }));
+    await fireEvent.click(await screen.findByRole("button", { name: "Sign in with GitHub" }));
+    await screen.findByTestId("remote-code");
+    await fireEvent.click(screen.getByRole("button", { name: "Cancel sign-in" }));
+    await screen.findByRole("button", { name: "Sign in with GitHub" });
+    expect(calls.find((call) => call.cmd === "remote_login_cancel")?.args).toEqual({ signIn: 1 });
+    expect(screen.queryByTestId("remote-code")).toBeNull();
+  });
+
+  it("lists the account's teams, joins one by invite, and lets its owner invite, change roles, remove and delete", async () => {
+    const calls = backend({ store: { teams: [SHOP], members: { t1: [ALICE, BOB] } } });
+    renderHosted(Settings, { active: true });
+    await fireEvent.click(await screen.findByRole("tab", { name: "Team store" }));
+    const teams = await screen.findByRole("list", { name: "Teams" });
+    expect(within(teams).getByText("shop")).toBeTruthy();
+    expect(within(teams).getByText("In use")).toBeTruthy();
+    const members = await screen.findByRole("list", { name: "Members" });
+    await waitFor(() => expect(within(members).getAllByRole("listitem").map((row) => row.getAttribute("data-member"))).toEqual(["alice", "bob"]));
+    // alice is shop's only owner: she can neither leave nor stop being one.
+    expect(screen.getByTestId("last-owner")).toBeTruthy();
+    expect((screen.getByRole("button", { name: "Leave" }) as HTMLButtonElement).disabled).toBe(true);
+
+    await fireEvent.click(screen.getByRole("button", { name: "Invite" }));
+    expect((await screen.findByTestId("invite-code")).textContent).toBe("INV-SHOP-1");
+
+    await fireEvent.click(screen.getByRole("button", { name: "Make owner" }));
+    await waitFor(() => expect(screen.queryByTestId("last-owner")).toBeNull());
+    expect(calls.find((call) => call.cmd === "remote_team_role")?.args).toEqual({ login: "bob", role: "owner" });
+
+    await fireEvent.click(screen.getByRole("button", { name: "Remove…" }));
+    const dialog = await screen.findByRole("dialog", { name: "Remove member" });
+    await fireEvent.click(within(dialog).getByLabelText(/Also delete the results they published/));
+    await fireEvent.click(within(dialog).getByRole("button", { name: "Remove" }));
+    await waitFor(() => expect(within(screen.getByRole("list", { name: "Members" })).getAllByRole("listitem")).toHaveLength(1));
+    expect(calls.find((call) => call.cmd === "remote_team_remove")?.args).toEqual({ login: "bob", purge: true });
+
+    // A refused code says why; an accepted one joins and uses that team, as a member.
+    await fireEvent.input(screen.getByLabelText("Invite code"), { target: { value: "INV-OLD" } });
+    await fireEvent.click(screen.getByRole("button", { name: "Join team" }));
+    await screen.findByText("This invite was already used or has expired.");
+    await fireEvent.input(screen.getByLabelText("Invite code"), { target: { value: "INV-BLOG" } });
+    await fireEvent.click(screen.getByRole("button", { name: "Join team" }));
+    await waitFor(() => expect(screen.getByTestId("remote-team").textContent).toBe("blog"));
+    await screen.findByRole("heading", { name: "Members of blog" });
+    expect(screen.queryByRole("button", { name: "Invite" })).toBeNull();
+    expect(screen.queryByRole("region", { name: "CI tokens" })).toBeNull();
+    expect((screen.getByRole("button", { name: "Leave" }) as HTMLButtonElement).disabled).toBe(false);
+
+    await fireEvent.click(within(screen.getByRole("list", { name: "Teams" })).getByRole("button", { name: "Use" }));
+    await waitFor(() => expect(screen.getByTestId("remote-team").textContent).toBe("shop"));
+    await fireEvent.click(await screen.findByRole("button", { name: "Delete team…" }));
+    const confirm = await screen.findByRole("dialog", { name: "Delete team" });
+    expect(within(confirm).getByText("shop")).toBeTruthy();
+    await fireEvent.click(within(confirm).getByRole("button", { name: "Delete team" }));
+    await waitFor(() => expect(calls.find((call) => call.cmd === "remote_team_delete")?.args).toEqual({ nameOrId: "t1" }));
+    // blog is the only team left: used without choosing.
+    await waitFor(() => expect(screen.getByTestId("remote-team").textContent).toBe("blog"));
+  });
+
+  it("lets the team's owner add a CI token, shown once until dismissed, and revoke it", async () => {
+    const calls = backend({ store: { teams: [SHOP], members: { t1: [ALICE] } } });
+    renderHosted(Settings, { active: true });
+    await fireEvent.click(await screen.findByRole("tab", { name: "Team store" }));
+    await screen.findByText("No CI tokens.");
+    await fireEvent.input(screen.getByLabelText("Token name"), { target: { value: "ci" } });
+    await fireEvent.click(screen.getByLabelText(/may publish/));
+    await fireEvent.click(screen.getByRole("button", { name: "Add token" }));
+    expect((await screen.findByTestId("issued-token")).textContent).toBe(CI_TOKEN);
+    expect(calls.find((call) => call.cmd === "remote_token_add")?.args).toEqual({ name: "ci", scopes: ["read", "publish"] });
+    const tokens = await screen.findByRole("list", { name: "CI tokens" });
+    expect(within(tokens).getByText("look up and publish")).toBeTruthy();
+    await fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    expect(document.body.innerHTML).not.toContain(CI_TOKEN);
+
+    await fireEvent.click(within(tokens).getByRole("button", { name: "Revoke…" }));
+    const dialog = await screen.findByRole("dialog", { name: "Revoke CI token" });
+    await fireEvent.click(within(dialog).getByRole("button", { name: "Revoke" }));
+    await screen.findByText("No CI tokens.");
+    expect(calls.find((call) => call.cmd === "remote_token_revoke")?.args).toEqual({ name: "ci", purge: false });
   });
 
   it("never lets a slower status check show the store signed in after signing out", async () => {
@@ -941,21 +1113,21 @@ describe("Settings", () => {
         case "remote_status":
           return slow ? new Promise((done) => (answer = done)) : signedIn;
         case "remote_logout":
-          return none;
+          return signedOut;
         default:
           return null;
       }
     });
     renderHosted(Settings, { active: true });
-    await fireEvent.click(await screen.findByRole("tab", { name: "Remote store" }));
+    await fireEvent.click(await screen.findByRole("tab", { name: "Team store" }));
     await screen.findByTestId("remote-principal");
     slow = true;
-    const store = screen.getByRole("region", { name: "Shared review store" });
+    const store = screen.getByRole("region", { name: "Team store" });
     await waitFor(() => expect(store.getAttribute("aria-busy")).toBe("false"));
     await fireEvent.click(screen.getByRole("button", { name: "Check status" }));
     await waitFor(() => expect(store.getAttribute("aria-busy")).toBe("true"));
-    await fireEvent.click(screen.getByRole("button", { name: "Sign out of the store" }));
-    await screen.findByRole("button", { name: "Sign in to the store" });
+    await fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
+    await screen.findByRole("button", { name: "Sign in with GitHub" });
     // Signing out finished, but the older check still owns an outstanding UI operation.
     expect(store.getAttribute("aria-busy")).toBe("true");
     answer(signedIn);
@@ -963,7 +1135,7 @@ describe("Settings", () => {
     // accepted or discarded the answer. Observe that boundary without replacing call().
     await waitFor(() => expect(store.getAttribute("aria-busy")).toBe("false"));
     expect(screen.queryByTestId("remote-principal")).toBeNull();
-    expect(screen.getByRole("button", { name: "Sign in to the store" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Sign in with GitHub" })).toBeTruthy();
   });
 
   it("keeps cached agent status and probe visible (SWR) when Settings reopens", async () => {

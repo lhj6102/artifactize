@@ -1,189 +1,121 @@
-#[path = "support/run.rs"]
-mod owned_run;
-use owned_run::Watcher;
+//! CLI seams for device sign-in, team settings, and management requests.
 
 use std::{
     fs,
-    io::Write,
     path::Path,
-    process::{Command, Stdio},
-    time::Duration,
+    process::Command,
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 use serde_json::{Value, json};
 
 #[path = "../../artifactize-core/tests/support/mod.rs"]
 mod support;
+use support::runs::RecordOutput;
+use support::{Reply, Request};
 
-fn test_token() -> String {
-    let mut bytes = [0u8; 16];
-    getrandom::fill(&mut bytes).unwrap();
-    let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-    format!("azt_test{hex}")
+#[path = "support/team_store.rs"]
+mod team_store;
+use team_store::{
+    CI_READ, DEVICE_CODE, OTHER_TEAM, SESSION, Store, TEAM, USER_CODE, VERIFY_URI, cli, no_content,
+    save_session, session_file, team,
+};
+
+fn run(command: &mut Command, args: &[&str], code: i32) -> Value {
+    run_with_secrets(command, args, code, &[SESSION, DEVICE_CODE, CI_READ])
 }
 
-fn artifactize(state: &Path) -> Command {
-    let mut command = Command::new(support::os::cli());
+fn run_with_secrets(command: &mut Command, args: &[&str], code: i32, secrets: &[&str]) -> Value {
+    let output = command.args(args).arg("--json").record_output().unwrap();
+    let (stdout, stderr) = team_store::output(output, code, secrets);
+    serde_json::from_str(&stdout)
+        .unwrap_or_else(|error| panic!("{args:?}: {error}\n{stdout}{stderr}"))
+}
+
+fn connect(state: &Path, store: &Store) -> Command {
+    let mut command = cli(state);
+    command.env("ARTIFACTIZE_REMOTE", &store.http.url);
     command
-        .arg("--state-dir")
-        .arg(state)
-        .env_remove("ARTIFACTIZE_REMOTE")
-        .env_remove("ARTIFACTIZE_REMOTE_TOKEN")
-        .env_remove("ARTIFACTIZE_REMOTE_SHARE");
-    command
 }
 
-/// Run with `--json`; the output never contains `secret`.
-fn run(command: &mut Command, stdin: &str, secret: &str, code: i32) -> Value {
-    command.arg("--json").stdin(Stdio::piped());
-    let child = support::os::start(command);
-    let mut child = Watcher::new(child);
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(stdin.as_bytes())
-        .unwrap();
-    let output = child.wait_with_output().unwrap();
-    let (stdout, stderr) = (
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr),
-    );
-    assert_eq!(output.status.code(), Some(code), "{stdout}{stderr}");
-    assert!(!stdout.contains(secret) && !stderr.contains(secret));
-    // Nor a piece of it: the random part after `azt_test`, and its end.
-    if secret.len() >= 24 {
-        for piece in [&secret[8..20], &secret[secret.len() - 12..]] {
-            assert!(
-                !stdout.contains(piece) && !stderr.contains(piece),
-                "{stdout}{stderr}"
-            );
-        }
-    }
-    serde_json::from_slice(&output.stdout).unwrap()
-}
-
-struct Whoami {
-    url: String,
-    _provider: support::FakeProvider,
-}
-
-impl Whoami {
-    fn start(token: &str) -> Self {
-        let expected = format!("Bearer {token}");
-        let provider = support::FakeProvider::start(move |request| {
-            assert_eq!(request.method, "GET");
-            assert_eq!(request.path, "/v1/whoami");
-            if request.headers.get("authorization") == Some(&expected) {
-                support::Reply::Json(
-                    200,
-                    json!({"principal":"alice-laptop","scopes":["read","publish"]}),
-                )
-            } else {
-                support::Reply::Json(401, json!({"error":"Invalid or revoked token."}))
-            }
-        });
-        Self {
-            url: format!("{}/", provider.url),
-            _provider: provider,
-        }
-    }
+fn settings(state: &Path) -> Value {
+    serde_json::from_slice(&fs::read(state.join("remote.json")).unwrap()).unwrap()
 }
 
 #[test]
-fn login_status_overrides_and_logout_against_a_test_server() {
+fn device_login_saves_a_private_session_and_logout_revokes_it() {
     let root = support::os::tempdir();
     let state = root.path().join("state");
-    let token = test_token();
-    let server = Whoami::start(&token);
+    let empty_path = root.path().join("empty-path");
+    fs::create_dir(&empty_path).unwrap();
+    let initial_poll = AtomicBool::new(true);
+    let store = Store::with_routes(vec![team(TEAM, "Aurora", "owner")], move |call| {
+        if call.path == "/v1/auth/device/token" && initial_poll.swap(false, Ordering::Relaxed) {
+            assert_eq!(call.method, "POST");
+            assert!(!call.headers.contains_key("authorization"));
+            assert_eq!(call.body, json!({"deviceCode":DEVICE_CODE}));
+            return Some(Reply::Json(
+                428,
+                json!({"error":"Waiting for approval.","pending":true,"interval":0}),
+            ));
+        }
+        None
+    });
 
-    let refused = run(
-        artifactize(&state).args(["remote", "login", "http://reviews.example/"]),
-        &token,
-        &token,
-        2,
-    );
-    assert!(refused["error"].as_str().unwrap().contains("https://"));
-    let rejected_token = test_token();
-    let rejected = run(
-        artifactize(&state).args(["remote", "login", &server.url]),
-        &format!("{rejected_token}\n"),
-        &rejected_token,
-        2,
-    );
-    assert!(rejected["error"].as_str().unwrap().contains("rejected"));
-    assert!(!state.join("remote.json").exists());
+    let status = run(&mut connect(&state, &store), &["remote", "status"], 1);
+    assert_eq!(status["configured"], true);
+    assert_eq!(status["reachable"], false);
+    assert_eq!(status["tokenSource"], "none");
+    assert!(status["identity"].is_null());
+    assert!(store.http.requests().is_empty());
+    let default = run(&mut cli(&state), &["remote", "status"], 1);
+    assert_eq!(default["url"], "https://api.artifactize.dev/");
 
+    // No desktop opener on PATH, and the test URI cannot reach a real sign-in page.
+    // The CLI must still print the instructions and complete the device exchange.
+    let output = connect(&state, &store)
+        .env("PATH", support::os::isolated_path(&empty_path))
+        .args(["remote", "login", "--share", "full", "--json"])
+        .record_output()
+        .unwrap();
+    let (stdout, stderr) = team_store::output(output, 0, &[SESSION, DEVICE_CODE]);
     assert_eq!(
-        run(
-            artifactize(&state).args(["remote", "login", &server.url]),
-            &format!("{token}\n"),
-            &token,
-            0
-        ),
-        json!({
-            "url":server.url,
-            "share":"summary",
-            "principal":"alice-laptop",
-            "scopes":["read","publish"],
-        })
+        serde_json::from_str::<Value>(&stdout).unwrap(),
+        team_store::user()
     );
-    let saved = state.join("auth/remote-token.json");
-    assert!(support::os::private_file(&saved));
+    assert!(stderr.contains(USER_CODE), "{stderr}");
+    assert!(stderr.contains(VERIFY_URI), "{stderr}");
+    let calls = store.http.requests();
+    assert_eq!(calls.len(), 3, "one start and two polls");
     assert_eq!(
-        serde_json::from_slice::<Value>(&fs::read(state.join("remote.json")).unwrap()).unwrap(),
-        json!({"url":server.url,"share":"summary"})
+        (calls[0].method.as_str(), calls[0].path.as_str()),
+        ("POST", "/v1/auth/device")
+    );
+    assert!(
+        calls
+            .iter()
+            .all(|call| !call.headers.contains_key("authorization"))
+    );
+    assert_eq!(calls[1].path, "/v1/auth/device/token");
+    assert_eq!(calls[2].path, "/v1/auth/device/token");
+    assert!(support::os::private_file(&session_file(&state)));
+    assert_eq!(settings(&state), json!({"share":"full"}));
+    assert_eq!(
+        run(&mut connect(&state, &store), &["remote", "status"], 0),
+        json!({"configured":true,"url":format!("{}/", store.http.url),"share":"full",
+               "tokenSource":"file","reachable":true,"principal":"alice",
+               "scopes":["read","publish"],"error":null,
+               "identity":{"kind":"user","user":team_store::user(),"teams":[team(TEAM,"Aurora","owner")]},
+               "selectedTeam":{"id":TEAM,"name":"Aurora"}})
     );
 
-    assert_eq!(
-        run(
-            artifactize(&state).args(["remote", "status"]),
-            "",
-            &token,
-            0
-        ),
-        json!({"configured":true,"url":server.url,"share":"summary","tokenSource":"file",
-            "reachable":true,"principal":"alice-laptop","scopes":["read","publish"],"error":null})
-    );
-    let other = test_token();
-    let overridden = run(
-        artifactize(&state)
-            .args(["remote", "status"])
-            .env("ARTIFACTIZE_REMOTE_TOKEN", &other)
-            .env("ARTIFACTIZE_REMOTE_SHARE", "full"),
-        "",
-        &other,
-        1,
-    );
-    assert_eq!(
-        (
-            &overridden["tokenSource"],
-            &overridden["share"],
-            &overridden["reachable"],
-            &overridden["principal"]
-        ),
-        (&json!("env"), &json!("full"), &json!(true), &Value::Null)
-    );
-    assert!(overridden["error"].as_str().unwrap().contains("rejected"));
-    assert_eq!(
-        run(
-            artifactize(&state)
-                .args(["remote", "status"])
-                .env("ARTIFACTIZE_REMOTE", "off"),
-            "",
-            &token,
-            1
-        ),
-        json!({"configured":false})
-    );
-    let disconnected = support::FakeProvider::start(|_| support::Reply::Disconnect);
-    let closed_url = format!("{}/", disconnected.url);
+    let other_listener = support::os::tcp::nonblocking_loopback_listener();
     let elsewhere = run(
-        artifactize(&state)
-            .args(["remote", "status"])
-            .env("ARTIFACTIZE_REMOTE", &closed_url),
-        "",
-        &token,
+        cli(&state).env(
+            "ARTIFACTIZE_REMOTE",
+            format!("http://{}/", other_listener.local_addr().unwrap()),
+        ),
+        &["remote", "status"],
         2,
     );
     assert!(
@@ -192,33 +124,279 @@ fn login_status_overrides_and_logout_against_a_test_server() {
             .unwrap()
             .contains("another store")
     );
-    let unreachable = run(
-        artifactize(&state)
-            .args(["remote", "status"])
-            .env("ARTIFACTIZE_REMOTE", &closed_url)
-            .env("ARTIFACTIZE_REMOTE_TOKEN", &token),
-        "",
-        &token,
-        1,
-    );
-    assert_eq!(unreachable["reachable"], false);
-    assert!(
-        unreachable["error"]
-            .as_str()
-            .unwrap()
-            .contains("unreachable")
+    assert_eq!(
+        other_listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
     );
 
+    // Logout revokes the saved user session even with a CI token in the environment.
     assert_eq!(
         run(
-            artifactize(&state).args(["remote", "logout"]),
-            "",
-            &token,
+            connect(&state, &store).env("ARTIFACTIZE_REMOTE_TOKEN", CI_READ),
+            &["remote", "logout"],
             0
         ),
         json!({"signedIn":false})
     );
-    assert!(!saved.exists() && !state.join("remote.json").exists());
+    assert!(!session_file(&state).exists());
+    let calls = store.http.requests();
+    let revoke = calls.last().unwrap();
+    assert_eq!(
+        (revoke.method.as_str(), revoke.path.as_str()),
+        ("DELETE", "/v1/auth/session")
+    );
+    assert_eq!(revoke.headers["authorization"], format!("Bearer {SESSION}"));
+    let status = run(&mut connect(&state, &store), &["remote", "status"], 1);
+    assert_eq!(status["tokenSource"], "none");
+    assert_eq!(store.http.requests().len(), calls.len());
+}
+
+#[test]
+fn teams_auto_select_only_when_unambiguous_and_ci_ignores_local_selection() {
+    let root = support::os::tempdir();
+    let state = root.path();
+    let first = team(TEAM, "Aurora", "owner");
+    let second = team(OTHER_TEAM, "Aurora", "member");
+    let store = Store::with_routes(vec![], |_| None);
+    save_session(state, &store.http.url);
+    let status = || run(&mut connect(state, &store), &["remote", "status"], 0);
+    assert!(status()["selectedTeam"].is_null());
+    store.set_teams(vec![first.clone()]);
+    assert_eq!(status()["selectedTeam"]["id"], TEAM);
+    assert!(
+        !state.join("remote.json").exists(),
+        "automatic selection is not an explicit preference"
+    );
+
+    store.set_teams(vec![first.clone(), second.clone()]);
+    assert!(status()["selectedTeam"].is_null());
+    assert_eq!(
+        run(&mut connect(state, &store), &["remote", "team", "list"], 0),
+        json!([first, second])
+    );
+    let ambiguous = run(
+        &mut connect(state, &store),
+        &["remote", "team", "use", "Aurora"],
+        2,
+    );
+    assert!(ambiguous["error"].as_str().unwrap().contains("team ID"));
+    assert!(status()["selectedTeam"].is_null());
+
+    let unique = team(OTHER_TEAM, "Borealis", "member");
+    store.set_teams(vec![team(TEAM, "Aurora", "owner"), unique.clone()]);
+    assert_eq!(
+        run(
+            &mut connect(state, &store),
+            &["remote", "team", "use", "Borealis"],
+            0
+        ),
+        unique
+    );
+    assert_eq!(status()["selectedTeam"]["id"], OTHER_TEAM);
+    assert_eq!(
+        run(
+            &mut connect(state, &store),
+            &["remote", "team", "use", TEAM],
+            0
+        )["id"],
+        TEAM
+    );
+    // Store a different team from the CI token's team.
+    run(
+        &mut connect(state, &store),
+        &["remote", "team", "use", OTHER_TEAM],
+        0,
+    );
+    assert_eq!(
+        settings(state),
+        json!({"teamId":OTHER_TEAM,"share":"summary"})
+    );
+
+    let ci = run(
+        connect(state, &store)
+            .env("ARTIFACTIZE_REMOTE_TOKEN", CI_READ)
+            .env("ARTIFACTIZE_REMOTE_SHARE", "full"),
+        &["remote", "status"],
+        0,
+    );
+    assert_eq!(ci["selectedTeam"], json!({"id":TEAM,"name":"Aurora"}));
+    assert_eq!(ci["identity"]["kind"], "ci");
+    assert_eq!(ci["principal"], "read-ci");
+    assert_eq!(ci["scopes"], json!(["read"]));
+    assert_eq!(ci["tokenSource"], "env");
+    assert_eq!(ci["share"], "full");
+    assert_eq!(status()["selectedTeam"]["id"], OTHER_TEAM);
+    let wrong_kind = run(
+        connect(state, &store).env("ARTIFACTIZE_REMOTE_TOKEN", SESSION),
+        &["remote", "status"],
+        1,
+    );
+    assert!(
+        wrong_kind["error"]
+            .as_str()
+            .unwrap()
+            .contains("must be a team CI token")
+    );
+
+    // Explicit opt-out bypasses even unreadable/malformed remote settings.
+    fs::write(state.join("remote.json"), b"{").unwrap();
+    let before = store.http.requests().len();
+    assert_eq!(
+        run(
+            cli(state).env("ARTIFACTIZE_REMOTE", "off"),
+            &["remote", "status"],
+            1
+        ),
+        json!({"configured":false})
+    );
+    assert_eq!(store.http.requests().len(), before);
+}
+
+#[test]
+fn team_commands_use_ids_on_the_wire_and_update_local_selection() {
+    const INVITE: &str = "invite-fixture";
+    const JOIN_CODE: &str = "join-fixture";
+    const EXPIRES: &str = "2026-01-08T00:00:00Z";
+    let root = support::os::tempdir();
+    let owner = team(TEAM, "Aurora", "owner");
+    let joined = team(OTHER_TEAM, "Borealis", "member");
+    let store = Store::with_routes(vec![], {
+        let owner = owner.clone();
+        let joined = joined.clone();
+        move |call| {
+            let reply = match (call.method.as_str(), call.path.as_str()) {
+                ("POST", "/v1/teams") => {
+                    assert_eq!(call.body, json!({"name":"Aurora"}));
+                    Reply::Json(201, owner.clone())
+                }
+                ("DELETE", "/v1/teams/team-aurora") => no_content(),
+                ("POST", "/v1/teams/team-aurora/invites") => {
+                    Reply::Json(201, json!({"code":INVITE,"expiresAt":EXPIRES}))
+                }
+                ("POST", "/v1/invites/join-fixture/accept") => Reply::Json(200, joined.clone()),
+                ("GET", "/v1/teams/team-aurora/members") => Reply::Json(
+                    200,
+                    json!([
+                        team_store::member("owner"), {"id":77,"login":"bob","role":"member"}
+                    ]),
+                ),
+                ("PATCH", "/v1/teams/team-aurora/members/77") => {
+                    assert_eq!(call.body, json!({"role":"owner"}));
+                    Reply::Json(200, json!({"id":77,"login":"bob","role":"owner"}))
+                }
+                (
+                    "DELETE",
+                    "/v1/teams/team-aurora/members/77?purge=1"
+                    | "/v1/teams/team-borealis/members/42",
+                ) => no_content(),
+                _ => return None,
+            };
+            assert_eq!(call.headers["authorization"], format!("Bearer {SESSION}"));
+            Some(reply)
+        }
+    });
+    let state = root.path();
+    save_session(state, &store.http.url);
+    let manage = |args: &[&str]| {
+        run(
+            &mut connect(state, &store),
+            &[&["remote", "team"][..], args].concat(),
+            0,
+        )
+    };
+
+    assert_eq!(manage(&["create", "Aurora"]), owner);
+    assert_eq!(settings(state)["teamId"], TEAM);
+    store.set_teams(vec![owner.clone()]);
+    assert_eq!(manage(&["invite"])["code"], INVITE);
+    let members = manage(&["members"]);
+    assert_eq!(members[1]["login"], "bob");
+    assert_eq!(manage(&["role", "bob", "owner"])["role"], "owner");
+    manage(&["remove", "bob", "--purge"]);
+    assert_eq!(settings(state)["teamId"], TEAM);
+
+    assert_eq!(manage(&["join", JOIN_CODE]), joined);
+    assert_eq!(settings(state)["teamId"], OTHER_TEAM);
+    store.set_teams(vec![owner.clone(), joined]);
+    manage(&["leave"]);
+    assert!(settings(state)["teamId"].is_null());
+    store.set_teams(vec![owner]);
+
+    // Deleting the selected team clears the preference.
+    manage(&["use", TEAM]);
+    manage(&["delete", "Aurora"]);
+    assert!(settings(state)["teamId"].is_null());
+}
+
+#[test]
+fn ci_token_commands_show_the_new_secret_once_and_send_the_purge_flag() {
+    const SECRET: &str = "azt_once_2efd5dbbb28d";
+    const CREATED: &str = "2026-01-01T00:00:00Z";
+    let root = support::os::tempdir();
+    let state = root.path();
+    let store = Store::with_routes(vec![team(TEAM, "Aurora", "owner")], move |call| {
+        let response = match (call.method.as_str(), call.path.as_str()) {
+            ("POST", "/v1/teams/team-aurora/tokens") => {
+                assert_eq!(
+                    call.body,
+                    json!({"name":"build","scopes":["read","publish"]})
+                );
+                Reply::Json(
+                    201,
+                    json!({"name":"build","scopes":["read","publish"],"token":SECRET}),
+                )
+            }
+            ("GET", "/v1/teams/team-aurora/tokens") => Reply::Json(
+                200,
+                json!([
+                    {"name":"build","scopes":["read","publish"],"createdAt":CREATED,"lastUsedAt":null}
+                ]),
+            ),
+            ("DELETE", "/v1/teams/team-aurora/tokens/build?purge=1") => no_content(),
+            _ => return None,
+        };
+        assert_eq!(call.headers["authorization"], format!("Bearer {SESSION}"));
+        Some(response)
+    });
+    save_session(state, &store.http.url);
+    let issued = run(
+        &mut connect(state, &store),
+        &[
+            "remote",
+            "token",
+            "add",
+            "build",
+            "--scopes",
+            "read,publish",
+        ],
+        0,
+    );
+    assert_eq!(
+        issued,
+        json!({"name":"build","scopes":["read","publish"],"token":SECRET})
+    );
+    let listed = run_with_secrets(
+        &mut connect(state, &store),
+        &["remote", "token", "list"],
+        0,
+        &[SECRET, SESSION],
+    );
+    assert_eq!(listed[0]["name"], "build");
+    assert_eq!(listed[0]["scopes"], json!(["read", "publish"]));
+    assert!(listed[0]["lastUsedAt"].is_null());
+    run_with_secrets(
+        &mut connect(state, &store),
+        &["remote", "token", "revoke", "build", "--purge"],
+        0,
+        &[SECRET, SESSION],
+    );
+
+    let refused = run(
+        connect(state, &store).env("ARTIFACTIZE_REMOTE_TOKEN", CI_READ),
+        &["remote", "token", "list"],
+        2,
+    );
+    assert!(refused["error"].as_str().unwrap().contains("user session"));
 }
 
 #[test]
@@ -226,20 +404,18 @@ fn doctor_checks_remote_configuration_without_opening_a_socket() {
     let root = support::os::tempdir();
     let state = root.path().join("state");
     let bin = root.path().join("bin");
-    support::os::create_private_dir_all(&state.join("auth"));
     fs::create_dir(&bin).unwrap();
     let listener = support::os::tcp::nonblocking_loopback_listener();
     let url = format!("http://{}/", listener.local_addr().unwrap());
-    let token = test_token();
-    let doctor = |code| {
+    let doctor = |url: &str, code| {
         let report = run(
-            artifactize(&state)
-                .arg("doctor")
+            cli(&state)
+                .env("ARTIFACTIZE_REMOTE", url)
+                .env("ARTIFACTIZE_NO_UPDATE_CHECK", "1")
                 .env("PATH", support::os::isolated_path(&bin))
                 .env_remove("OPENAI_API_KEY")
                 .env_remove("ANTHROPIC_API_KEY"),
-            "",
-            &token,
+            &["doctor"],
             code,
         );
         report["checks"]
@@ -250,18 +426,15 @@ fn doctor_checks_remote_configuration_without_opening_a_socket() {
             .unwrap()
             .clone()
     };
-    assert_eq!(doctor(0)["status"], "PASS");
-
-    fs::write(state.join("remote.json"), json!({"url":url}).to_string()).unwrap();
-    let missing = doctor(0);
-    assert_eq!(missing["status"], "WARN");
+    assert_eq!(doctor("off", 0)["status"], "PASS");
+    let missing = doctor(&url, 0);
+    assert_eq!(missing["status"], "PASS");
     assert_eq!(missing["details"]["tokenSource"], "none");
 
-    let saved = state.join("auth/remote-token.json");
-    let contents = json!({"url":url,"token":token}).to_string();
-    support::os::write_private_file(&saved, &contents);
+    save_session(&state, &url);
+    let saved = session_file(&state);
     support::os::grant_everyone_read(&saved);
-    let unsafe_file = doctor(1);
+    let unsafe_file = doctor(&url, 1);
     assert_eq!(unsafe_file["status"], "FAIL");
     assert!(
         unsafe_file["message"]
@@ -271,8 +444,8 @@ fn doctor_checks_remote_configuration_without_opening_a_socket() {
     );
     // Owner-only again: mode 0600, or on Windows a new file with the folder's DACL.
     fs::remove_file(&saved).unwrap();
-    support::os::write_private_file(&saved, &contents);
-    let ready = doctor(0);
+    save_session(&state, &url);
+    let ready = doctor(&url, 0);
     assert_eq!(
         (&ready["status"], &ready["details"]["tokenSource"]),
         (&json!("PASS"), &json!("file"))
@@ -281,156 +454,46 @@ fn doctor_checks_remote_configuration_without_opening_a_socket() {
         listener.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock
     );
-
-    fs::write(
-        state.join("remote.json"),
-        json!({"url":"http://reviews.example/"}).to_string(),
-    )
-    .unwrap();
-    assert!(doctor(1)["message"].as_str().unwrap().contains("https://"));
-}
-
-#[test]
-fn login_on_a_terminal_does_not_echo_the_token() {
-    let root = support::os::tempdir();
-    let token = test_token();
-    let server = Whoami::start(&token);
-    let state = root.path().join("state");
-    let (mut terminal, receiver) = support::os::PseudoTerminal::start(
-        support::os::cli().as_path(),
-        &[
-            "--state-dir",
-            state.to_str().unwrap(),
-            "remote",
-            "login",
-            &server.url,
-        ],
-        &[
-            "ARTIFACTIZE_REMOTE",
-            "ARTIFACTIZE_REMOTE_TOKEN",
-            "ARTIFACTIZE_REMOTE_SHARE",
-        ],
-        100,
-        30,
-    );
-    let wait = support::os::patience(Duration::from_secs(10));
-    let mut output = Vec::new();
-    while !support::os::output_lines_of(&output).contains("Paste the remote token") {
-        output.extend(
-            receiver
-                .recv_timeout(wait)
-                .expect("login did not ask for the token"),
-        );
-    }
-    // A terminal's Enter key sends a carriage return.
-    terminal.type_text(format!("{token}\r").as_bytes());
-    assert!(terminal.finish_and_drain(receiver, &mut output));
-    let output = support::os::output_lines_of(&output);
-    assert!(!output.contains(&token));
-    assert!(output.contains("as alice-laptop"), "{output}");
-}
-
-// Git Bash's mintty hands a program a pipe named like a pty: a terminal to `is_terminal`, but
-// no console whose echo can be turned off. Login then reads the token visibly and says so.
-#[cfg(windows)]
-#[test]
-fn login_on_a_mintty_pipe_reads_the_token_visibly_with_a_warning() {
-    let root = support::os::tempdir();
-    let token = test_token();
-    let server = Whoami::start(&token);
-    let (mut writer, reader) = support::os::mintty_pipe();
     assert!(
-        support::os::is_terminal(&reader),
-        "the pipe passes for a mintty terminal"
+        doctor("http://example.test/", 1)["message"]
+            .as_str()
+            .unwrap()
+            .contains("https://")
     );
-    let child = support::os::start(
-        artifactize(&root.path().join("state"))
-            .args(["remote", "login", &server.url])
-            .stdin(reader),
-    );
-    let child = Watcher::new(child);
-    // The pipe stays open meanwhile: a pty whose master closed is no longer a terminal.
-    writer.write_all(format!("{token}\n").as_bytes()).unwrap();
-    let output = child.wait_with_output().unwrap();
-    drop(writer);
-    let (stdout, stderr) = (
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr),
-    );
-    assert!(output.status.success(), "{stdout}{stderr}");
-    assert!(stderr.contains("cannot hide input"), "{stdout}{stderr}");
-    assert!(stderr.contains("Paste the remote token"), "{stderr}");
-    assert!(stdout.contains("as alice-laptop"), "{stdout}");
-    assert!(!stdout.contains(&token) && !stderr.contains(&token));
-}
-
-/// How a store or proxy may echo the Authorization header it was sent.
-#[derive(Clone, Copy)]
-enum Echo {
-    Whole,
-    /// Split by a newline: dropping control characters would rejoin it.
-    Split,
-    /// Where the 300-character clip falls inside it.
-    AtTheClip,
-}
-
-/// A store that answers whoami with a client error echoing the Authorization header.
-fn echoing(echo: Echo) -> support::FakeProvider {
-    support::FakeProvider::start(move |request| {
-        let header = request
-            .headers
-            .get("authorization")
-            .cloned()
-            .unwrap_or_default();
-        let error = match echo {
-            Echo::Whole => format!("Bad request; Authorization: {header}"),
-            Echo::Split => {
-                let (head, tail) = header.split_at("Bearer ".len() + 12);
-                format!("Bad request; Authorization: {head}\n{tail}")
-            }
-            Echo::AtTheClip => format!("{}{header}", "x".repeat(290)),
-        };
-        support::Reply::Json(400, json!({ "error": error }))
-    })
 }
 
 #[test]
-fn a_store_that_echoes_the_token_never_gets_it_printed() {
-    let withheld =
-        "The remote store answered HTTP 400: [withheld: it contained part of the credential sent]";
-    for echo in [Echo::Whole, Echo::Split, Echo::AtTheClip] {
-        let root = support::os::tempdir();
-        let state = root.path().join("state");
-        let token = test_token();
-        let server = echoing(echo);
-        let url = format!("{}/", server.url);
-        // run() checks that no output holds the token or a piece of it.
-        let check =
-            |command: &mut Command, stdin: &str, code: i32| run(command, stdin, &token, code);
-        let refused = check(
-            artifactize(&state).args(["remote", "login", &url]),
-            &format!("{token}\n"),
-            2,
+fn server_diagnostics_do_not_echo_the_credential() {
+    const TOKEN: &str = "azt_echo_472701b5a78157388920";
+    let root = support::os::tempdir();
+    for error in [
+        format!("Bad request; Authorization: Bearer {TOKEN}"),
+        format!(
+            "Bad request; Authorization: Bearer {}\n{}",
+            &TOKEN[..19],
+            &TOKEN[19..]
+        ),
+        format!("{}Bearer {TOKEN}", "x".repeat(290)),
+    ] {
+        let store = support::FakeProvider::start(move |call: &Request| {
+            assert_eq!(call.path, "/v1/whoami");
+            assert_eq!(call.headers["authorization"], format!("Bearer {TOKEN}"));
+            Reply::Json(400, json!({"error":error}))
+        });
+        let command = || {
+            let mut command = cli(root.path());
+            command
+                .env("ARTIFACTIZE_REMOTE", &store.url)
+                .env("ARTIFACTIZE_REMOTE_TOKEN", TOKEN);
+            command
+        };
+        let secrets = &[TOKEN, &TOKEN[8..20], &TOKEN[TOKEN.len() - 12..]];
+        let status = run_with_secrets(&mut command(), &["remote", "status"], 1, secrets);
+        assert_eq!(
+            status["error"],
+            "The remote store answered HTTP 400: [withheld: it contained part of the credential sent]"
         );
-        assert_eq!(refused["error"], withheld);
-        // A saved token the store later echoes: status and push say so without it.
-        let status = check(
-            artifactize(&state)
-                .args(["remote", "status"])
-                .env("ARTIFACTIZE_REMOTE", &url)
-                .env("ARTIFACTIZE_REMOTE_TOKEN", &token),
-            "",
-            1,
-        );
-        assert_eq!(status["error"], withheld);
-        let push = check(
-            artifactize(&state)
-                .args(["remote", "push"])
-                .env("ARTIFACTIZE_REMOTE", &url)
-                .env("ARTIFACTIZE_REMOTE_TOKEN", &token),
-            "",
-            2,
-        );
-        assert_eq!(push["error"], withheld);
+        let push = run_with_secrets(&mut command(), &["remote", "push"], 2, secrets);
+        assert_eq!(push["error"], status["error"]);
     }
 }

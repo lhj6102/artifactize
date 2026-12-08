@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Record the demo tapes with VHS:
-#   website/demo/record.sh [reuse change human team]
+#   website/demo/record.sh [reuse change human]
 # Writes website/demo/media/NAME.gif.
 #
 # Needs vhs with ttyd, ffmpeg (libx264, libwebp), tmux, unshare and
@@ -21,10 +21,10 @@ trap cleanup_recording EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-for name in "${@:-reuse change human team}"; do
+for name in "${@:-reuse change human}"; do
     for one in $name; do
         case $one in
-            reuse | change | human | team) ;;
+            reuse | change | human) ;;
             *) printf 'unknown scenario: %s\n' "$one" >&2; exit 2 ;;
         esac
         work=$(mktemp -d "${TMPDIR:-/tmp}/artifactize-demo.XXXXXX")

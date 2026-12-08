@@ -4,7 +4,7 @@
   // an ACP agent when a session starts (J-SET-MCP); Usage what Chat and Agent evals cost
   // (J-SET-USAGE); Review holds the sign-off idle grace; Notifications holds whether Chat's turns
   // and failed scheduled verifies reach the system's notifications (J-SET-NOTIFY); Schedules holds
-  // the scheduled verifies (J-SET-SCHEDULE); Remote store holds the shared review store. Secrets are never shown; a typed key or token
+  // the scheduled verifies (J-SET-SCHEDULE); Team store holds the team store, its teams and CI tokens. Secrets are never shown, except a new CI token once until dismissed; a typed key or token
   // leaves the state as soon as it is submitted.
   import { untrack } from "svelte";
   import type { Attachment } from "svelte/attachments";
@@ -13,7 +13,7 @@
   import AgentsTab from "./AgentsTab.svelte";
   import McpTab from "./McpTab.svelte";
   import NotificationsTab from "./NotificationsTab.svelte";
-  import RemoteStore from "./RemoteStore.svelte";
+  import TeamStore from "./TeamStore.svelte";
   import ReviewTab from "./ReviewTab.svelte";
   import SchedulesTab from "./SchedulesTab.svelte";
   import UsageTab from "./UsageTab.svelte";
@@ -34,7 +34,7 @@
     { id: "review", label: "Review" },
     { id: "notifications", label: "Notifications" },
     { id: "schedules", label: "Schedules" },
-    { id: "remote", label: "Remote store" },
+    { id: "remote", label: "Team store" },
   ] as const;
 
   /** Read every time Settings opens: another process may have signed in or out, or saved a
@@ -106,7 +106,7 @@
     </div>
   {:else if app.settingsTab === "remote"}
     <div class="dialog-body" id="settings-panel-remote" role="tabpanel" aria-labelledby="settings-tab-remote">
-      <RemoteStore />
+      <TeamStore />
     </div>
   {:else}
     <div class="dialog-body" id="settings-panel-review" role="tabpanel" aria-labelledby="settings-tab-review">

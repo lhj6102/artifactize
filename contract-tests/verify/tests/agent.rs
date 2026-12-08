@@ -197,7 +197,18 @@ async fn scoped_agent_tools_verdict_repair_sessions_and_cli_mcp_parity() {
     ])
     .await;
     register(&project, "offline", &provider);
-    let host = Host::start(project.command(), false, None).await;
+    // The direct library calls use the process environment, so the CLI and MCP probes
+    // must use the same remote override instead of Project's default `off`.
+    let remote_setting = artifactize_core::platform::environment::var("ARTIFACTIZE_REMOTE");
+    let command = || {
+        let mut command = project.command();
+        command.env(
+            "ARTIFACTIZE_REMOTE",
+            remote_setting.as_deref().unwrap_or_default(),
+        );
+        command
+    };
+    let host = Host::start(command(), false, None).await;
     let audit = project.json(
         "VE-UNCHANGED / VE-TOOLS-FROM-ENGINE",
         &["verify", "--all", "--wait", "--json"],
@@ -326,12 +337,12 @@ async fn scoped_agent_tools_verdict_repair_sessions_and_cli_mcp_parity() {
     ];
     for (tool, args, mut cli) in table {
         cli.push("--json");
-        let output = project.run(&cli);
+        let output = checked_output(command().args(&cli));
         let code = if tool == "remote_status" { 1 } else { 0 };
         assert_eq!(
             output.status.code(),
             Some(code),
-            "CLI-JSON / CLI-RELEASED: {tool} prints JSON even if remote is disabled: {output:?}"
+            "CLI-JSON / CLI-RELEASED: {tool} prints JSON even if signed out or disabled: {output:?}"
         );
         let expected = json_output(&output);
         let actual = host.read("MCP-VERIFY-TOOLS", tool, args).await;
@@ -391,10 +402,16 @@ async fn scoped_agent_tools_verdict_repair_sessions_and_cli_mcp_parity() {
                     "VE-UNCHANGED: show carries the saved review outcome"
                 );
             }
-            "remote_status" => assert_eq!(
-                actual["configured"], false,
-                "CLI-RELEASED: isolated project has no enabled remote"
-            ),
+            "remote_status" => {
+                if remote_setting.as_deref() == Some(std::ffi::OsStr::new("off")) {
+                    assert_eq!(actual, json!({"configured":false}));
+                } else {
+                    assert_eq!(actual["configured"], true);
+                    assert_eq!(actual["tokenSource"], "none");
+                    assert_eq!(actual["reachable"], false);
+                    assert_eq!(actual["identity"], Value::Null);
+                }
+            }
             _ => {}
         }
     }

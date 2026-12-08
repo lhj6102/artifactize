@@ -25,7 +25,7 @@ pub const MAX_SUMMARY_BYTES: usize = 256 * 1024;
 /// Full records must fit the same per-entry budget as the local reusable cache.
 pub const MAX_FULL_BYTES: usize = crate::store::history::MAX_ENTRY_BYTES;
 
-/// One record of a reuse key's history; the store keeps every record and returns the latest.
+/// A completed review shared under a team and reuse key; the store keeps the latest one.
 ///
 /// A summary carries no argv, captured output or repository path. A full record additionally
 /// carries the saved `execution` as is; one an earlier artifactize published may still hold
@@ -172,13 +172,34 @@ impl Record {
         Ok(())
     }
 
-    /// Rebuild a self-contained execution for the local cache, marked with its origin.
+    /// Rebuild an unscoped mirror in the pre-cloud format.
     pub fn mirror(self, store: &str) -> Result<Execution, String> {
+        self.mirror_from(store, None)
+    }
+
+    pub(crate) fn mirror_for_team(self, store: &str, team: &str) -> Result<Execution, String> {
+        self.mirror_from(store, Some(team))
+    }
+
+    fn mirror_from(self, store: &str, team: Option<&str>) -> Result<Execution, String> {
         self.validate()?;
         let (Some(publisher), Some(published_at)) = (self.publisher, self.published_at) else {
             return Err("Remote review record has no server publisher.".into());
         };
-        let id = self.execution_id.remote_mirror()?;
+        let id = match team {
+            // An execution can be republished and take a new place in history. Scope the
+            // immutable local ID to the publication, not just the producer's execution.
+            Some(team) => {
+                let distinct = format!(
+                    "{store}\0{team}\0{}\0{}\0{published_at}",
+                    self.key, self.execution_id
+                );
+                let digest = crate::types::Sha256Digest::of(distinct.as_bytes());
+                let id: crate::types::ExecutionId = digest.as_str().parse()?;
+                id.remote_mirror()?
+            }
+            None => self.execution_id.remote_mirror()?,
+        };
         let mut execution = match self.execution {
             Some(execution) => *execution,
             None => Execution {
@@ -220,6 +241,7 @@ impl Record {
         execution.id = id;
         execution.origin = Some(Origin {
             store: store.parse()?,
+            team_id: team.map(str::to_owned),
             publisher,
             published_at,
         });

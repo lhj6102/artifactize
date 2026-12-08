@@ -347,7 +347,7 @@ impl<'a> Scope<'a> {
                 let key = execution.key.clone().expect("remote key");
                 for (id, _) in keys.iter().filter(|(_, candidate)| candidate.value == key) {
                     let newer = match cached.get(*id) {
-                        Some(Claim::Reuse(local)) => execution.completed_after(local),
+                        Some(Claim::Reuse(local)) => execution.newer_for_reuse_than(local),
                         _ => true,
                     };
                     if newer {
