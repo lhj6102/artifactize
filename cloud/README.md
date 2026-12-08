@@ -13,7 +13,9 @@ D1 queries. The R2 bucket does not need a public URL or a custom domain.
 1. In GitHub **Settings → Developer settings → OAuth Apps**, create an OAuth App.
    Use `https://artifactize.dev` as its homepage and `https://api.artifactize.dev`
    as its authorization callback URL; the device flow does not redirect to it.
-   Enable **Device Flow** in the app's settings and generate a client secret.
+   Enable **Device Flow** in the app's settings. In `wrangler.toml`, replace the
+   `GITHUB_CLIENT_ID` placeholder with the app's public client ID. Device flow
+   does not use a client secret.
 2. From this directory, install the pinned tools, sign in to Wrangler, and create
    the database and bucket:
 
@@ -26,14 +28,10 @@ D1 queries. The R2 bucket does not need a public URL or a custom domain.
 
    In `wrangler.toml`, replace the placeholder D1 `database_id` with the returned
    ID. Keep the names and bindings as shown unless the resources use different names.
-3. Apply the migrations, then enter the OAuth credentials at the Wrangler prompts.
-   If Wrangler offers to create an empty Worker to attach the first secret to,
-   accept. Do not paste credentials into commands or commit them.
+3. Apply the database migrations.
 
    ```sh
    pnpm exec wrangler d1 migrations apply DB --remote
-   pnpm exec wrangler secret put GITHUB_CLIENT_ID
-   pnpm exec wrangler secret put GITHUB_CLIENT_SECRET
    ```
 
 4. Deploy the configured Worker, custom domain and cron:
@@ -57,7 +55,7 @@ The tests run the Worker and migrations using Miniflare with local D1 and R2 and
 fake GitHub. They do not contact GitHub or Cloudflare. To run a client against a
 local Worker, apply the migrations with `pnpm exec wrangler d1 migrations apply DB
 --local`, then run `pnpm exec wrangler dev`. Set `GITHUB_BASE_URL` to the local fake
-GitHub origin in an ignored `.dev.vars` file with synthetic `GITHUB_CLIENT_ID`
-and `GITHUB_CLIENT_SECRET` values. The fake serves `POST /login/device/code`,
+GitHub origin and use a synthetic `GITHUB_CLIENT_ID` in an ignored `.dev.vars`
+file. The fake serves `POST /login/device/code`,
 `POST /login/oauth/access_token`, and `GET /user` at that origin. Leave
 `GITHUB_BASE_URL` unset in production.

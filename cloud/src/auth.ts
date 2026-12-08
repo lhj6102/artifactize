@@ -139,7 +139,6 @@ export async function finishDevice(request: Request, env: Env, now: Clock): Prom
 
   const data = await github(env, "/login/oauth/access_token", { form: {
     client_id: env.GITHUB_CLIENT_ID,
-    client_secret: env.GITHUB_CLIENT_SECRET,
     device_code: deviceCode,
     grant_type: GITHUB_DEVICE_GRANT,
   } });

@@ -10,7 +10,6 @@ const ROOT = new URL("../", import.meta.url);
 const ORIGIN = "https://worker.test";
 const GITHUB = "https://github.test";
 const CLIENT_ID = "fixture-client";
-const CLIENT_SECRET = "fixture-secret";
 export const START = Date.parse("2025-02-03T10:11:12Z");
 export const DAY = 24 * 60 * 60 * 1_000;
 
@@ -45,8 +44,8 @@ class GitHub {
     }
     if (url.pathname === "/login/oauth/access_token" && request.method === "POST") {
       const form = new URLSearchParams(await request.text());
+      expect([...form.keys()].sort()).toEqual(["client_id", "device_code", "grant_type"]);
       expect(form.get("client_id")).toBe(CLIENT_ID);
-      expect(form.get("client_secret")).toBe(CLIENT_SECRET);
       expect(form.get("grant_type")).toBe("urn:ietf:params:oauth:grant-type:device_code");
       const deviceCode = form.get("device_code") ?? "";
       const device = this.devices.get(deviceCode);
@@ -90,7 +89,7 @@ export class Fixture {
       compatibilityDate: "2026-07-08",
       d1Databases: ["DB"],
       r2Buckets: ["RECORDS"],
-      bindings: { GITHUB_BASE_URL: GITHUB, GITHUB_CLIENT_ID: CLIENT_ID, GITHUB_CLIENT_SECRET: CLIENT_SECRET },
+      bindings: { GITHUB_BASE_URL: GITHUB, GITHUB_CLIENT_ID: CLIENT_ID },
       outboundService: (request: Request) => github.fetch(request),
       unsafeTriggerHandlers: true, logRequests: false,
     });
