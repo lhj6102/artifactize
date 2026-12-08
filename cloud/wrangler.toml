@@ -15,7 +15,7 @@ enabled = false
 [[d1_databases]]
 binding = "DB"
 database_name = "artifactize-teams"
-database_id = "00000000-0000-0000-0000-000000000000"
+database_id = "6279d6d6-d883-41fb-a8df-8c63b56a7773"
 migrations_dir = "migrations"
 
 [[r2_buckets]]
