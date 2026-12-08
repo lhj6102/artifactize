@@ -15,6 +15,13 @@ Artifactize는 프로젝트의 코드, 문서, 이미지, 실행 중인 앱을 �
 
 ## 한눈에 보기
 
+Artifactize도 Artifactize로 평가합니다. 데스크톱 앱에서 이 프로젝트의 Artifact Graph를 릴리스 순서대로 보면 다음과 같습니다.
+
+<p align="center">
+  <img src="../demos/graph-growth.gif" width="960"
+       alt="Artifactize 데스크톱 앱에서 이 저장소의 Artifact Graph를 릴리스 순서대로 녹화했습니다. 0.1.0부터 0.6.0까지는 Artifact가 없었습니다. 0.7.0부터 최신 릴리스까지 Artifact와 평가가 늘어나면서 그래프도 점점 커집니다.">
+</p>
+
 `.artifactize/` 아래에 작은 `.artf` 언어로 각 Artifact와 평가를 선언하고, Agent 평가를 실행할 방식은 `.artfprofiles` 파일에 적은 뒤 `artifactize verify`를 실행합니다.
 
 ```rust
@@ -46,11 +53,6 @@ $ artifactize verify --all --wait
   api/matches-spec [run-8fK2a1-3]: GREEN
 Summary: executed 2 (runtime 1, agent 1, human 0), reused 1 (human 1)
 ```
-
-<p align="center">
-  <img src="../demos/review-loop.gif" width="960"
-       alt="Artifactize 데스크톱 앱에서 예제 프로젝트를 네 번 검증하는 과정을 녹화했습니다. 평가를 통과하지 못한 Artifact가 빨간색으로 표시되면 다음 검증 전에 고칩니다. 입력이 바뀌지 않은 평가는 이전 결과를 재사용합니다. 네 번째 검증에서는 예제 프로젝트가 모든 평가를 통과합니다.">
-</p>
 
 ## 빠르게 시작하기
 

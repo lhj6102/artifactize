@@ -63,7 +63,7 @@ artf docs-landing : files & landing-preview = {
         clauses within a paragraph for natural Korean flow is ENCOURAGED and is NEVER a violation.
       - K-SAME-TARGETS: Every Korean link reaches the same target as its English counterpart, except that
         documentation links (/docs/...) reach the same page of the Korean documentation (/docs/ko/...),
-        links to the landing page reach /ko/, links to the blog (/blog/...) reach /ko/blog/..., the example graph image is /media/graph-example.ko.png on the Korean page (copied from assets/others/ by layout.py at build time, just like /media/graph-example.en.png, /media/review-loop.gif, /media/monitor.png, /media/detail.png and /media/review.png),
+        links to the landing page reach /ko/, links to the blog (/blog/...) reach /ko/blog/..., the example graph image is /media/graph-example.ko.png on the Korean page (copied from assets/others/ by layout.py at build time, just like /media/graph-example.en.png, /media/graph-growth.gif, /media/review-loop.gif, /media/monitor.png, /media/detail.png and /media/review.png),
         the Open Graph image is https://artifactize.dev/media/og.ko.jpg, and the canonical and Open Graph URLs are https://artifactize.dev/ko/. The development board (/board/)
         and the privacy page (/privacy/) are English only, and their Korean links say so. Commands, copy
         targets and code are unchanged; only comments in code may be translated. Both pages link to

@@ -222,9 +222,10 @@ function dismissible(box, isOpen, close) {
   }
 })();
 
-// Hero product showcase tabs: switch between the three real desktop app views
-// (running evaluations, seeing results on the Artifact Graph, opening a Human review).
-// Without JS the tab bar stays hidden and all three views remain visible.
+// Hero product showcase tabs: switch between the four real desktop app views
+// (this project's own Artifact Graph growing, running evaluations, seeing results on the
+// Artifact Graph, opening a Human review). Without JS the tab bar stays hidden and all four
+// views remain visible.
 (function () {
   var showcase = document.querySelector('[data-showcase]');
   if (!showcase) return;
