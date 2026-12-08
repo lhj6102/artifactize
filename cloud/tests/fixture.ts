@@ -77,14 +77,15 @@ interface Send {
 export class Fixture {
   private constructor(private readonly emulator: Miniflare, private readonly github: GitHub) {}
 
-  static async start(): Promise<Fixture> {
+  static async start(worker: "production" | "test-clock" = "test-clock"): Promise<Fixture> {
     const github = new GitHub();
     const bundle = await build({
-      entryPoints: [fileURLToPath(new URL("tests/worker.ts", ROOT))],
+      entryPoints: [fileURLToPath(new URL(worker === "production" ? "src/index.ts" : "tests/worker.ts", ROOT))],
       bundle: true, format: "esm", write: false,
     });
     const emulator = new Miniflare({
       modules: true,
+      host: "127.0.0.1", port: 0, cf: false,
       script: bundle.outputFiles[0].text,
       compatibilityDate: "2026-07-08",
       d1Databases: ["DB"],
@@ -105,6 +106,14 @@ export class Fixture {
       throw error;
     }
     return new Fixture(emulator, github);
+  }
+
+  async url(): Promise<string> {
+    return (await this.emulator.ready).href;
+  }
+
+  armLogin(user: User): void {
+    this.github.arm(user, []);
   }
 
   dispose(): Promise<void> {

@@ -52,8 +52,12 @@ pnpm run verify
 ```
 
 The tests run the Worker and migrations using Miniflare with local D1 and R2 and
-fake GitHub. They do not contact GitHub or Cloudflare. To run a client against a
-local Worker, apply the migrations with `pnpm exec wrangler d1 migrations apply DB
+fake GitHub. They do not contact GitHub or Cloudflare. With Rust installed, run
+`pnpm run test:cli` to build the repository's CLI and exercise sign-in, review
+publication and reuse against the real Worker on loopback. The test uses
+isolated CLI state and does not open a browser.
+
+To run a client against a local Worker, apply the migrations with `pnpm exec wrangler d1 migrations apply DB
 --local`, then run `pnpm exec wrangler dev`. Set `GITHUB_BASE_URL` to the local fake
 GitHub origin and use a synthetic `GITHUB_CLIENT_ID` in an ignored `.dev.vars`
 file. The fake serves `POST /login/device/code`,
