@@ -5,7 +5,8 @@
   "packageManager": "pnpm@12.5.1",
   "scripts": {
     "check": "tsc --noEmit",
-    "test": "vitest run",
+    "test": "vitest run tests/store.test.ts",
+    "test:cli": "vitest run tests/cli.test.ts",
     "verify": "pnpm run check && pnpm run test"
   },
   "devDependencies": {

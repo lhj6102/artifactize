@@ -1,3 +1,20 @@
+// The seam builds the actual CLI from these sources; changing either side
+// invalidates the result without making other reviews prerequisites for the seam.
+artf cloud-cli-build-inputs : files = {
+  path = "./"
+  select = [
+    "rust-toolchain.toml",
+    "crates/artifactize/Cargo.toml", "crates/artifactize/src",
+    "crates/artifactize-core/Cargo.toml", "crates/artifactize-core/src",
+    "crates/artifactize-foundation/Cargo.toml", "crates/artifactize-foundation/src",
+    "crates/artifactize-harness/Cargo.toml", "crates/artifactize-harness/src",
+    "crates/artifactize-mcp/Cargo.toml", "crates/artifactize-mcp/src",
+    "crates/artifactize-provider/Cargo.toml", "crates/artifactize-provider/src",
+    "crates/artifactize-tools/Cargo.toml", "crates/artifactize-tools/src",
+  ]
+  basis = true
+}
+
 artf cloud-review-store : files = {
   path = "cloud/"
   select = [
@@ -11,6 +28,15 @@ artf cloud-review-store : files = {
     timeout_ms = 600000,
   ) = {
     title = "The Worker typecheck and HTTP contract tests pass"
+  }
+
+  eval cli-round-trip : runtime(
+    command = "pnpm",
+    args = ["--config.verify-deps-before-run=install", "--config.frozen-lockfile=true", "run", "test:cli"],
+    timeout_ms = 900000,
+  ) = {
+    title = "The CLI and Worker exchange and reuse a review across two signed-in machines"
+    deps = [cloud-cli-build-inputs, engine-cargo-manifest, engine-cargo-lock]
   }
 
   eval follows-test-rules : standard = {
