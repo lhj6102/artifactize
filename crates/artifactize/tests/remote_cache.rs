@@ -432,6 +432,39 @@ fn an_unreachable_store_falls_back_to_the_local_latest_with_one_warning() {
 }
 
 #[test]
+fn interrupted_lookup_fails_open_but_a_complete_malformed_response_fails_closed() {
+    let root = owned_run::Root::from(support::os::tempdir());
+    for (case, interrupted) in [("interrupted", true), ("malformed", false)] {
+        let store = Store::with_routes(vec![], move |call| {
+            (call.path == format!("/v1/teams/{TEAM}/lookup")).then(|| {
+                let prefix = r#"{"records": {"#.to_owned();
+                if interrupted {
+                    support::Reply::Truncated(prefix)
+                } else {
+                    support::Reply::Raw(200, vec![], prefix)
+                }
+            })
+        });
+        let machine = Machine::ci(&root, case, &store.http.url, CI_PUBLISH);
+        let repo = runtime_repo(root.path(), case, "v1");
+        if interrupted {
+            let (stdout, stderr) = machine.run(&repo, &["verify", "--wait", "--all"], 0);
+            assert!(line(&stdout, "Summary:").contains("executed 2"));
+            assert_eq!(stderr.matches(OFFLINE).count(), 1, "{stderr}");
+        } else {
+            let failed = machine.json(&repo, &["verify", "--wait", "--all"], 2);
+            assert_eq!(failed["status"], "ERROR");
+            assert_eq!(failed["executionsStarted"], 0);
+            assert!(
+                failed
+                    .to_string()
+                    .contains("Invalid remote lookup response")
+            );
+        }
+    }
+}
+
+#[test]
 fn a_503_from_lookup_is_an_outage_not_an_authorization_failure() {
     let root = owned_run::Root::from(support::os::tempdir());
     let store = Store::with_routes(vec![], |call| {

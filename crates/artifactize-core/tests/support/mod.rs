@@ -148,6 +148,8 @@ pub enum Reply {
     Json(u16, Value),
     /// Close the connection without sending an HTTP response.
     Disconnect,
+    /// Declare a body, write only its prefix, then close the stream.
+    Truncated(String),
     /// A status, extra headers and a raw body.
     Raw(u16, Vec<(&'static str, String)>, String),
 }
@@ -395,6 +397,15 @@ fn serve(stream: TcpStream, handler: &Handler, requests: &Mutex<Vec<Request>>, s
             body.to_string(),
         ),
         Reply::Raw(status, headers, body) => (status, headers, body),
+        Reply::Truncated(prefix) => {
+            // Claim there is at least one more byte, but close after this prefix.
+            let length = prefix.len() + 1;
+            let partial = format!(
+                "HTTP/1.1 200 Fake\r\nContent-Type: application/json\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{prefix}"
+            );
+            let _ = reader.into_inner().write_all(partial.as_bytes());
+            return;
+        }
         Reply::Disconnect => return,
     };
     extra.push(("content-length", body.len().to_string()));

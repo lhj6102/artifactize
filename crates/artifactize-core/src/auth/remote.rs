@@ -318,13 +318,16 @@ impl Remote {
     }
 
     async fn json<T: DeserializeOwned>(response: Response, route: &str) -> Result<T, Failure> {
-        response.json().await.map_err(|error| {
-            if error.is_timeout() || error.is_body() {
-                transport(error)
-            } else {
-                Failure::LocalSetup(format!("Invalid remote {route} response."))
-            }
-        })
+        // reqwest uses the same decode error for an interrupted body and malformed JSON.
+        // Read first so an interrupted R2 stream fails open, while bad JSON fails closed.
+        let bytes = response.bytes().await.map_err(|error| {
+            Failure::Transport(format!(
+                "Remote store response was interrupted: {}",
+                error.without_url()
+            ))
+        })?;
+        serde_json::from_slice(&bytes)
+            .map_err(|_| Failure::LocalSetup(format!("Invalid remote {route} response.")))
     }
 
     pub(crate) async fn whoami(&self) -> Result<Identity, Failure> {
