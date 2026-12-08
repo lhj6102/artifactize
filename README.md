@@ -15,6 +15,13 @@ Test runners check code and review bots check pull requests in isolation. Artifa
 
 ## At a glance
 
+Artifactize checks itself. Here is its own Artifact Graph in the desktop app, release by release:
+
+<p align="center">
+  <img src="assets/demos/graph-growth.gif" width="960"
+       alt="Real recording of the Artifactize desktop app showing this repository's own Artifact Graph release by release: releases 0.1.0 to 0.6.0 had no Artifacts, and from 0.7.0 to the latest release the graph grows as the project declares more Artifacts and checks.">
+</p>
+
 Declare each Artifact and its checks in the small `.artf` language under `.artifactize/`, and how its Agent evals run in an `.artfprofiles` file, then run `artifactize verify`:
 
 ```rust
@@ -46,11 +53,6 @@ $ artifactize verify --all --wait
   api/matches-spec [run-8fK2a1-3]: GREEN
 Summary: executed 2 (runtime 1, agent 1, human 0), reused 1 (human 1)
 ```
-
-<p align="center">
-  <img src="assets/demos/review-loop.gif" width="960"
-       alt="Real recording of the Artifactize desktop app over four verification attempts of an example project: failing Artifacts turn red, are fixed between attempts, unchanged checks are reused, and the fourth attempt passes.">
-</p>
 
 ## Quick Start
 

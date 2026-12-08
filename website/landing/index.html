@@ -65,25 +65,37 @@
         <a data-locale="ko" class="btn btn-ghost" href="#features">기능 살펴보기</a>
       </div>
       <div class="hero-showcase" data-showcase>
-        <div class="showcase-bar" role="tablist" aria-label="Product workflow" data-ko-aria-label="제품 작업 흐름" hidden>
-          <button type="button" class="showcase-tab" role="tab" id="flow-tab-run" aria-controls="flow-panel-run" aria-selected="true">
+        <div class="showcase-bar" role="tablist" aria-label="Product views" data-ko-aria-label="제품 화면" hidden>
+          <button type="button" class="showcase-tab" role="tab" id="flow-tab-growth" aria-controls="flow-panel-growth" aria-selected="true">
             <span class="showcase-step" aria-hidden="true">01</span>
+            <span data-locale="en">Watch Artifactize grow</span>
+            <span data-locale="ko">Artifactize의 성장 과정</span>
+          </button>
+          <button type="button" class="showcase-tab" role="tab" id="flow-tab-run" aria-controls="flow-panel-run" aria-selected="false" tabindex="-1">
+            <span class="showcase-step" aria-hidden="true">02</span>
             <span data-locale="en">Run evaluations</span>
             <span data-locale="ko">평가 실행과 재사용</span>
           </button>
           <button type="button" class="showcase-tab" role="tab" id="flow-tab-graph" aria-controls="flow-panel-graph" aria-selected="false" tabindex="-1">
-            <span class="showcase-step" aria-hidden="true">02</span>
+            <span class="showcase-step" aria-hidden="true">03</span>
             <span data-locale="en">Inspect Artifact Graph</span>
             <span data-locale="ko">Artifact Graph 결과 확인</span>
           </button>
           <button type="button" class="showcase-tab" role="tab" id="flow-tab-review" aria-controls="flow-panel-review" aria-selected="false" tabindex="-1">
-            <span class="showcase-step" aria-hidden="true">03</span>
+            <span class="showcase-step" aria-hidden="true">04</span>
             <span data-locale="en">Open Human review</span>
             <span data-locale="ko">Human 리뷰와 승인</span>
           </button>
         </div>
+        <figure class="showcase-panel" role="tabpanel" id="flow-panel-growth" aria-labelledby="flow-tab-growth">
+          <img src="/media/graph-growth.gif" width="1280" height="720" loading="eager" decoding="async"
+               alt="Real recording of the Artifactize desktop app showing this project's own Artifact Graph release by release: releases 0.1.0 to 0.6.0 had no Artifacts, and from 0.7.0 to the latest release the graph grows as the project declares more Artifacts and checks."
+               data-ko-alt="Artifactize 데스크톱 앱에서 이 프로젝트의 Artifact Graph를 릴리스 순서대로 녹화했습니다. 0.1.0부터 0.6.0까지는 Artifact가 없었습니다. 0.7.0부터 최신 릴리스까지 Artifact와 평가가 늘어나면서 그래프도 점점 커집니다.">
+          <figcaption data-locale="en">Artifactize checks itself. This is its own <strong>Artifact Graph</strong>, release by release: each box is an <strong>Artifact</strong>, a part of the project it checks, and each line joins it to an Artifact its checks read.</figcaption>
+          <figcaption data-locale="ko">Artifactize도 Artifactize로 평가합니다. 이 프로젝트의 <strong>Artifact Graph</strong>를 릴리스 순서대로 보여 줍니다. 박스 하나는 평가 대상인 <strong>Artifact</strong> 하나입니다. 선은 각 Artifact와 그 평가가 입력으로 읽는 Artifact를 잇습니다.</figcaption>
+        </figure>
         <figure class="showcase-panel" role="tabpanel" id="flow-panel-run" aria-labelledby="flow-tab-run">
-          <img src="/media/review-loop.gif" width="1280" height="720" loading="eager" decoding="async"
+          <img src="/media/review-loop.gif" width="1280" height="720" loading="lazy" decoding="async"
                alt="Real recording of the Artifactize desktop app over four verification attempts of an example project: failing parts turn red, an AI agent fixes them before the next attempt, checks with unchanged inputs reuse their earlier results, and the fourth attempt passes."
                data-ko-alt="Artifactize 데스크톱 앱에서 예제 프로젝트를 네 번 검증하는 과정을 녹화했습니다. 앱은 실패한 항목을 빨간색으로 표시합니다. AI 에이전트는 다음 검증 전에 실패 원인을 찾아 문제를 해결합니다. eval에 쓰는 입력이 그대로면 이전 결과를 재사용합니다. 네 번째 검증에서는 모든 eval 결과가 GREEN입니다.">
           <figcaption data-locale="en">Each box represents one Artifact, each check on it is an <strong>eval</strong>, and each verification session is a <strong>Run</strong> that records the checks and their results.</figcaption>

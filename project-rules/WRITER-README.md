@@ -9,9 +9,10 @@ The root README also follows the [introduction checklist](WRITER-INTRODUCTION.md
   Learn more links to the documentation, the community and the license.
 - **R-INTRO**: Two short paragraphs: the first says what Artifactize does for the reader,
   the second how it differs from test runners and pull-request review bots they already use.
-- **R-GLANCE**: An "At a glance" section right after the introduction that shows one short
-  `.artifactize/<name>.artf` declaration, one `artifactize verify` output block, and one
-  real product recording (`promo.gif` or `review-loop.gif`).
+- **R-GLANCE**: An "At a glance" section right after the introduction that opens with one
+  real product recording, this project's own Artifact Graph growing release by release
+  (`graph-growth.gif`), then shows one short `.artifactize/<name>.artf` declaration and one
+  `artifactize verify` output block.
 - **R-QUICKSTART**: A Quick Start section in two numbered steps:
   1. **Install**: the default ways to install by operating system (`R-INSTALL-OS`), adding
      the plugin to Claude Code and Codex (or a prompt that lets the coding agent install
