@@ -10,6 +10,7 @@
   import "@xyflow/svelte/dist/style.css";
   import { onMount } from "svelte";
   import GraphTools from "../monitor/GraphTools.svelte";
+  import { clampWidth, KEEP, MIN } from "../monitor/detail-width";
   import { layered } from "../monitor/layout";
   import DeclaredNode from "./DeclaredNode.svelte";
   import Instruction from "../shell/Instruction.svelte";
@@ -23,14 +24,14 @@
   const nodeTypes = { declared: DeclaredNode };
   /** The smallest grid cell, in screen pixels, still drawn. */
   const GRID_SHOWN = 8;
-  const state = v.project;
-  const graph = $derived(state.graph);
-  const selected = $derived(state.selected);
-  const camera = $derived(state.camera);
-  const cell = $derived(state.unit * camera.zoom);
+  const project = v.project;
+  const graph = $derived(project.graph);
+  const selected = $derived(project.selected);
+  const camera = $derived(project.camera);
+  const cell = $derived(project.unit * camera.zoom);
   const gridCell: Attachment<HTMLElement> = (canvas) => {
     const measured = Number.parseFloat(getComputedStyle(canvas).getPropertyValue("--grid"));
-    if (measured) state.unit = measured;
+    if (measured) project.unit = measured;
   };
 
   /** Where each declared Artifact is drawn. */
@@ -56,10 +57,24 @@
 
   function clicked(name: string) {
     if (v.pointing) void v.point(name);
-    else state.selected = selected === name ? null : name;
+    else project.selected = selected === name ? null : name;
   }
 
   let canvas: HTMLElement | undefined;
+  let panel = $state<HTMLElement>();
+
+  /** Resize the dock without moving the graph's camera. */
+  function grab(event: PointerEvent) {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
+  }
+
+  function drag(event: PointerEvent) {
+    if (!(event.currentTarget as HTMLElement).hasPointerCapture(event.pointerId)) return;
+    const box = canvas?.getBoundingClientRect();
+    if (box) project.panelWidth = clampWidth(box.right - event.clientX, box.width);
+  }
 
   /** An Artifact reference in an eval's criteria (D-VIEW-5): while pointing it points that
    * Artifact; otherwise it opens that Artifact's panel and brings its node to the middle of the
@@ -72,11 +87,10 @@
         void v.point(name);
         return;
       }
-      state.selected = name;
+      project.selected = name;
       const box = canvas?.getBoundingClientRect();
       if (!box) return;
       const zoom = flow.getZoom();
-      const panel = canvas?.parentElement?.querySelector<HTMLElement>(":scope > .panel");
       const left = box.width - (panel?.offsetWidth ?? 0);
       void flow.setViewport({ x: left / 2 - (at.x + SIZE.width / 2) * zoom, y: box.height / 2 - (at.y + SIZE.height / 2) * zoom, zoom });
     };
@@ -91,11 +105,14 @@
   onMount(() => void v.loadDeclarations());
 </script>
 
-<div class="declared">
-  <GraphTools zoom={camera.zoom} showFind={false} act={graph ? {
-    zoomBy: (factor) => void flow.setZoom(Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, flow.getZoom() * factor))),
-    fit: () => void flow.fitView({ maxZoom: 1 }),
-  } : null} />
+<div class="declared" style:--panel-min={`${MIN}px`} style:--graph-keep={`${KEEP}px`}
+  style:--panel-width={project.panelWidth === null ? null : `${project.panelWidth}px`}>
+  <div class="tools" class:docked={!!shown}>
+    <GraphTools zoom={camera.zoom} showFind={false} act={graph ? {
+      zoomBy: (factor) => void flow.setZoom(Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, flow.getZoom() * factor))),
+      fit: () => void flow.fitView({ maxZoom: 1 }),
+    } : null} />
+  </div>
   <div class="surface">
     <div
       class="canvas"
@@ -106,12 +123,12 @@
       style:background-position="{camera.x}px {camera.y}px"
       {@attach gridCell}
     >
-      {#if state.error}<p class="error">{state.error}</p>{/if}
+      {#if project.error}<p class="error">{project.error}</p>{/if}
       {#if graph}
         <SvelteFlow
           bind:nodes
           bind:edges
-          bind:viewport={state.camera}
+          bind:viewport={project.camera}
           {nodeTypes}
           fitView
           fitViewOptions={{ maxZoom: 1 }}
@@ -125,40 +142,48 @@
         />
       {/if}
     </div>
-    {#if shown}
-      <section class="panel" aria-label="Artifact {shown.name}">
-        <header><span class="name">{shown.name}</span>{#if shown.tools}<span class="tag">{shown.tools}</span>{/if}</header>
-        <div class="evals">
-          {#each shown.evals as each (each.id)}
-            <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
-            <section class="eval" class:pointing={v.pointing} aria-label={each.id} onclick={(event) => pointEval(event, each.id)}>
-              <p class="id"><span class="mono">{each.id}</span><span class="tag">{each.kind}</span></p>
-              <p class="label">Title</p>
-              <p>{each.title}</p>
-              {#if each.criteria?.length}
-                <p class="label">Criteria</p>
-                <p class="criteria"><Instruction parts={each.criteria} opener={reference} /></p>
-              {/if}
-              {#if each.reads?.length}
-                <p class="label">Reads</p>
-                <p class="reads">{#each each.reads as read (read)}<span class="tag">{read}</span>{/each}</p>
-              {/if}
-            </section>
-          {:else}
-            <p class="quiet">No evals.</p>
-          {/each}
-        </div>
-      </section>
-    {/if}
   </div>
+  {#if shown}
+    <section class="panel" aria-label="Artifact {shown.name}" bind:this={panel}>
+      <div class="edge" role="separator" aria-orientation="vertical" aria-label="Artifact panel width"
+        onpointerdown={grab} onpointermove={drag}></div>
+      <header><span class="name">{shown.name}</span>{#if shown.tools}<span class="tag">{shown.tools}</span>{/if}</header>
+      <div class="evals">
+        {#each shown.evals as each (each.id)}
+          <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
+          <section class="eval" class:pointing={v.pointing} aria-label={each.id} onclick={(event) => pointEval(event, each.id)}>
+            <p class="id"><span class="mono">{each.id}</span><span class="tag">{each.kind}</span></p>
+            <p class="label">Title</p>
+            <p>{each.title}</p>
+            {#if each.criteria?.length}
+              <p class="label">Criteria</p>
+              <p class="criteria"><Instruction parts={each.criteria} opener={reference} /></p>
+            {/if}
+            {#if each.reads?.length}
+              <p class="label">Reads</p>
+              <p class="reads">{#each each.reads as read (read)}<span class="tag">{read}</span>{/each}</p>
+            {/if}
+          </section>
+        {:else}
+          <p class="quiet">No evals.</p>
+        {/each}
+      </div>
+    </section>
+  {/if}
 </div>
 
 <style>
   .declared {
+    --dock-width: min(clamp(var(--panel-min), var(--panel-width, min(45%, 420px)), 100%), max(0px, calc(100% - var(--graph-keep))));
+    position: relative;
     display: grid;
     grid-template-rows: auto minmax(0, 1fr);
+    grid-template-columns: minmax(0, 1fr);
     height: 100%;
     min-height: 0;
+  }
+  .tools.docked {
+    margin-right: var(--dock-width);
   }
   .surface {
     position: relative;
@@ -181,18 +206,30 @@
     --xy-background-color: transparent;
     --xy-edge-stroke: var(--edge);
   }
-  /* The Artifact's panel, docked over the canvas's right edge as the Detail is (D-INS-1). */
+  .canvas :global(.svelte-flow__node:focus-visible) {
+    outline: 2px solid var(--focus);
+    outline-offset: 5px;
+    border-radius: var(--radius-control);
+  }
+  /* The Artifact's panel meets the tools at the top and docks over the canvas at the right. */
   .panel {
     position: absolute;
     top: 0;
     right: 0;
     bottom: 0;
-    width: min(clamp(320px, 45%, 420px), max(320px, calc(100% - 240px)), 100%);
+    width: var(--dock-width);
     display: flex;
     flex-direction: column;
     min-height: 0;
     background: var(--surface-panel);
     border-left: 1px solid var(--line-panel);
+  }
+  .edge {
+    position: absolute;
+    inset: 0 auto 0 0;
+    width: 6px;
+    cursor: col-resize;
+    touch-action: none;
   }
   header {
     display: flex;

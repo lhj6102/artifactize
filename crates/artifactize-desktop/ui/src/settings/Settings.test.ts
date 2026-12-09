@@ -1138,6 +1138,40 @@ describe("Settings", () => {
     expect(screen.getByRole("button", { name: "Sign in with GitHub" })).toBeTruthy();
   });
 
+  it("keeps a team read's failure from replacing Signed out after sign-out starts", async () => {
+    const pending: { failMembers?: (error: unknown) => void; finishLogout?: (status: RemoteStatus) => void } = {};
+    mockIPC((cmd) => {
+      switch (cmd) {
+        case "providers_list":
+          return { builtin: [], aliasTargets: [], keys: [], custom: [] };
+        case "agents_catalog":
+        case "chat_agents_list":
+        case "chat_trust_list":
+        case "remote_token_list":
+          return [];
+        case "remote_status":
+          return signedIn;
+        case "remote_team_members":
+          return new Promise((_, reject) => (pending.failMembers = reject));
+        case "remote_logout":
+          return new Promise((resolve) => (pending.finishLogout = resolve));
+        default:
+          return null;
+      }
+    });
+    renderHosted(Settings, { active: true });
+    await fireEvent.click(await screen.findByRole("tab", { name: "Team store" }));
+    await waitFor(() => expect(pending.failMembers).toBeDefined());
+    await fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
+    await waitFor(() => expect(pending.finishLogout).toBeDefined());
+    pending.failMembers?.({ kind: "account", message: "No remote session." });
+    pending.finishLogout?.(signedOut);
+    const store = screen.getByRole("region", { name: "Team store" });
+    await waitFor(() => expect(store.getAttribute("aria-busy")).toBe("false"));
+    expect(within(store).getByText("Signed out")).toBeTruthy();
+    expect(within(store).queryByRole("alert")).toBeNull();
+  });
+
   it("keeps cached agent status and probe visible (SWR) when Settings reopens", async () => {
     const deferred: { status?: (value: unknown) => void; probe?: (value: unknown) => void } = {};
     let statusCalls = 0;

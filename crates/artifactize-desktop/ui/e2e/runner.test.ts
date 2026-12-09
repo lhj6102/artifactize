@@ -10,7 +10,7 @@ import { AGY_CHANGELOG_PROMPT, AGY_CHANGES_PROMPT, AGY_COMMIT_ASKED, AGY_PULL_RE
 import { own } from "./fixtures/owned.ts";
 import { environment } from "./fixtures/repo.ts";
 import { checkForeground, nodeProgram, prepareProcessTrees, processRunning, programPath, processState, quarantineForeground, releaseForeground, samePath, survivingChildDetached, waitForProcessExit, withPathFirst, writeNodeCommand, xwdPng } from "./platform.ts";
-import { exists, makeDirectory, nativePath, newDirectory, parentOf, readTextIfExists, removeTree, scratchDirectory, suitePath, withMachineLock, writeText } from "./portable.ts";
+import { exists, makeDirectory, nativePath, newDirectory, parentOf, readTextIfExists, removeTree, runProgramAsync, scratchDirectory, suitePath, withMachineLock, writeText } from "./portable.ts";
 import { batches } from "./run.ts";
 
 it("batches scenarios in order, at most `size` apps at once, one that runs alone or is started again by itself", () => {
@@ -106,6 +106,16 @@ it("returns a build step's output and fails a step that fails", async () => {
   const cwd = scratchDirectory();
   assert.equal(await runStep(nodeProgram, ["-e", "process.stdout.write('built')"], { env: process.env, cwd, capture: true }), "built");
   await assert.rejects(runStep(nodeProgram, ["-e", "process.exit(3)"], { env: process.env, cwd }), /exited 3/);
+});
+
+it("runs an async program with no stdin stream and captures its output and exit status", async () => {
+  const result = await runProgramAsync(nodeProgram, ["-e", `
+    const { Socket } = require('node:net');
+    process.stdout.write(process.stdin instanceof Socket ? 'piped' : 'not piped');
+    process.stderr.write('diagnostic');
+    process.exitCode = 3;
+  `]);
+  assert.deepEqual(result, { status: 3, stdout: "not piped", stderr: "diagnostic" });
 });
 
 it("rejects an executable without the E2E build metadata before starting a session", () => {

@@ -194,15 +194,18 @@ export function runProgramOk(program: string, args: readonly string[], options: 
   return result.stdout;
 }
 
-/** As `runProgram`, without blocking this process, so a server it serves can answer. */
-export function runProgramAsync(program: string, args: readonly string[], options: RunOptions = {}): Promise<Completed> {
+/** As `runProgram`, without stdin or blocking this process, so a server it serves can answer. */
+export function runProgramAsync(program: string, args: readonly string[], options: Omit<RunOptions, "input"> = {}): Promise<Completed> {
   return new Promise((done, fail) => {
-    const child = spawn(program, args, { env: options.env, cwd: options.cwd, windowsHide: true, timeout: options.timeout ?? 120000 });
+    // A short-lived command can exit before a write to its stdin pipe, even an empty write.
+    const child = spawn(program, args, {
+      env: options.env, cwd: options.cwd, windowsHide: true, timeout: options.timeout ?? 120000,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
     let stdout = "";
     let stderr = "";
     child.stdout.setEncoding("utf8").on("data", (chunk: string) => { stdout += chunk; });
     child.stderr.setEncoding("utf8").on("data", (chunk: string) => { stderr += chunk; });
-    child.stdin.end(options.input ?? "");
     child.once("error", fail);
     child.once("close", (code) => done({ status: code ?? -1, stdout, stderr }));
   });
