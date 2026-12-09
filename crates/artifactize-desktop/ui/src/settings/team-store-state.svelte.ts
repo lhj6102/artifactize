@@ -68,6 +68,8 @@ export class TeamStoreState {
   /** Numbers the status reads: only the newest answer is shown, so a slow read never shows the
    * store signed in after a sign-out. */
   #reads = 0;
+  /** Numbers team reads separately: a push refreshes status without reloading the team. */
+  #teamReads = 0;
 
   constructor(commands: Commands) {
     this.#commands = commands;
@@ -103,7 +105,7 @@ export class TeamStoreState {
     return this.owner && owners.length === 1 && owners[0]?.id === me;
   }
 
-  async #read(run: () => Promise<RemoteStatus>) {
+  async #read(run: () => Promise<RemoteStatus>, withTeam = false) {
     const mine = ++this.#reads;
     this.pending += 1;
     this.error = null;
@@ -111,6 +113,7 @@ export class TeamStoreState {
       const status = await run();
       if (mine !== this.#reads) return;
       this.status = status;
+      if (withTeam) await this.#loadTeam();
     } catch (failure) {
       if (mine === this.#reads) this.error = message(failure);
     } finally {
@@ -121,29 +124,30 @@ export class TeamStoreState {
   /** Read the status again, then the team in use; a push's result gives way to it. */
   async load() {
     this.notice = null;
-    await this.#read(() => call(this.#commands.remoteStatus()));
-    await this.#loadTeam();
+    await this.#read(() => call(this.#commands.remoteStatus()), true);
   }
 
   /** The team in use's members and, for an owner, its CI tokens. */
   async #loadTeam() {
+    const read = ++this.#teamReads;
     const team = this.team;
     if (!team) {
       this.members = null;
       this.tokens = null;
       return;
     }
+    const current = () => read === this.#teamReads && this.team?.id === team.id;
     this.pending += 1;
     try {
       const [members, tokens] = await Promise.all([
         call(this.#commands.remoteTeamMembers()),
         team.role === "owner" ? call(this.#commands.remoteTokenList()) : Promise.resolve(null),
       ]);
-      if (this.team?.id !== team.id) return;
+      if (!current()) return;
       this.members = members;
       this.tokens = tokens;
     } catch (failure) {
-      this.error = message(failure);
+      if (current()) this.error = message(failure);
     } finally {
       this.pending -= 1;
     }
@@ -230,6 +234,8 @@ export class TeamStoreState {
   async signOut() {
     this.notice = null;
     this.working = true;
+    // A read for the old session may fail while the library revokes it.
+    this.#teamReads += 1;
     await this.#read(() => call(this.#commands.remoteLogout()));
     this.members = null;
     this.tokens = null;
@@ -258,8 +264,7 @@ export class TeamStoreState {
     this.invite = null;
     this.removal = null;
     this.confirmingDelete = false;
-    await this.#read(() => call(this.#commands.remoteStatus()));
-    await this.#loadTeam();
+    await this.#read(() => call(this.#commands.remoteStatus()), true);
   }
 
   async useTeam(id: string) {
