@@ -27,8 +27,11 @@
     border-radius: var(--radius-control);
     background: var(--surface-panel);
     color: var(--ink);
-    font-size: var(--text-small);
+    font-size: var(--text-body);
     cursor: pointer;
+  }
+  .node:not(.pointing):hover {
+    border-color: var(--ink-3);
   }
   .node.pointing:hover {
     outline: 2px dashed var(--handle);

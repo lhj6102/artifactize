@@ -25,6 +25,7 @@ class DeclaredProject {
   graph = $state.raw<DeclaredGraph | null>(null);
   error = $state<string | null>(null);
   selected = $state<string | null>(null);
+  panelWidth = $state<number | null>(null);
 }
 
 export class ViewerState {
