@@ -24,14 +24,14 @@
   const nodeTypes = { declared: DeclaredNode };
   /** The smallest grid cell, in screen pixels, still drawn. */
   const GRID_SHOWN = 8;
-  const state = v.project;
-  const graph = $derived(state.graph);
-  const selected = $derived(state.selected);
-  const camera = $derived(state.camera);
-  const cell = $derived(state.unit * camera.zoom);
+  const project = v.project;
+  const graph = $derived(project.graph);
+  const selected = $derived(project.selected);
+  const camera = $derived(project.camera);
+  const cell = $derived(project.unit * camera.zoom);
   const gridCell: Attachment<HTMLElement> = (canvas) => {
     const measured = Number.parseFloat(getComputedStyle(canvas).getPropertyValue("--grid"));
-    if (measured) state.unit = measured;
+    if (measured) project.unit = measured;
   };
 
   /** Where each declared Artifact is drawn. */
@@ -57,7 +57,7 @@
 
   function clicked(name: string) {
     if (v.pointing) void v.point(name);
-    else state.selected = selected === name ? null : name;
+    else project.selected = selected === name ? null : name;
   }
 
   let canvas: HTMLElement | undefined;
@@ -73,7 +73,7 @@
   function drag(event: PointerEvent) {
     if (!(event.currentTarget as HTMLElement).hasPointerCapture(event.pointerId)) return;
     const box = canvas?.getBoundingClientRect();
-    if (box) state.panelWidth = clampWidth(box.right - event.clientX, box.width);
+    if (box) project.panelWidth = clampWidth(box.right - event.clientX, box.width);
   }
 
   /** An Artifact reference in an eval's criteria (D-VIEW-5): while pointing it points that
@@ -87,7 +87,7 @@
         void v.point(name);
         return;
       }
-      state.selected = name;
+      project.selected = name;
       const box = canvas?.getBoundingClientRect();
       if (!box) return;
       const zoom = flow.getZoom();
@@ -106,7 +106,7 @@
 </script>
 
 <div class="declared" style:--panel-min={`${MIN}px`} style:--graph-keep={`${KEEP}px`}
-  style:--panel-width={state.panelWidth === null ? null : `${state.panelWidth}px`}>
+  style:--panel-width={project.panelWidth === null ? null : `${project.panelWidth}px`}>
   <div class="tools" class:docked={!!shown}>
     <GraphTools zoom={camera.zoom} showFind={false} act={graph ? {
       zoomBy: (factor) => void flow.setZoom(Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, flow.getZoom() * factor))),
@@ -123,12 +123,12 @@
       style:background-position="{camera.x}px {camera.y}px"
       {@attach gridCell}
     >
-      {#if state.error}<p class="error">{state.error}</p>{/if}
+      {#if project.error}<p class="error">{project.error}</p>{/if}
       {#if graph}
         <SvelteFlow
           bind:nodes
           bind:edges
-          bind:viewport={state.camera}
+          bind:viewport={project.camera}
           {nodeTypes}
           fitView
           fitViewOptions={{ maxZoom: 1 }}
