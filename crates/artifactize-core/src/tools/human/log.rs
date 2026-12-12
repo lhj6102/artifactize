@@ -351,16 +351,13 @@ impl Lines {
             return;
         }
         self.pending.extend_from_slice(bytes);
-        while let Some(newline) = self.pending.iter().position(|byte| *byte == b'\n') {
-            let line: Vec<u8> = self.pending.drain(..=newline).collect();
-            self.shared
-                .line(self.stream, crate::platform::output_line(&line));
+        let mut remaining = self.pending.as_slice();
+        while let Some((line, rest)) = crate::platform::output_piece(remaining, LINE_BYTES) {
+            self.shared.line(self.stream, line);
+            remaining = rest;
         }
-        while self.pending.len() >= LINE_BYTES {
-            let end = piece(&self.pending);
-            let piece: Vec<u8> = self.pending.drain(..end).collect();
-            self.shared.line(self.stream, &piece);
-        }
+        // Move the partial line once, not the entire unread suffix after every newline.
+        self.pending.drain(..self.pending.len() - remaining.len());
     }
 
     /// The stream closed: its last line, if it had no newline.
@@ -375,16 +372,6 @@ impl Lines {
 impl Shared {
     fn watched(&self) -> bool {
         self.watch.is_some()
-    }
-}
-
-/// Where a long line's first piece ends: [`LINE_BYTES`] in, moved back so that a character
-/// cut in two stays whole for the next piece.
-fn piece(bytes: &[u8]) -> usize {
-    let end = LINE_BYTES.min(bytes.len());
-    match std::str::from_utf8(&bytes[..end]) {
-        Err(error) if error.error_len().is_none() && error.valid_up_to() > 0 => error.valid_up_to(),
-        _ => end,
     }
 }
 

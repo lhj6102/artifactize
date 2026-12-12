@@ -206,12 +206,14 @@ pub(crate) async fn remove_run_directories(state: &Path, ids: Vec<RunId>) -> Res
 
 fn read_saved_runs(db: &mut Connection) -> Result<Vec<SavedRun>, Error> {
     let transaction = db.transaction()?;
+    // The writer installed run_page on open. Sort its small entries in admission order
+    // rather than reading every Run's validation JSON in table order after each verify.
     let mut statement = transaction.prepare(
         "SELECT r.id, r.repo, r.status,
                 CASE WHEN json_valid(r.data) THEN json_extract(r.data,'$.completedAt') END,
                 EXISTS(SELECT 1 FROM requests q WHERE q.run_id=r.id
                        AND q.status IN ('QUEUED','RUNNING','WAITING_HUMAN','DEFERRED'))
-         FROM runs r
+         FROM runs r INDEXED BY run_page
          ORDER BY r.rowid DESC",
     )?;
     let mut runs = Vec::new();

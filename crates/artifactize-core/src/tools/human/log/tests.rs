@@ -51,6 +51,28 @@ fn output_arrives_as_lines_of_its_own_stream() {
 }
 
 #[test]
+fn crlf_at_the_piece_boundary_does_not_add_a_blank_line() {
+    for length in [LINE_BYTES - 1, LINE_BYTES] {
+        let (sink, mut events) = channel();
+        let run = sink.start(&request(), "dump", "app");
+        let mut out = run.lines(Stream::Stdout);
+        let text = "a".repeat(length);
+        out.push(text.as_bytes());
+        out.push(b"\r");
+        out.push(b"\n\r\nlast");
+        out.finish();
+        assert_eq!(
+            drain(&mut events)[1..],
+            [
+                line(Stream::Stdout, &text),
+                line(Stream::Stdout, ""),
+                line(Stream::Stdout, "last"),
+            ]
+        );
+    }
+}
+
+#[test]
 fn a_line_without_newline_shows_in_pieces_that_keep_characters_whole() {
     let (sink, mut events) = channel();
     let run = sink.start(&request(), "dump", "app");

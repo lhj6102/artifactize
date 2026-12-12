@@ -19,10 +19,10 @@ pub(super) const REQUEST_LIST_INDEX: &str =
     "CREATE INDEX IF NOT EXISTS request_attempt_repo ON request_attempts(repo)";
 
 /// Additive indexes that eliminate full-table scans on repository attempt listing, active
-/// executions, reuse history collection, and open-Run lookups without changing the state
-/// schema version. Each entry is applied in its own short `IMMEDIATE` transaction with a
-/// `PASSIVE` WAL checkpoint so upgrading a large database stays incremental.
-pub(super) const ADDITIVE_INDEXES: [(&str, &str); 4] = [
+/// executions, reuse history collection, open-Run lookups and Run pages without changing
+/// the state schema version. Each entry is applied in its own `IMMEDIATE` transaction with
+/// a `PASSIVE` WAL checkpoint so upgrading a large database stays incremental.
+pub(super) const ADDITIVE_INDEXES: &[(&str, &str)] = &[
     ("request_attempt_repo", REQUEST_LIST_INDEX),
     (
         "active_execution_owner",
@@ -36,15 +36,8 @@ pub(super) const ADDITIVE_INDEXES: [(&str, &str); 4] = [
         "open_runs",
         "CREATE INDEX IF NOT EXISTS open_runs ON runs(id) WHERE status IN ('RUNNING','WAITING_HUMAN')",
     ),
-];
-
-/// Names of the additive indexes ensured on every writable open so already-initialized
-/// databases can take a read-only fast path without acquiring a write lock.
-pub(super) const ADDITIVE_INDEX_NAMES: [&str; 4] = [
-    ADDITIVE_INDEXES[0].0,
-    ADDITIVE_INDEXES[1].0,
-    ADDITIVE_INDEXES[2].0,
-    ADDITIVE_INDEXES[3].0,
+    ("run_page", super::runs::PAGE_INDEX),
+    ("run_page_repo", super::runs::REPO_PAGE_INDEX),
 ];
 
 /// Install the index on first repository-scoped listing of state written by an older build.

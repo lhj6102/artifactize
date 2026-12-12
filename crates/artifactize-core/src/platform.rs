@@ -182,6 +182,32 @@ pub(crate) fn output_line(bytes: &[u8]) -> &[u8] {
         .unwrap_or(bytes)
 }
 
+/// Take one line or a bounded piece of an unfinished program output stream. Keep a
+/// possible CRLF and an incomplete UTF-8 character together across reads. When a piece
+/// fits exactly, wait for its terminator rather than displaying an extra empty line.
+pub(crate) fn output_piece(bytes: &[u8], limit: usize) -> Option<(&[u8], &[u8])> {
+    assert!(limit > 0, "an output piece must be able to make progress");
+    let window = &bytes[..bytes.len().min(limit)];
+    if let Some(end) = window.iter().position(|byte| *byte == b'\n') {
+        return Some((output_line(&bytes[..=end]), &bytes[end + 1..]));
+    }
+    let tail = bytes.get(limit..)?;
+    let ending = match tail {
+        [] | [b'\r'] => return None,
+        [b'\n', ..] => 1,
+        [b'\r', b'\n', ..] => 2,
+        _ => 0,
+    };
+    if ending > 0 {
+        return Some((output_line(&bytes[..limit + ending]), &tail[ending..]));
+    }
+    let end = match std::str::from_utf8(window) {
+        Err(error) if error.error_len().is_none() && error.valid_up_to() > 0 => error.valid_up_to(),
+        _ => limit,
+    };
+    Some(bytes.split_at(end))
+}
+
 /// Decode one native tool path line. Unix paths may end in a literal carriage return;
 /// only Windows accepts CRLF as the line terminator rather than part of the path.
 pub(crate) fn path_from_line(bytes: &[u8]) -> std::path::PathBuf {

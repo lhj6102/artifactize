@@ -24,7 +24,9 @@ pub(crate) fn target_is_dir(path: &Path) -> bool {
     path.is_dir()
 }
 
-pub(crate) use artifactize_foundation::platform::paths::{canonical_target, resolve_target};
+pub(crate) use artifactize_foundation::platform::paths::{
+    PathInspection, canonical_target, resolve_target,
+};
 
 fn open_directory_no_links(path: &Path) -> io::Result<File> {
     let resolved = super::resolve_system_aliases(path)?;
@@ -203,6 +205,11 @@ pub(crate) enum LinkedPath {
 /// (and on Windows the volume prefix): no `..`, and no existing component that is a link,
 /// a reparse point or another special entry. Missing components are allowed.
 pub(crate) fn absolute_without_links(path: &Path) -> Result<PathBuf, LinkedPath> {
+    // Windows can fold away `..` while making an ordinary path absolute. Inspect the
+    // caller's components first, as well as the resulting path below.
+    if path.components().any(|part| part == Component::ParentDir) {
+        return Err(LinkedPath::ParentTraversal);
+    }
     let absolute = std::path::absolute(path).map_err(LinkedPath::Io)?;
     let mut current = PathBuf::new();
     for component in absolute.components() {

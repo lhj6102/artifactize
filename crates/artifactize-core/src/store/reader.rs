@@ -271,10 +271,7 @@ impl Cache {
         pinned: Option<&RunId>,
     ) -> Result<Vec<RunSummary>, Error> {
         let paths = paths.map(|paths| paths.iter().map(platform::path_text).collect::<Vec<_>>());
-        let repos = paths
-            .map(|paths| serde_json::to_string(&paths))
-            .transpose()?;
-        let mut runs = super::runs::page(db, state, repos.as_deref(), limit, offset, pinned)?;
+        let mut runs = super::runs::page(db, state, paths.as_deref(), limit, offset, pinned)?;
         // A Run whose record the catalog could not decode is listed with why.
         for run in &mut runs {
             run.unreadable = self

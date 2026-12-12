@@ -368,13 +368,16 @@ fn is_wal_and_indexed(db: &rusqlite::Connection) -> Result<bool, Error> {
     if !mode.eq_ignore_ascii_case("wal") {
         return Ok(false);
     }
-    let expected = store::migrations::ADDITIVE_INDEX_NAMES.len() as i64;
+    let names: Vec<_> = store::migrations::ADDITIVE_INDEXES
+        .iter()
+        .map(|(name, _)| name)
+        .collect();
     let present: i64 = db.query_row(
         "SELECT count(*) FROM sqlite_master WHERE type='index' AND name IN (SELECT value FROM json_each(?))",
-        [serde_json::to_string(&store::migrations::ADDITIVE_INDEX_NAMES)?],
+        [serde_json::to_string(&names)?],
         |row| row.get(0),
     )?;
-    Ok(present == expected)
+    Ok(present == names.len() as i64)
 }
 
 pub(in crate::store) fn schema_initialized(

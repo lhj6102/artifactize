@@ -39,8 +39,46 @@ impl RunSummary {
     }
 }
 
-/// A page of Runs with their saved request-state counts, in one read-only snapshot and from
-/// columns alone: no record is decoded, so a page costs the same however large its Runs are.
+// Keep these expressions identical in the query and both indexes. SQLite can return the
+// whole projection from the index, without fetching the Run's validation and evidence.
+// Guard the JSON so a damaged audit record cannot prevent opening the store for writes.
+macro_rules! summary_columns {
+    () => {
+        "CASE WHEN json_valid(data) THEN json_extract(data,'$.createdAt') END,
+         id,status,
+         CASE WHEN json_valid(data) THEN json_extract(data,'$.completedAt') END,
+         CASE WHEN json_valid(data) THEN json_extract(data,'$.comment') END"
+    };
+}
+
+// The monitor's global catalog also needs the recorded checkout and the state from
+// the audit JSON (not the status column). Keep its projection in the global index only.
+macro_rules! catalog_metadata {
+    () => {
+        "CASE WHEN json_valid(data) AND typeof(repo)='text' THEN json_object(
+            'repoPath',repo,'status',json_extract(data,'$.status'),'createdAt',json_extract(data,'$.createdAt'),
+            'completedAt',json_extract(data,'$.completedAt'),'comment',json_extract(data,'$.comment'),
+            'error',CASE coalesce(json_type(data,'$.error'),'null') WHEN 'text' THEN '' WHEN 'null' THEN NULL ELSE 0 END,
+            'commonDir',json_extract(data,'$.commonDir'),'worktreePath',json_extract(data,'$.worktreePath'),
+            'branch',json_extract(data,'$.branch')) END"
+    };
+}
+
+pub(super) const CATALOG_METADATA: &str = catalog_metadata!();
+pub(super) const PAGE_INDEX: &str = concat!(
+    "CREATE INDEX IF NOT EXISTS run_page ON runs(",
+    summary_columns!(),
+    ",repo,",
+    catalog_metadata!(),
+    ")"
+);
+pub(super) const REPO_PAGE_INDEX: &str = concat!(
+    "CREATE INDEX IF NOT EXISTS run_page_repo ON runs(repo,",
+    summary_columns!(),
+    ")"
+);
+
+/// A page of Runs with their saved request-state counts, in one read-only snapshot.
 /// `status` and `run show` report the records that do not read. No repository discovery.
 pub async fn read_runs(
     state: &Path,
@@ -72,10 +110,6 @@ pub async fn read_scoped_runs(
                 .collect::<Result<Vec<_>, String>>()
         })
         .transpose()?;
-    let repos = repos
-        .map(|paths| serde_json::to_string(&paths))
-        .transpose()
-        .map_err(|error| error.to_string())?;
     check_files(&state)?;
     if !state
         .join(DATABASE)
@@ -111,7 +145,7 @@ pub async fn read_scoped_runs(
 pub(super) fn page(
     db: &rusqlite::Connection,
     state: &Path,
-    repos: Option<&str>,
+    repos: Option<&[String]>,
     limit: u32,
     offset: u32,
     pinned: Option<&crate::types::RunId>,
@@ -124,33 +158,42 @@ pub(super) fn page(
 fn listed(
     db: &rusqlite::Connection,
     state: &Path,
-    repos: Option<&str>,
+    repos: Option<&[String]>,
     limit: u32,
     offset: u32,
     pinned: Option<&crate::types::RunId>,
 ) -> Result<Vec<RunSummary>, Error> {
-    let mut statement = db.prepare_cached(
+    // A nullable OR or a list subquery for a single checkout prevents an ordered seek.
+    let (scope, filter) = match repos {
+        None => ("1", None),
+        Some([]) => return Ok(Vec::new()),
+        Some([repo]) => ("repo=?1", Some(repo.clone())),
+        Some(paths) => (
+            "repo IN (SELECT value FROM json_each(?1))",
+            Some(serde_json::to_string(paths)?),
+        ),
+    };
+    let columns = summary_columns!();
+    let mut statement = db.prepare_cached(&format!(
         "WITH page AS (
-         SELECT id,repo,json_extract(data,'$.createdAt') created,json_extract(data,'$.completedAt') completed,status,rowid serial,json_extract(data,'$.comment') comment
-         FROM runs WHERE (?1 IS NULL OR repo IN (SELECT value FROM json_each(?1)))
-         ORDER BY json_extract(data,'$.createdAt') DESC,rowid DESC LIMIT ?2 OFFSET ?3)
-         SELECT id,repo,created,completed,status,0,serial,comment FROM page UNION ALL
-         SELECT id,repo,json_extract(data,'$.createdAt'),json_extract(data,'$.completedAt'),status,1,rowid,json_extract(data,'$.comment') FROM runs
-         WHERE id=?4 AND id NOT IN (SELECT id FROM page)
-         AND (?1 IS NULL OR repo IN (SELECT value FROM json_each(?1))) ORDER BY 3 DESC,7 DESC",
-    )?;
+            SELECT {columns},repo,rowid FROM runs WHERE {scope}
+            ORDER BY 1 DESC,7 DESC LIMIT ?2 OFFSET ?3
+         ) SELECT * FROM page UNION ALL
+         SELECT {columns},repo,rowid FROM runs WHERE id=?4 AND {scope}
+           AND id NOT IN (SELECT id FROM page) ORDER BY 1 DESC,7 DESC"
+    ))?;
     let runs = statement
-        .query_map(params![repos, limit, offset, pinned], |row| {
+        .query_map(params![filter, limit, offset, pinned], |row| {
             Ok(RunSummary {
-                id: row.get(0)?,
-                repo_path: super::path_column(row, 1)?,
-                created_at: row.get(2)?,
+                id: row.get(1)?,
+                repo_path: super::path_column(row, 5)?,
+                created_at: row.get(0)?,
                 completed_at: row.get(3)?,
-                status: row.get(4)?,
+                status: row.get(2)?,
                 // Only a comment that reads is shown; the Run's audit reports a record that
                 // does not.
                 comment: row
-                    .get::<_, Option<String>>(7)?
+                    .get::<_, Option<String>>(4)?
                     .and_then(|comment| comment.parse().ok()),
                 counts: BTreeMap::new(),
                 unreadable: Vec::new(),
@@ -162,15 +205,32 @@ fn listed(
     Ok(runs)
 }
 
-/// Fill in each Run's request counts by saved status, and the status they show it with.
-fn count(db: &rusqlite::Connection, runs: &mut [RunSummary]) -> Result<(), Error> {
-    let ids: Vec<_> = runs.iter().map(|run| run.id.clone()).collect();
-    let mut counts: BTreeMap<crate::types::RunId, BTreeMap<crate::types::RequestStatus, u64>> =
-        BTreeMap::new();
+type Counts = BTreeMap<crate::types::RequestStatus, u64>;
+
+/// Jump to each distinct status in the existing (status,run_id) index, then count only
+/// the matching ranges. This also finds unknown status text on the requested Runs, without
+/// reading request bodies or maintaining a second index on every request transition.
+pub(super) fn request_counts(
+    db: &rusqlite::Connection,
+    ids: &[&crate::types::RunId],
+) -> Result<BTreeMap<crate::types::RunId, Counts>, Error> {
+    let mut counts = BTreeMap::<_, Counts>::new();
+    if ids.is_empty() {
+        return Ok(counts);
+    }
     let mut statement = db.prepare_cached(
-        "SELECT run_id,status,count(*) FROM requests WHERE run_id IN (SELECT value FROM json_each(?1)) GROUP BY run_id,status",
+        "WITH RECURSIVE statuses(s) AS (
+            SELECT min(status) FROM requests
+            UNION ALL
+            SELECT (SELECT min(status) FROM requests WHERE status>s) FROM statuses WHERE s IS NOT NULL
+         ), totals AS MATERIALIZED (
+            SELECT value AS run_id, s AS status,
+                   (SELECT count(*) FROM requests WHERE status=s AND run_id=value) AS total
+            FROM json_each(?1) CROSS JOIN statuses WHERE s IS NOT NULL
+         )
+         SELECT run_id,status,total FROM totals WHERE total>0",
     )?;
-    let rows = statement.query_map([serde_json::to_string(&ids)?], |row| {
+    let rows = statement.query_map([serde_json::to_string(ids)?], |row| {
         Ok((
             row.get::<_, crate::types::RunId>(0)?,
             row.get::<_, crate::types::RequestStatus>(1)?,
@@ -182,6 +242,13 @@ fn count(db: &rusqlite::Connection, runs: &mut [RunSummary]) -> Result<(), Error
         let count = u64::try_from(count).expect("COUNT(*) is nonnegative");
         counts.entry(run).or_default().insert(status, count);
     }
+    Ok(counts)
+}
+
+/// Fill in each Run's request counts by saved status, and the status they show it with.
+fn count(db: &rusqlite::Connection, runs: &mut [RunSummary]) -> Result<(), Error> {
+    let ids = runs.iter().map(|run| &run.id).collect::<Vec<_>>();
+    let mut counts = request_counts(db, &ids)?;
     for run in runs {
         run.counts = counts.remove(&run.id).unwrap_or_default();
         run.status = run
