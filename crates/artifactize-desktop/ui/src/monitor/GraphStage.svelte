@@ -14,9 +14,12 @@
     const stage = (event.currentTarget as HTMLElement).closest(".stage");
     if (!stage) return;
     event.preventDefault();
+    // The Detail stands --editor-gap in from the area's right edge; its left edge follows the
+    // pointer.
+    const gap = parseFloat(getComputedStyle(stage).getPropertyValue("--editor-gap")) || 0;
     const drag = (moved: MouseEvent) => {
       const room = stage.getBoundingClientRect();
-      app.detailWidth = clampWidth(room.right - moved.clientX, room.width);
+      app.detailWidth = clampWidth(room.right - gap - moved.clientX, room.width - gap);
     };
     const drop = () => {
       window.removeEventListener("mousemove", drag);
@@ -67,7 +70,7 @@
   style:--detail-min="{MIN}px"
   style:--graph-keep="{KEEP}px"
   style:--detail-width={app.detailWidth === null ? null : `${app.detailWidth}px`}
-  style:--detail-cover={detail ? "var(--dock-width)" : null}
+  style:--detail-cover={detail ? "calc(var(--dock-width) + var(--editor-gap))" : null}
   {@attach graphTop}
 >
   {@render children()}
@@ -83,32 +86,36 @@
 <style>
   /* The graph's own layers (canvas, Detail) stack inside the stage, so none of them covers the
    * divider's grab zone on the graph's side, and the Detail never sits beside the Pane. */
-  /* The Detail's width, as the dock takes it: a drag's, or its default, within its bounds. */
+  /* The Detail's width, as the dock takes it: a drag's, or its default, within its bounds, the
+   * graph it keeps visible measured to its left past its --editor-gap margin. */
   .stage {
-    --dock-width: min(clamp(var(--detail-min), var(--detail-width, min(46%, 680px)), 100%), max(0px, calc(100% - var(--graph-keep))));
+    --dock-width: min(clamp(var(--detail-min), var(--detail-width, min(46%, 680px)), 100%), max(0px, calc(100% - var(--graph-keep) - var(--editor-gap))));
     position: relative;
     isolation: isolate;
     height: 100%;
     min-height: 0;
     min-width: 0;
   }
-  /* The inspector: a panel docked at the graph's right edge, panel meeting panel at a line,
-   * with the graph visible on its left. It sets its own width, by default or by a drag, within
-   * the graph's area (as detail-width.ts fits a drag); its content never sizes it, and wraps or
-   * scrolls in its own boxes. */
-  /* From the graph's top (--graph-top, the stage header's bottom) to the area's bottom; under
-   * the header row alone until a graph is drawn. No accent line marks focus in it (D-MAIN-1). */
+  /* The inspector pops out over the graph's right (D-INS-1): a pane of glass --editor-gap in
+   * from the graph's top (--graph-top, the stage header's bottom), the area's right edge and
+   * its bottom (the bar), blurring what lies under it (D-SYS-2). It sets its own width, by
+   * default or by a drag, within the graph's area (as detail-width.ts fits a drag); its content
+   * never sizes it, and wraps or scrolls in its own boxes. Under the header row alone until a
+   * graph is drawn. No accent line marks focus in it (D-MAIN-1). */
   .dock {
     position: absolute;
     z-index: 20;
-    top: var(--graph-top, 32px);
-    right: 0;
-    bottom: 0;
+    top: calc(var(--graph-top, 32px) + var(--editor-gap));
+    right: var(--editor-gap);
+    bottom: var(--editor-gap);
     width: var(--dock-width);
     contain: inline-size;
     overflow: hidden;
-    border-top: 1px solid var(--line-panel);
-    border-left: 1px solid var(--line-panel);
+    background: var(--glass-sheen), var(--surface-panel);
+    border-radius: var(--radius-panel);
+    box-shadow: 0 8px 24px var(--scrim), inset 0 0 0 1px var(--line-panel), inset 0 1px 0 var(--glass-highlight);
+    -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(1.3);
+    backdrop-filter: blur(var(--glass-blur)) saturate(1.3);
   }
   .edge {
     position: absolute;

@@ -96,6 +96,7 @@
 <span class="callout" style="left: 1100px; top: 390px">8</span>
 <span class="callout" style="left: 1100px; top: 470px">9</span>
 </div>
+</div>
 <figcaption>Stage 1280 × 760. The Agents tab with Claude chosen and signed in: one list of agents and API providers at the left, the chosen one's setup at the right.</figcaption>
 </figure>
 
@@ -147,6 +148,7 @@
 <span class="callout" style="left: 1100px; top: 360px">12</span>
 <span class="callout" style="left: 1100px; top: 500px">13</span>
 </div>
+</div>
 <figcaption>Stage 1280 × 760. Agent setups in different states: Codex signing in (what finishes it by hand folded), Antigravity signed in and Chat only, OpenCode not installed, and pi signed in and ready for Chat; OpenCode and pi are Chat only, as no reviewer harness exists for them yet. The figure stacks four setups that the app shows one at a time, as excerpts: each also has its Models and Workspace trust, as in the first figure.</figcaption>
 </figure>
 
@@ -186,6 +188,7 @@
 </div>
 <span class="callout" style="left: 1100px; top: 112px">14</span>
 <span class="callout" style="left: 1100px; top: 300px">15</span>
+</div>
 </div>
 <figcaption>Stage 1280 × 760. API provider setups: an OpenAI key read from the environment, and the form of my-vllm, a saved custom provider. The figure stacks two setups that the app shows one at a time, as excerpts: each also has its Models, as in the first figure.</figcaption>
 </figure>
@@ -227,6 +230,7 @@
 <span class="callout" style="left: 1030px; top: 196px">24</span>
 <span class="callout" style="left: 1030px; top: 290px">25</span>
 </div>
+</div>
 <figcaption>Stage 1280 × 760. The MCP tab: the built-in Artifactize server pinned first, turned off for the project shop, then the person's servers, one of them off.</figcaption>
 </figure>
 
@@ -259,6 +263,7 @@
 <span class="callout" style="left: 860px; top: 150px">26</span>
 <span class="callout" style="left: 860px; top: 330px">27</span>
 </div>
+</div>
 <figcaption>Stage 1280 × 760. Editing docs-search, an HTTP server Antigravity does not take: its saved header by its name alone, and the projects it is for. HTTP stays chosen as it was saved; SSE is unavailable.</figcaption>
 </figure>
 
@@ -289,6 +294,7 @@
   </div>
 </div>
 <span class="callout" style="left: 740px; top: 128px">16</span>
+</div>
 </div>
 <figcaption>Stage 1280 × 760. The Review tab: the sign-off idle grace, in the field that changes it, in a dialog of the same size as every other tab's.</figcaption>
 </figure>
@@ -333,6 +339,7 @@
 <span class="callout" style="left: 860px; top: 190px">20</span>
 <span class="callout" style="left: 860px; top: 400px">21</span>
 </div>
+</div>
 <figcaption>Stage 1280 × 760. The Usage tab: what Chat's agents reported they cost by agent, by project and by day, apart from the tokens Agent evals spent.</figcaption>
 </figure>
 
@@ -362,6 +369,7 @@
   </div>
 </div>
 <span class="callout" style="left: 740px; top: 128px">22</span>
+</div>
 </div>
 <figcaption>Stage 1280 × 760. The Notifications tab, the choice off as it starts: one checkbox, in a dialog of the same size as every other tab's.</figcaption>
 </figure>
@@ -412,6 +420,7 @@
 <span class="callout" style="left: 1060px; top: 172px">31</span>
 <span class="callout" style="left: 860px; top: 236px">32</span>
 <span class="callout" style="left: 860px; top: 470px">33</span>
+</div>
 </div>
 <figcaption>Stage 1280 × 760. The Schedules tab: one line saying when schedules run, a schedule that is on with its history (a RED Run an agent was asked to fix, a time missed while the app was closed, a GREEN Run), one that is off with a Run that could not start, and the New schedule form under the list.</figcaption>
 </figure>
@@ -469,6 +478,7 @@
 <span class="callout" style="left: 700px; top: 124px">17</span>
 <span class="callout" style="left: 700px; top: 230px">18</span>
 </div>
+</div>
 <figcaption>Stage 1280 × 760. The Team store tab while GitHub waits for its code (top), and signed in as an owner of the team in use (below): the figure stacks the two states that the app shows one at a time.</figcaption>
 </figure>
 
@@ -513,7 +523,7 @@
   <dt id="D-SET-2">D-SET-2</dt>
   <dd>The tabs are text, in this order: Agents, MCP, Usage, Review, Notifications, Schedules, Team store; <code>--ink-2</code>, the active one <code>--ink</code> at the same weight with a 2px <code>--current-mark</code> line below (D-SYS-13); a click on one shows that tab; they are a tab list: the active tab takes keyboard focus as a control, with the 2px <code>--focus</code> ring (D-SYS-7), and the active one is read aloud as selected. <span class="avoid">pill tabs; the active tab filled; a separate tab for Chat agents or for providers.</span></dd>
   <dt id="D-SET-3">D-SET-3</dt>
-  <dd>Agents is two columns: a 240px list and the chosen entry's setup at its right. The list holds two groups, each under a group label (<code>--text-label</code>, semibold, uppercase, <code>--ink-2</code>): <i>Agents</i> (the built-in agents in the catalog's order, then Registry agents, then custom agents, then <code>+ Add from Registry</code> and <code>+ Custom agent</code>) and <i>API providers</i> (OpenAI, Anthropic, Gemini API, then custom providers by name, then <code>+ Custom provider</code>); each <code>+</code> row is the add icon and its words in <code>--ink-2</code> (D-SYS-8). An entry's row is one <code>--row</code>: an 8px connection dot, its name, and at the right what it can do, <i>Chat</i> then <i>Review</i>, as words at <code>--text-small</code>. The dot is filled <code>--ink</code> when the entry is connected (its CLI signed in, or its key or endpoint set), a hollow ring when it is not, <code>--yellow</code> while it signs in and <code>--red</code> on an error. A capability word is <code>--ink-2</code> when usable now and <code>--ink-3</code> when the entry has it but cannot use it yet (signed out, CLI not installed, or too old); a capability the entry does not have is absent (Antigravity's row has <i>Chat</i> alone). The words are shown, never switched. The current row is the darker <code>--selection</code> row with its name in <code>--ink</code>, the others' in <code>--ink-2</code> (D-SYS-13). <span class="avoid">a dot in <code>--green</code> or another verdict colour for connected; a toggle, checkbox or switch for Chat or Review; a capability word for what the entry cannot do; cards per agent; two lists for the same agent.</span></dd>
+  <dd>Agents is two columns: a 240px list and the chosen entry's setup at its right. The list holds two groups, each under a group label (<code>--text-label</code>, semibold, uppercase, <code>--ink-2</code>): <i>Agents</i> (the built-in agents in the catalog's order, then Registry agents, then custom agents, then <code>+ Add from Registry</code> and <code>+ Custom agent</code>) and <i>API providers</i> (OpenAI, Anthropic, Gemini API, then custom providers by name, then <code>+ Custom provider</code>); each <code>+</code> row is the add icon and its words in <code>--ink-2</code> (D-SYS-8). An entry's row is one <code>--row</code>: an 8px connection dot, its name, and at the right what it can do, <i>Chat</i> then <i>Review</i>, as words at <code>--text-small</code>. The dot is filled <code>--ink</code> when the entry is connected (its CLI signed in, or its key or endpoint set), a hollow ring when it is not, <code>--yellow</code> while it signs in and <code>--red</code> on an error. A capability word is <code>--ink-2</code> when usable now and <code>--ink-3</code> when the entry has it but cannot use it yet (signed out, CLI not installed, or too old); a capability the entry does not have is absent (Antigravity's row has <i>Chat</i> alone). The words are shown, never switched. The current row is the dark blue <code>--selection</code> row with its name in <code>--ink</code>, the others' in <code>--ink-2</code> (D-SYS-13). <span class="avoid">a dot in <code>--green</code> or another verdict colour for connected; a toggle, checkbox or switch for Chat or Review; a capability word for what the entry cannot do; cards per agent; two lists for the same agent.</span></dd>
   <dt id="D-SET-4">D-SET-4</dt>
   <dd>Every setup, and MCP, Review, Notifications, Schedules and Team store, use one section anatomy: sections separated by <code>--line-group</code>, each under a section header row of the inspector's anatomy without the fold icon (D-INS-9: <code>--row</code> high, the name at <code>--text-small</code> semibold), then facts as a key/value grid (keys in <code>--ink-2</code>) or fields on <code>--surface-input</code> in a labelled grid, then the actions in one row of 24px buttons, with no line of description beyond the one a section's own rule gives it (what the grace is, D-SET-8; when an MCP change applies, D-SET-14; when schedules run, D-SET-15): what a normal state needs saying is a label or a fact. Team store shows its status or a result as one line in its tone (<code>--green</code> done, <code>--yellow</code> warning, <code>--red</code> failed, D-SET-7); Review shows, besides the line that says what the grace is, a line only when a save fails, in <code>--red</code>, and nothing after a save that succeeds, the field then holding the new grace (D-SET-8). <span class="avoid">a status in a coloured box; a description that repeats a section's name or its button.</span></dd>
   <dt id="D-SET-5">D-SET-5</dt>

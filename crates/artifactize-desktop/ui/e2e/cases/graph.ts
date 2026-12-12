@@ -101,7 +101,7 @@ export const scenarios: Scenario[] = [
 
   scenario({
     id: "graph-detail",
-    title: "a click on an Artifact docks its Detail at the graph's right edge without moving the camera; its tab lists its evals and folded Neighbours, an eval's tab shows its Summary, and the background closes it",
+    title: "a click on an Artifact pops out its Detail over the graph's right side without moving the camera; its tab lists its evals and folded Neighbours, an eval's tab shows its Summary, and the background closes it",
     journeys: ["J-DETAIL", "J-DETAIL-NEIGHBOURS", "J-DETAIL-SECTIONS", "J-GRAPH-CAMERA"],
     prepare: async (own) => {
       const fixture = await createRelease(own);
@@ -113,7 +113,7 @@ export const scenarios: Scenario[] = [
       const camera = await app.graph.cameraTool("Zoom out");
       assert.notEqual(camera, fitted, "Detail is opened from a non-fit camera");
       await app.graph.open("a:ship", "Artifact ship");
-      let detail = await app.detail.until((shown) => shown.docked, "the Detail docked at the graph's right edge");
+      let detail = await app.detail.until((shown) => shown.poppedOut, "the Detail popped out --editor-gap in from the graph's top, right and bottom");
       assert.deepEqual(detail.evals.map((row) => row.name), ["check"]);
       assert.deepEqual(detail.tabs, [], "the Artifact's own tab has no chips");
       assert.equal(await app.graph.camera(), camera, "opening the Detail leaves the camera where it was");

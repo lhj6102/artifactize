@@ -114,6 +114,7 @@
           </ul>
         {/if}
         <textarea
+          class="bare-field"
           rows="2"
           aria-label="Side chat message"
           placeholder="Ask about this chat…"

@@ -3,6 +3,12 @@
    lines separate panels, groups and fields, and colour means something only where it sits. */
 @import "./tokens.css";
 
+/* The sheen of a pane of glass: its highlight fading down from its top edge, too faint to read
+   as a gradient (D-SYS-2). Built from the tokens, as the design's mock.css builds it. */
+:root {
+  --glass-sheen: linear-gradient(to bottom, color-mix(in srgb, var(--glass-highlight) 22%, transparent), transparent 220px);
+}
+
 /* A graph node or edge takes its light's colour as --light: the colour the same status has in a
    list, a chip or a row (icons.ts names each light's icon). */
 .light-green { --light: var(--green); }
@@ -27,8 +33,13 @@ body,
   margin: 0;
 }
 
+/* The base layer (D-SYS-2): the window's backdrop, lit by two glows so faint and wide they read
+   as light falling on it, never as a gradient. */
 body {
-  background: var(--surface-app);
+  background:
+    radial-gradient(ellipse 140% 120% at 0% 0%, var(--glow-cool), transparent 85%),
+    radial-gradient(ellipse 120% 110% at 100% 100%, var(--glow-warm), transparent 85%),
+    var(--backdrop);
   color: var(--ink);
   font: var(--text-body) / 1.45 var(--font);
   /* Every number that aligns or changes (ages, times, counts, tokens, IDs) keeps its width. */
@@ -49,6 +60,10 @@ body {
 }
 :is(input, textarea, select):focus-visible {
   outline-offset: 2px;
+}
+/* A checked box is filled with the one blue of an active setting, its check bright (D-SYS-13). */
+input[type="checkbox"] {
+  accent-color: var(--active);
 }
 input[type="radio"] {
   appearance: none;
@@ -163,11 +178,11 @@ kbd {
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  background: var(--surface-raised);
+  background: var(--glass-sheen), var(--surface-raised);
   color: var(--ink);
   border: 1px solid var(--line-panel);
   border-radius: var(--radius-chip);
-  box-shadow: 0 8px 24px var(--scrim);
+  box-shadow: 0 8px 24px var(--scrim), inset 0 1px 0 var(--glass-highlight);
   padding: 16px;
   z-index: 51;
 }
@@ -294,10 +309,10 @@ kbd {
 }
 .menu {
   min-width: 200px;
-  background: var(--surface-raised);
+  background: var(--glass-sheen), var(--surface-raised);
   border: 1px solid var(--line-panel);
   border-radius: var(--radius-chip);
-  box-shadow: 0 8px 24px var(--scrim);
+  box-shadow: 0 8px 24px var(--scrim), inset 0 1px 0 var(--glass-highlight);
   padding: 4px;
   z-index: 60;
 }
@@ -324,28 +339,65 @@ kbd {
   margin: 4px 0;
 }
 
-/* Resizable panes meet at a panel line. The grab zone reaches 3px over both neighbouring
-   panes, so the divider stacks above them: a press on either side of the line starts the drag. */
+/* The divider between the floating Pane and the Main area is the --editor-gap itself (D-SYS-3):
+   transparent, it takes the drag across its whole width and shows the resize cursor alone,
+   never a highlight, under the pointer or while dragged (D-SYS-7). */
 .resizer {
-  width: 1px;
-  background: var(--line-panel);
+  flex: none;
+  width: var(--editor-gap);
+  background: transparent;
   position: relative;
   z-index: 1;
 }
-.resizer::after {
-  content: "";
-  position: absolute;
-  inset: 0 -3px;
-}
 .resizer[data-direction="vertical"] {
   width: auto;
-  height: 1px;
+  height: var(--editor-gap);
 }
-.resizer[data-direction="vertical"]::after {
-  inset: -3px 0;
+
+/* What floats over content blurs what lies under it, so it reads on any content (D-SYS-2). */
+.glass-blur,
+.dialog,
+.menu {
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(1.3);
+  backdrop-filter: blur(var(--glass-blur)) saturate(1.3);
 }
-.resizer[data-active] {
-  background: var(--accent);
+
+/* A floating pane of glass (D-SYS-2): the Pane, --editor-gap in from the window's top, its left
+   and the bar, its right gap the divider. A translucent fill with its sheen, a hairline all
+   round, a highlight along its top, rounded corners and a soft shadow. Docked over the still
+   backdrop, it does not blur. */
+.floating-pane {
+  box-sizing: border-box;
+  height: calc(100% - 2 * var(--editor-gap));
+  margin: var(--editor-gap) 0 var(--editor-gap) var(--editor-gap);
+  background: var(--glass-sheen), var(--surface-panel);
+  border-radius: var(--radius-panel);
+  box-shadow: 0 8px 24px var(--scrim), inset 0 0 0 1px var(--line-panel), inset 0 1px 0 var(--glass-highlight);
+  overflow: hidden;
+}
+
+/* A row of the Pane is a pill inset 6px from the Pane's sides with control corners, drawn
+   behind the row while the row itself, and its click, still spans the Pane's width
+   (D-SYS-13, J-PANE-ROWS). A row lights its pill by --pill: --surface-group under the pointer;
+   the chosen row (.pill-chosen) is a pill of blue glass inside its brighter hairline, which
+   hover never changes. */
+.pill-row {
+  position: relative;
+  isolation: isolate;
+}
+.pill-row::after {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  inset: 0 6px;
+  border-radius: var(--radius-control);
+  background: var(--pill, transparent);
+  box-shadow: var(--pill-edge, none);
+  pointer-events: none;
+}
+.pill-row.pill-chosen {
+  --pill: var(--glass-sheen), var(--selection);
+  --pill-edge: inset 0 0 0 1px var(--selection-edge);
 }
 
 /* A chip choice uses the same underline as a current tab. Chips that do not fit on one line wrap onto the next; they never widen their pane. */

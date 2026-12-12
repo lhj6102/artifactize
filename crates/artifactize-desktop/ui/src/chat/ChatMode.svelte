@@ -966,7 +966,7 @@
   <PaneGroup direction="horizontal" autoSaveId="chat-layout" class="columns">
     {#if app.paneShown}
       <Split id="chat-pane" order={1} defaultSize={20} minSize={PANE_MIN}>
-        <section class="pane" aria-label="Chats" bind:this={c.panes.pane}>
+        <section class="pane floating-pane" aria-label="Chats" bind:this={c.panes.pane}>
           <div class="top">
             {#if c.searching || c.query !== ""}
               <label class="search">
@@ -990,7 +990,7 @@
                 />
               </label>
             {:else}
-              <button class="row-button new" onclick={() => app.newChat()}><span class="lead"><Icon name="new-chat" /></span>New chat</button>
+              <button class="row-button pill-row new" onclick={() => app.newChat()}><span class="lead"><Icon name="new-chat" /></span>New chat</button>
               <button class="row-button tool" aria-label="Search chats" title="Search chats" bind:this={c.panes.searchTool} onclick={() => (c.searching = true)}><Icon name="find" /></button>
             {/if}
           </div>
@@ -1001,7 +1001,7 @@
             {#each folders as { project, members, agents, branch } (project)}
               {@const open = c.query.trim() !== "" || !c.folded.has(project)}
               <div class="project-row">
-                <button class="row-button project" aria-expanded={open} onclick={() => (c.folded.has(project) ? c.folded.delete(project) : c.folded.add(project))}>
+                <button class="row-button pill-row project" aria-expanded={open} onclick={() => (c.folded.has(project) ? c.folded.delete(project) : c.folded.add(project))}>
                   <span class="lead"><Icon name={open ? "folder-open" : "folder-closed"} /></span><span class="name">{project}</span>
                 </button>
                 <button class="row-button new-here" aria-label="New chat in {project}" title="New chat in {project}" onclick={() => void c.newChat(branch, true, project)}><Icon name="new-chat" /></button>
@@ -1011,7 +1011,7 @@
                   {#each members as item (item.id)}
                     {@const state = sessionState(item)}
                     <li class="session-row">
-                      <button class="row-button session" class:selected={c.selected === item.id} aria-current={c.selected === item.id ? "true" : undefined} onclick={() => void c.open(item.id)}>
+                      <button class="row-button pill-row session" class:selected={c.selected === item.id} class:pill-chosen={c.selected === item.id} aria-current={c.selected === item.id ? "true" : undefined} onclick={() => void c.open(item.id)}>
                         <span class="title">{item.title || "New chat"}</span>
                         {#if item.branch}<span class="branch">{item.branch}</span>{/if}
                         <span class="spacer"></span>
@@ -1025,7 +1025,7 @@
                     {@const autoDiscover = worktreeIndex < AUTO_DISCOVER_WORKTREES || session?.worktree === worktree}
                     {#each visible as item (item.id)}
                       <li>
-                        <button class="row-button session" disabled={c.openingAgentSessions.has(item.id)} onclick={() => void c.openAgentSession(worktree, item)}>
+                        <button class="row-button pill-row session" disabled={c.openingAgentSessions.has(item.id)} onclick={() => void c.openAgentSession(worktree, item)}>
                           <span class="title">{item.title}</span>
                           <span class="branch">{item.agentName}{#if agents.length > 1 && branch} · {branch}{/if}</span>
                           <span class="spacer"></span>
@@ -1040,15 +1040,15 @@
                           <p class="empty" role="status">Finding agent chats…</p>
                         {:else if listing && "sessions" in listing}
                           {#each listing.trustRequired as requirement (requirement.agentId)}
-                            <button class="row-button agent-discover" onclick={() => c.discoverWith(worktree, requirement)}>Find {requirement.agentName} chats{#if agents.length > 1 && branch} · {branch}{/if}</button>
+                            <button class="row-button pill-row agent-discover" onclick={() => c.discoverWith(worktree, requirement)}>Find {requirement.agentName} chats{#if agents.length > 1 && branch} · {branch}{/if}</button>
                           {/each}
                         {:else if listing}
                           <p class="empty" role="status">{listing.error}</p>
                         {/if}
                         {#if listing && listing !== "loading"}
-                          <button class="row-button agent-discover" disabled={c.refreshingAgentSessions.has(worktree)} onclick={() => void c.listAgentSessions(worktree, true)}>{c.refreshingAgentSessions.has(worktree) ? "Refreshing agent chats…" : "Refresh agent chats"}{#if agents.length > 1 && branch} · {branch}{/if}</button>
+                          <button class="row-button pill-row agent-discover" disabled={c.refreshingAgentSessions.has(worktree)} onclick={() => void c.listAgentSessions(worktree, true)}>{c.refreshingAgentSessions.has(worktree) ? "Refreshing agent chats…" : "Refresh agent chats"}{#if agents.length > 1 && branch} · {branch}{/if}</button>
                         {:else if !autoDiscover && listing === undefined}
-                          <button class="row-button agent-discover" onclick={() => void c.listAgentSessions(worktree, true)}>Find agent chats{#if agents.length > 1 && branch} · {branch}{/if}</button>
+                          <button class="row-button pill-row agent-discover" onclick={() => void c.listAgentSessions(worktree, true)}>Find agent chats{#if agents.length > 1 && branch} · {branch}{/if}</button>
                         {/if}
                       </li>
                     {/if}
@@ -1058,7 +1058,7 @@
             {/each}
             {#if !c.query.trim()}
               <!-- Any folder becomes a project, before its first Run (J-PROJECT-OPEN). -->
-              <button class="row-button open-folder" onclick={() => c.openFolder()}><span class="lead"><Icon name="folder" /></span>Open folder…</button>
+              <button class="row-button pill-row open-folder" onclick={() => c.openFolder()}><span class="lead"><Icon name="folder" /></span>Open folder…</button>
             {/if}
           </div>
         </section>
@@ -1478,13 +1478,12 @@
   }
   /* The sidebar (D-CHAT-1): the top row (New chat and Search), then each project a folder row
    * over its sessions, every row --row-pane high and chosen across the Pane's width. The
-   * new-chat icon and the folders stand on one x, the sessions' titles on the next. */
+   * new-chat icon and the folders stand on one x, the sessions' titles on the next. The Pane
+   * is a floating pane of glass (D-SYS-2), each row a pill inset from its sides (D-SYS-13). */
   .pane {
-    height: 100%;
     display: flex;
     flex-direction: column;
     min-height: 0;
-    background: var(--surface-panel);
   }
   .top {
     flex: none;
@@ -1522,11 +1521,13 @@
   .project-row:focus-within .new-here {
     opacity: 1;
   }
-  .new-here:hover {
+  /* The cell lies on its project's pill, which the pointer lights; it steps its ink alone. */
+  .row-button.new-here:hover {
+    background: none;
     color: var(--ink);
   }
   .project-row:hover .project {
-    background: var(--surface-group);
+    --pill: var(--surface-group);
   }
   .refused {
     margin: 0;
@@ -1558,7 +1559,7 @@
     font-size: var(--text-small);
   }
   .row-button:not(.selected):hover {
-    background: var(--surface-group);
+    --pill: var(--surface-group);
   }
   .row-button:focus-visible {
     outline: none;
@@ -1580,7 +1581,9 @@
     width: var(--row-pane);
     padding: 0;
   }
+  /* A stage tool (D-MAIN-1): the pointer steps its ink alone. */
   .top .tool:hover {
+    background: none;
     color: var(--ink);
   }
   .search {
@@ -1640,9 +1643,6 @@
   .session {
     padding-left: calc(var(--pad) + var(--icon) + 8px);
   }
-  .session.selected {
-    background: var(--selection);
-  }
   .session .title {
     flex: 0 1 auto;
     min-width: 0;
@@ -1683,7 +1683,7 @@
     position: relative;
   }
   .session-row:hover .session:not(.selected) {
-    background: var(--surface-group);
+    --pill: var(--surface-group);
   }
   .session-row:hover .age,
   .session-row:focus-within .age,
@@ -2033,7 +2033,10 @@
     overscroll-behavior: contain;
     border: 1px solid var(--line-panel);
     border-radius: var(--radius-control);
-    background: var(--surface-raised);
+    background: var(--glass-sheen), var(--surface-raised);
+    -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(1.3);
+    backdrop-filter: blur(var(--glass-blur)) saturate(1.3);
+    box-shadow: inset 0 1px 0 var(--glass-highlight);
   }
   .command {
     display: flex;
@@ -2100,6 +2103,13 @@
     border: 1px solid var(--line-group);
     border-radius: var(--radius-chip);
     background: var(--surface-input);
+  }
+  /* Floating over the graph, the reply card and the composer blur what lies under them, so
+   * they read on any content, and keep a field's dark face, without a shadow (D-SYS-2). */
+  .float .reply,
+  .float .box {
+    -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(1.3);
+    backdrop-filter: blur(var(--glass-blur)) saturate(1.3);
   }
   .reply-head {
     display: flex;

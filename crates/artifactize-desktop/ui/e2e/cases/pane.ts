@@ -67,7 +67,7 @@ export const scenarios: Scenario[] = [
       await app.graph.open("a:docs", "Artifact docs");
       const wider = await app.detail.widen(80);
       const placed = (await app.detail.placed())!;
-      assert.ok(placed.left > 0 && placed.right === 0, "within the main area, at its right edge");
+      assert.ok(placed.gap > 0 && placed.left > 0 && placed.right === placed.gap, `within the main area, --editor-gap in from its right edge: ${JSON.stringify(placed)}`);
       await app.detail.close();
       await app.detail.closed();
       await app.graph.open("a:docs", "Artifact docs");

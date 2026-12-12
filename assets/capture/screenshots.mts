@@ -10,8 +10,9 @@
 //   A. monitor.png — Verify: the example's branch expanded to its Runs in the Pane, the Run's
 //      graph with mixed verdicts (GREEN, RED, blocked, waiting for a person), and the waiting
 //      review count on the bottom bar.
-//   B. detail.png  — an Artifact's Detail docked over the graph on its Artifact tab: its evals
-//      with their verdicts, and the Artifact between its neighbours, unfolded.
+//   B. detail.png  — an Artifact's Detail floating over the right side of the graph, open on
+//      its Artifact tab: its evals with their verdicts, and the Artifact between its neighbours,
+//      unfolded.
 //   C. review.png  — switch to Review in the bottom bar, open the waiting sign-off and claim it,
 //      the filter widened to type:human so the Pane keeps it listed: its conversation with the
 //      instruction and tools, the notes tool's run line unfolded into its lines, an issue as a

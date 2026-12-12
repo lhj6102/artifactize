@@ -154,10 +154,12 @@
     list-style: none;
     max-height: min(240px, var(--raised-height, 240px));
     overflow: auto;
-    background: var(--surface-raised);
+    background: var(--glass-sheen), var(--surface-raised);
+    -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(1.3);
+    backdrop-filter: blur(var(--glass-blur)) saturate(1.3);
     border: 1px solid var(--line-panel);
     border-radius: var(--radius-control);
-    box-shadow: 0 2px 8px var(--scrim);
+    box-shadow: 0 2px 8px var(--scrim), inset 0 1px 0 var(--glass-highlight);
   }
   /* A long name is cut with an ellipsis inside its row. */
   .suggestions li {

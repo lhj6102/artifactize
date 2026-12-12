@@ -2,13 +2,20 @@
    and radius is a token of tokens.css: this sheet names roles, never values. The UI's own
    stylesheets follow the same anatomy (the D- rules of each page say what must hold). */
 
+/* The window, the base layer: one dark backdrop lit by two glows, the Main area lying on it with
+   no frame of its own and the bottom bar a solid baseline along its bottom. The Pane and the
+   Detail float over it as panes of glass. */
 .m-window {
   display: grid;
   grid-template-rows: minmax(0, 1fr) var(--bar-height);
+  box-sizing: border-box;
   width: 100%;
   height: 100%;
   overflow: hidden;
-  background: var(--surface-app);
+  background:
+    radial-gradient(ellipse 140% 120% at 0% 0%, var(--glow-cool), transparent 85%),
+    radial-gradient(ellipse 120% 110% at 100% 100%, var(--glow-warm), transparent 85%),
+    var(--backdrop);
   color: var(--ink);
   font: var(--text-body) / 1.45 var(--font);
   text-align: left;
@@ -19,6 +26,8 @@
    text around it. Embedded SVG images cannot inherit CSS tokens, so check.mjs checks their
    stroke widths against --icon-stroke. index.html lists every icon by name. */
 :root {
+  /* The sheen of a pane of glass: its highlight fading down from the top edge. */
+  --glass-sheen: linear-gradient(to bottom, color-mix(in srgb, var(--glass-highlight) 22%, transparent), transparent 220px);
   --i-artifact: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='currentColor' stroke-width='1.0' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M5.2 1.8a1.1 1.1 0 0 1 1.6 0l3.4 3.4a1.1 1.1 0 0 1 0 1.6l-3.4 3.4a1.1 1.1 0 0 1-1.6 0L1.8 6.8a1.1 1.1 0 0 1 0-1.6z'/%3E%3C/svg%3E");
   --i-green: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='currentColor' stroke-width='1.0' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M2.5 6.5 5 9l4.5-6'/%3E%3C/svg%3E");
   --i-red: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='currentColor' stroke-width='1.0' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 3l6 6M9 3l-6 6'/%3E%3C/svg%3E");
@@ -154,9 +163,9 @@
 .m-window > .m-screen {
   grid-row: 1;
 }
-/* The modes and Settings: borderless cells as tall as the bar, each its icon over its word in
-   the bar's grey; the shown mode's cell is the bar's black, its icon and word white at the same
-   weight, over the bar's mark along its bottom; Settings is its icon alone. */
+/* The modes and Settings: borderless cells as tall as the bar, each its icon over its word in the
+   bar's grey; the shown mode's cell is tinted with the active blue, its icon and word white at
+   the same weight, over the bar's blue mark along its bottom; Settings is its icon alone. */
 .m-modes {
   display: flex;
   align-items: stretch;
@@ -328,14 +337,15 @@
   outline-offset: -1px;
 }
 
-/* The one screen: the Pane left, the Main area right, a panel line between them. */
+/* The one screen: the floating Pane left, the Main area right, the gap between them, which takes
+   the drag. */
 .m-screen {
   display: grid;
-  grid-template-columns: var(--pane-width, 280px) 1px minmax(0, 1fr);
+  grid-template-columns: var(--pane-width, 280px) var(--editor-gap) minmax(0, 1fr);
   min-height: 0;
 }
 .m-divider {
-  background: var(--line-panel);
+  background: transparent;
 }
 /* With the Pane hidden the Main area takes the window's width. */
 .m-screen.pane-hidden {
@@ -348,7 +358,18 @@
   flex-direction: column;
   min-height: 0;
   min-width: 0;
-  background: var(--surface-panel);
+}
+/* The Pane floats: a pane of glass a margin in from the window's top, left and the bar. */
+.m-pane {
+  margin: var(--editor-gap) 0 var(--editor-gap) var(--editor-gap);
+  background: var(--glass-sheen), var(--surface-panel);
+  border-radius: var(--radius-panel);
+  box-shadow: 0 8px 24px var(--scrim), inset 0 0 0 1px var(--line-panel), inset 0 1px 0 var(--glass-highlight);
+  overflow: hidden;
+}
+/* The Main area is the base: it lies on the backdrop with no frame, fill or corner of its own. */
+.m-main {
+  background: transparent;
 }
 
 /* The Pane: Search, Branches, the Waiting stack. */
@@ -895,11 +916,13 @@
   right: 0;
   bottom: 0;
   width: var(--detail-width, 46%);
+  margin: var(--editor-gap);
   display: flex;
   flex-direction: column;
   min-height: 0;
-  background: var(--surface-panel);
-  border-left: 1px solid var(--line-panel);
+  background: var(--glass-sheen), var(--surface-panel);
+  border-radius: var(--radius-panel);
+  box-shadow: 0 8px 24px var(--scrim), inset 0 0 0 1px var(--line-panel), inset 0 1px 0 var(--glass-highlight);
   overflow: hidden;
 }
 .m-dock.focused .m-main-head h2 {
@@ -1293,8 +1316,8 @@
   background: var(--surface-input);
 }
 .m-check.on::before {
-  border-color: var(--current-mark);
-  background: var(--current-mark);
+  border-color: var(--active);
+  background: var(--active);
 }
 /* Running work in a review's action row: its icon, its seconds and Cancel. */
 .m-busy {
@@ -3007,8 +3030,8 @@
   flex: none;
   padding: 0 var(--pad);
   box-sizing: border-box;
-  border-bottom: 1px solid var(--line-panel);
-  background: var(--surface-panel);
+  border-bottom: 1px solid var(--line-group);
+  background: transparent;
   font-size: var(--text-small);
 }
 .m-stage-head + .m-chat,
@@ -3649,4 +3672,57 @@
 }
 .m-composer > .m-starters {
   margin-bottom: 8px;
+}
+
+/* Glass: what floats over content blurs what lies under it, so it reads on any content; the
+   docked panels stand on the still backdrop and do not blur. A highlight runs along a float's
+   top edge as along a panel's. */
+.m-dialog,
+.m-navigator,
+.m-find,
+.m-menu,
+.m-code-menu,
+.m-pet,
+.m-notice.open,
+.m-dock,
+.m-vwindow {
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(1.3);
+  backdrop-filter: blur(var(--glass-blur)) saturate(1.3);
+}
+.m-dialog,
+.m-menu,
+.m-code-menu,
+.m-pet,
+.m-navigator,
+.m-find {
+  background-image: var(--glass-sheen);
+}
+.m-dialog,
+.m-menu,
+.m-code-menu {
+  box-shadow: 0 8px 24px var(--scrim), inset 0 1px 0 var(--glass-highlight);
+}
+.m-pet,
+.m-navigator {
+  box-shadow: 0 2px 8px var(--scrim), inset 0 1px 0 var(--glass-highlight);
+}
+
+/* The Pane is where things are chosen: its rows are pills inset from its sides, a hovered one
+   a faint face, the chosen one a pill of blue glass inside a brighter blue hairline. The whole
+   row still takes the click, across the Pane's width. */
+.m-pane .m-session,
+.m-pane .m-entry,
+.m-pane .m-waiting-row,
+.m-pane .m-item,
+.m-pane .m-branch.folded,
+.m-pane .m-chat-project {
+  margin-inline: 6px;
+  border-radius: var(--radius-control);
+}
+.m-pane .m-session.selected,
+.m-pane .m-entry.filled,
+.m-pane .m-waiting-row.selected,
+.m-pane .m-item.selected {
+  background: var(--glass-sheen), var(--selection);
+  box-shadow: inset 0 0 0 1px var(--selection-edge);
 }

@@ -96,13 +96,14 @@
 </section>
 
 <style>
+  /* A panel stands inside the pane of glass that holds it (the Detail, Changes, the side chat,
+   * D-SYS-2), whose fill it shows through. */
   .panel {
     height: 100%;
     display: grid;
     grid-template-rows: auto 1fr;
     grid-template-columns: minmax(0, 1fr);
     min-height: 0;
-    background: var(--surface-panel);
     outline: none;
   }
   .panel:focus-visible {
@@ -183,6 +184,8 @@
    * panel line, its whole text wrapped at that place's width and scrolling within the row's
    * height, so the header keeps its height and nothing below it moves or is covered. */
   .notice.open {
+    -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(1.3);
+    backdrop-filter: blur(var(--glass-blur)) saturate(1.3);
     box-sizing: border-box;
     height: var(--row-head);
     overflow-x: hidden;

@@ -89,13 +89,14 @@
 </section>
 
 <style>
+  /* The Main area lies on the base (D-SYS-2): no frame, fill or corner of its own; its working
+   * area (a graph's canvas, a conversation, the code) brings its own --surface-app tint. */
   .stage-area {
     height: 100%;
     display: grid;
     grid-template-rows: auto minmax(0, 1fr);
     grid-template-columns: minmax(0, 1fr);
     min-height: 0;
-    background: var(--surface-panel);
     outline: none;
   }
   .stage-area:focus-visible {
@@ -103,7 +104,7 @@
     outline-offset: -2px;
   }
   /* One 32px row, the same in Chat and Verify: the way back, the tabs after it (never moved by
-   * the tools), the tools at the right. */
+   * the tools), the tools at the right; on the base, closed below by a group line. */
   .stage-head {
     position: relative;
     z-index: 30;
@@ -114,8 +115,7 @@
     height: 32px;
     padding: 0 var(--pad);
     box-sizing: border-box;
-    border-bottom: 1px solid var(--line-panel);
-    background: var(--surface-panel);
+    border-bottom: 1px solid var(--line-group);
     font-size: var(--text-small);
   }
   .back {
@@ -223,6 +223,8 @@
     text-overflow: ellipsis;
   }
   .notice.open {
+    -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(1.3);
+    backdrop-filter: blur(var(--glass-blur)) saturate(1.3);
     width: 460px;
     max-width: 100%;
     max-height: 96px;

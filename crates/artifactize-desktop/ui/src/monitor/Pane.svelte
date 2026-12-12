@@ -74,7 +74,7 @@
   }
 </script>
 
-<section class="pane" class:focused={m.focus === "pane"} aria-label="Pane" onfocusin={() => (m.focus = "pane")}>
+<section class="pane floating-pane" class:focused={m.focus === "pane"} aria-label="Pane" onfocusin={() => (m.focus = "pane")}>
   <SearchField
     bind:value={query}
     bind:input={m.panes.search}
@@ -103,7 +103,7 @@
         <li role="treeitem" aria-expanded={open} aria-selected={isSelected(key)} class="branch" class:open data-key={key}>
           <!-- One selected row (D-PANE-3): a branch the keys are on paints the selection while
                its timeline does not show the entry it opened; then that entry has it. -->
-          <div class="head" class:at={isSelected(key)} class:selected={isSelected(key) && !(open && filled(branch) !== null)}>
+          <div class="head pill-row" class:at={isSelected(key)} class:selected={isSelected(key) && !(open && filled(branch) !== null)} class:pill-chosen={isSelected(key) && !(open && filled(branch) !== null)}>
             <button class="chevron" tabindex="-1" aria-label="{open ? 'Fold' : 'Expand'} {name(branch)}" title="{open ? 'Fold' : 'Expand'} {name(branch)}" onclick={() => ontoggle(branch)}
               ><Icon name={open ? "unfold" : "fold"} /></button
             >
@@ -152,12 +152,11 @@
 </section>
 
 <style>
+  /* A floating pane of glass (D-PANE-1, D-SYS-2): the Search, then the Branches. */
   .pane {
-    height: 100%;
     display: flex;
     flex-direction: column;
     min-height: 0;
-    background: var(--surface-panel);
   }
   .entries {
     flex: 1;
@@ -192,9 +191,9 @@
     position: relative;
     min-height: var(--row-pane);
   }
-  /* Hover only highlights the branch under the pointer, and the control under it. */
+  /* Hover only highlights the branch's pill under the pointer, and the control under it. */
   .head:not(.selected):hover {
-    background: var(--surface-group);
+    --pill: var(--surface-group);
   }
   /* The fold icon in a 20px box, the unfold icon while expanded; centred on the name line. */
   .chevron {
@@ -229,9 +228,6 @@
     line-height: 16px;
     text-align: left;
     cursor: pointer;
-  }
-  .head.selected {
-    background: var(--selection);
   }
   .head.selected .name {
     color: var(--ink);
