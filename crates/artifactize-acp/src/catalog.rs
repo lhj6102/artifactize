@@ -883,14 +883,6 @@ pub fn invalidate_probe_cache(agent_id: &AgentId) {
     }
 }
 
-// Discovering the repository runs Git and waits for its output pipes to close. A concurrent
-// gated child can inherit a pipe until exec, which itself needs the executor to admit the
-// child. Never make the executor wait for that EOF.
-async fn probe_sources(worktree: Option<&Path>) -> io::Result<Sources> {
-    let worktree = worktree.map(Path::to_owned);
-    crate::task::blocking(move || Sources::discover(worktree.as_deref())).await?
-}
-
 /// Probe an ACP agent strictly inside an empty private tempdir (never `cwd = worktree`),
 /// returning availability, models, and live `configOptions` without triggering interactive auth.
 pub async fn probe_agent(
@@ -899,14 +891,22 @@ pub async fn probe_agent(
     repo: Option<&Path>,
     force_refresh: bool,
 ) -> AgentAvailability {
-    let validated = async {
-        let sources = probe_sources(repo).await?;
+    // Git output, inventory and custom-agent files can all block. The daemon must be
+    // free to admit concurrent children and service Create while probes are pending.
+    let agent = agent_id.clone();
+    let state = state.clone();
+    let workspace = repo.map(Path::to_owned);
+    let validated = crate::task::blocking(move || {
+        let repo = workspace.as_deref();
+        let sources = Sources::discover(repo)?;
         let inventory = state.launch_inventory(&sources)?;
-        let spec = resolve_spec_with_sources(agent_id, state, repo, &sources)
+        let spec = resolve_spec_with_sources(&agent, &state, repo, &sources)
             .map_err(|error| error.redacted(&inventory.stream()))?;
         Ok::<_, LaunchError>((spec, inventory))
-    }
-    .await;
+    })
+    .await
+    .map_err(LaunchError::from)
+    .and_then(std::convert::identity);
     let (spec, inventory) = match validated {
         Ok(launch) => launch,
         Err(error) => {
@@ -941,72 +941,29 @@ async fn probe_unredacted(
     force_refresh: bool,
     inventory: &Inventory,
 ) -> AgentAvailability {
-    let probe_dir = match crate::workspace::isolated_probe("artifactize-acp-probe-", worktree) {
-        Ok(dir) => dir,
+    let lookup = {
+        let spec = spec.clone();
+        let worktree = worktree.map(Path::to_owned);
+        let inventory = inventory.clone();
+        crate::task::blocking(move || {
+            probe_lookup(&spec, worktree.as_deref(), force_refresh, &inventory)
+        })
+        .await
+    };
+    let cache_key = match lookup {
+        Ok(ProbeLookup::Live(key)) => key,
+        Ok(ProbeLookup::Known(result)) => return result,
         Err(error) => {
             return AgentAvailability::Failed {
                 executable: None,
-                version: None,
-                error: format!("Cannot create ACP probe directory: {error}."),
-            };
-        }
-    };
-    let env = spec.managed_env(inventory);
-    let declared = match resolve_program(&spec.program, probe_dir.path(), &env) {
-        Ok(path) => path,
-        Err(_) => {
-            return AgentAvailability::Missing {
-                reason: if spec.install_hint.is_empty() {
-                    format!("Executable {:?} is not on PATH.", spec.program)
-                } else {
-                    format!(
-                        "{} (`{}`) is not on PATH. {}",
-                        spec.name, spec.program, spec.install_hint
-                    )
-                },
-            };
-        }
-    };
-    let resolved = match probe_sources(worktree)
-        .await
-        .map_err(LaunchError::from)
-        .and_then(|sources| sources.resolve(&declared))
-    {
-        Ok(path) => path,
-        Err(error) => {
-            return AgentAvailability::Failed {
-                executable: Some(declared),
                 version: None,
                 error: error.to_string(),
             };
         }
     };
-    let mtime_secs = std::fs::metadata(&resolved)
-        .ok()
-        .and_then(|meta| meta.modified().ok())
-        .and_then(|modified| modified.duration_since(SystemTime::UNIX_EPOCH).ok())
-        .map(|duration| duration.as_secs());
-    let cache_key = ProbeCacheKey {
-        agent_id: spec.id.clone(),
-        worktree: worktree.map(Path::to_owned),
-        resolved_executable: resolved.clone(),
-        args_hash: trust::hash_args(&spec.args),
-        environment: spec.environment_digest(),
-        mtime_secs,
-        auth_generation: auth_generation(),
-    };
-    if !force_refresh
-        && let Ok(cache) = probe_cache().lock()
-        && let Some(entry) = cache.get(&cache_key)
-        && entry.recorded_at.elapsed() < PROBE_CACHE_TTL
-    {
-        return entry.availability.clone();
-    }
-
-    drop(probe_dir);
     let redactor = inventory.stream_with(spec.known_secrets());
     let availability = scrub_availability(
-        run_live_probe(spec, &resolved, worktree, inventory).await,
+        run_live_probe(spec, &cache_key.resolved_executable, worktree, inventory).await,
         &redactor,
     );
     if let Ok(mut cache) = probe_cache().lock() {
@@ -1019,6 +976,83 @@ async fn probe_unredacted(
         );
     }
     availability
+}
+
+enum ProbeLookup {
+    Known(AgentAvailability),
+    Live(ProbeCacheKey),
+}
+
+// Keep the entire lookup on a blocking worker, including the registry-backed PATH walk
+// for missing programs and the private directory's cleanup on every early return.
+fn probe_lookup(
+    spec: &AgentSpec,
+    worktree: Option<&Path>,
+    force_refresh: bool,
+    inventory: &Inventory,
+) -> ProbeLookup {
+    let probe_dir = match crate::workspace::isolated_probe("artifactize-acp-probe-", worktree) {
+        Ok(dir) => dir,
+        Err(error) => {
+            return ProbeLookup::Known(AgentAvailability::Failed {
+                executable: None,
+                version: None,
+                error: format!("Cannot create ACP probe directory: {error}."),
+            });
+        }
+    };
+    let env = spec.managed_env(inventory);
+    let declared = match resolve_program(&spec.program, probe_dir.path(), &env) {
+        Ok(path) => path,
+        Err(_) => {
+            return ProbeLookup::Known(AgentAvailability::Missing {
+                reason: if spec.install_hint.is_empty() {
+                    format!("Executable {:?} is not on PATH.", spec.program)
+                } else {
+                    format!(
+                        "{} (`{}`) is not on PATH. {}",
+                        spec.name, spec.program, spec.install_hint
+                    )
+                },
+            });
+        }
+    };
+    let resolved = match Sources::discover(worktree)
+        .map_err(LaunchError::from)
+        .and_then(|sources| sources.resolve(&declared))
+    {
+        Ok(path) => path,
+        Err(error) => {
+            return ProbeLookup::Known(AgentAvailability::Failed {
+                executable: Some(declared),
+                version: None,
+                error: error.to_string(),
+            });
+        }
+    };
+    let mtime_secs = std::fs::metadata(&resolved)
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+        .and_then(|modified| modified.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_secs());
+    let cache_key = ProbeCacheKey {
+        agent_id: spec.id.clone(),
+        worktree: worktree.map(Path::to_owned),
+        resolved_executable: resolved,
+        args_hash: trust::hash_args(&spec.args),
+        environment: spec.environment_digest(),
+        mtime_secs,
+        auth_generation: auth_generation(),
+    };
+    if !force_refresh
+        && let Ok(cache) = probe_cache().lock()
+        && let Some(entry) = cache.get(&cache_key)
+        && entry.recorded_at.elapsed() < PROBE_CACHE_TTL
+    {
+        return ProbeLookup::Known(entry.availability.clone());
+    }
+
+    ProbeLookup::Live(cache_key)
 }
 
 fn scrub_availability(

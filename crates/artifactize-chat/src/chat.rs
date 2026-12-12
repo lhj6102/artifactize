@@ -952,10 +952,16 @@ impl Chat {
             return Ok(Some(target));
         }
         let cached = self.agent_catalogues().await?;
-        let agents = self.worktree_catalog(worktree).await?;
-        if let Some(target) = agents
-            .into_iter()
-            .find_map(|entry| catalog_target(entry.id.clone(), cached.get(&entry.id)?))
+        // On a cold start there's nothing to select from the agent catalogue. In particular,
+        // Create must not repeat discovery's Git worktree scan while the dialog awaits it.
+        if cached
+            .values()
+            .any(|agent| matches!(agent, AgentAvailability::Ready { .. }))
+            && let Some(target) = self
+                .worktree_catalog(worktree)
+                .await?
+                .into_iter()
+                .find_map(|entry| catalog_target(entry.id.clone(), cached.get(&entry.id)?))
         {
             return Ok(Some(target));
         }
