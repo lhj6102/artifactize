@@ -20,6 +20,7 @@ use crate::platform::runtime_inputs::{self, RuntimePath};
 #[derive(Clone, Copy)]
 enum Entry {
     StagingParent,
+    HostProgram,
     Runtime(RuntimePath),
 }
 
@@ -37,7 +38,7 @@ impl Entry {
             | GENERIC_ALL
             | GENERIC_WRITE;
         match self {
-            Self::Runtime(RuntimePath::Input) => {
+            Self::Runtime(RuntimePath::Input) | Self::HostProgram => {
                 REPLACE | FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY | FILE_WRITE_EA
             }
             Self::Runtime(RuntimePath::VolumeAncestor) => REPLACE | FILE_WRITE_EA,
@@ -47,7 +48,7 @@ impl Entry {
 
     fn refused(self) -> io::Error {
         match self {
-            Self::StagingParent => super::unprotected(),
+            Self::StagingParent | Self::HostProgram => super::unprotected(),
             Self::Runtime(_) => runtime_inputs::refused(),
         }
     }
@@ -55,6 +56,10 @@ impl Entry {
 
 pub(super) fn verify(directory: &File) -> io::Result<()> {
     verify_owner(directory, Entry::StagingParent)
+}
+
+pub(super) fn verify_program(file: &File) -> io::Result<()> {
+    verify_owner(file, Entry::HostProgram)
 }
 
 pub(in crate::platform) fn verify_runtime(file: &File, kind: RuntimePath) -> io::Result<()> {
@@ -91,7 +96,8 @@ fn verify_owner(directory: &File, entry: Entry) -> io::Result<()> {
         // SAFETY: all SIDs come from a live descriptor or a validated string conversion.
         !candidate.is_null()
             && unsafe {
-                (matches!(entry, Entry::StagingParent) && EqualSid(candidate, sid.0) != 0)
+                (matches!(entry, Entry::StagingParent | Entry::HostProgram)
+                    && EqualSid(candidate, sid.0) != 0)
                     || EqualSid(candidate, installer.0) != 0
                     || IsWellKnownSid(candidate, WinBuiltinAdministratorsSid) != 0
                     || IsWellKnownSid(candidate, WinLocalSystemSid) != 0

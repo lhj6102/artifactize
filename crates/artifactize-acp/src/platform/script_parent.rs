@@ -17,6 +17,13 @@ pub(super) fn verify(parent: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Git supplies the checkout boundaries used to admit launch inputs. Check the resolved
+/// image as well as the directories that keep its name bound to it.
+pub(super) fn verify_program(program: &Path) -> io::Result<()> {
+    verify(program.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
+    os::verify_program(&super::open_executable(program)?)
+}
+
 #[cfg(windows)]
 pub(super) use windows::verify_runtime;
 
