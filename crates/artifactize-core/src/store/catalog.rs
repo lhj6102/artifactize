@@ -218,19 +218,22 @@ pub(super) fn in_snapshot(
 ) -> Result<Catalog, Error> {
     let ids = only.map(serde_json::to_string).transpose()?;
     let filtered = ids.as_ref();
-    let predicate = if filtered.is_some() {
-        " WHERE id IN (SELECT value FROM json_each(?1))"
+    let scope = if filtered.is_some() {
+        "WHERE id IN (SELECT value FROM json_each(?1))"
+    } else if db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name='run_page')",
+        [],
+        |row| row.get::<_, bool>(0),
+    )? {
+        // A table scan in rowid order would parse every validation snapshot. Read the
+        // compact projections instead, restoring admission order before returning them.
+        "INDEXED BY run_page"
     } else {
+        // An older writer has not installed the index. Readers never upgrade the state.
         ""
     };
-    // Keep the SQL projection small. Full Run state contains validation and evidence that are
-    // not part of the timeline, and collecting those blobs made every cold read expensive.
-    let sql = format!("SELECT id,CASE WHEN json_valid(data) THEN json_object(
-        'repoPath',repo,'status',json_extract(data,'$.status'),'createdAt',json_extract(data,'$.createdAt'),
-        'completedAt',json_extract(data,'$.completedAt'),'comment',json_extract(data,'$.comment'),
-        'error',CASE coalesce(json_type(data,'$.error'),'null') WHEN 'text' THEN '' WHEN 'null' THEN NULL ELSE 0 END,
-        'commonDir',json_extract(data,'$.commonDir'),'worktreePath',json_extract(data,'$.worktreePath'),
-        'branch',json_extract(data,'$.branch')) END FROM runs{predicate} ORDER BY rowid");
+    let metadata = super::runs::CATALOG_METADATA;
+    let sql = format!("SELECT id,{metadata} FROM runs {scope} ORDER BY rowid");
     let mut statement = db.prepare_cached(&sql)?;
     let mut rows = statement.query(rusqlite::params_from_iter(filtered))?;
     let mut catalog = std::collections::BTreeMap::new();

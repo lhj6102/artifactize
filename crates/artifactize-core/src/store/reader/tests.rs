@@ -887,6 +887,148 @@ async fn unreadable_state_identity_does_not_hide_saved_runtime_runs() {
     assert_eq!(read(&mut reader, &state, &id, 1).unwrap().1.len(), 2);
 }
 
+/// Count the complete page read, including counting requests, on a fresh reader each time.
+fn first_page_steps(state: &Path, paths: Option<&[PathBuf]>, expected: &str) -> usize {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let steps = Arc::new(AtomicUsize::new(0));
+    let counter = steps.clone();
+    let page = Reader::default()
+        .snapshot(state, |db, cache, state| {
+            db.progress_handler(
+                1,
+                Some(move || {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    false
+                }),
+            )?;
+            cache.page(db, state, paths, 1, 0, None)
+        })
+        .unwrap();
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0].id.as_str(), expected);
+    assert_eq!(page[0].counts[&crate::types::RequestStatus::Green], 1);
+    steps.load(Ordering::Relaxed)
+}
+
+#[tokio::test]
+async fn first_run_pages_do_not_step_through_unrelated_history() {
+    let (root, repo, state, receipts) = fixture(1, 1).await;
+    let other = root.path().join("other");
+    fs::create_dir(&other).unwrap();
+    let mut latest = run("latest", &other, &state, Value::Null);
+    latest.created_at = "2026-01-01T00:00:00.900Z".parse().unwrap();
+    receipts
+        .create_run(&latest, &[request("latest", "a", "GREEN", &other)])
+        .await
+        .unwrap();
+    let measure = || {
+        [
+            first_page_steps(&state, None, "latest"),
+            first_page_steps(&state, Some(std::slice::from_ref(&repo)), "run-0"),
+        ]
+    };
+    let small = measure();
+    // Enough older Runs in this checkout and newer ones elsewhere to expose a scan
+    // in either direction. The first page of each scope stays fixed.
+    const BACKGROUND_RUNS: usize = 256;
+    for n in 0..BACKGROUND_RUNS {
+        let (path, created) = if n.is_multiple_of(2) {
+            (&repo, "2025-12-31T23:59:59Z")
+        } else {
+            (&other, "2026-01-01T00:00:00.500Z")
+        };
+        let id = format!("extra-{n}");
+        let mut saved = run(&id, path, &state, Value::Null);
+        saved.created_at = created.parse().unwrap();
+        receipts
+            .create_run(&saved, &[request(&id, "a", "GREEN", path)])
+            .await
+            .unwrap();
+    }
+    for (before, after) in small.into_iter().zip(measure()) {
+        // Allow setup variation, not even a doubling of work for 128 times the history.
+        assert!(
+            before > 0 && after < before * 2,
+            "{before} -> {after} SQL steps"
+        );
+    }
+}
+
+#[tokio::test]
+async fn scoped_pages_keep_pins_and_counts_inside_the_selected_checkouts() {
+    use crate::types::RequestStatus::{Green, Red};
+    let (root, repo, state, receipts) = fixture(2, 1).await;
+    let other = root.path().join("other");
+    fs::create_dir(&other).unwrap();
+    let mut saved = run("run-2", &other, &state, Value::Null);
+    saved.comment = Some("Other checkout".parse().unwrap());
+    receipts
+        .create_run(
+            &saved,
+            &[
+                request("run-2", "a", "GREEN", &other),
+                request("run-2", "b", "RED", &other),
+                request("run-2", "c", "RED", &other),
+            ],
+        )
+        .await
+        .unwrap();
+    let page = |paths: &[PathBuf], pin: &str| {
+        Reader::default()
+            .snapshot(&state, |db, cache, state| {
+                cache.page(db, state, Some(paths), 1, 0, Some(&pin.parse().unwrap()))
+            })
+            .unwrap()
+    };
+    assert!(page(&[], "run-2").is_empty());
+    let single = page(std::slice::from_ref(&repo), "run-2");
+    assert_eq!(single.len(), 1);
+    assert_eq!(single[0].id.as_str(), "run-1");
+    let both = [repo, other];
+    let visible = page(&both, "run-2");
+    assert_eq!(visible.len(), 1);
+    assert_eq!(visible[0].id.as_str(), "run-2");
+    assert_eq!(visible[0].comment, saved.comment);
+    assert_eq!(visible[0].counts, BTreeMap::from([(Green, 1), (Red, 2)]));
+    let pinned = page(&both, "run-0");
+    assert_eq!(pinned.len(), 2);
+    assert_eq!(pinned[1].id.as_str(), "run-0");
+}
+
+#[tokio::test]
+async fn older_state_reads_before_upgrade_and_bad_status_is_local_to_its_page() {
+    let (_root, repo, state, receipts) = fixture(2, 1).await;
+    drop(receipts);
+    {
+        // Reproduce a schema-15 store written before Run page indexes existed.
+        let db = Connection::open(state.join(DATABASE)).unwrap();
+        db.execute_batch(
+            "DROP INDEX run_page; DROP INDEX run_page_repo;
+            UPDATE requests SET status='UNKNOWN' WHERE run_id='run-0';",
+        )
+        .unwrap();
+    }
+    let check = async || {
+        let catalog = store::read_catalog(&state).await.unwrap();
+        assert_eq!(catalog.len(), 2);
+        assert_eq!(catalog[0].id.as_str(), "run-0");
+        let latest = store::read_runs(&state, Some(&repo), 1, 0).await.unwrap();
+        assert_eq!(latest[0].id.as_str(), "run-1");
+        assert!(
+            store::read_runs(&state, None, 1, 1)
+                .await
+                .unwrap_err()
+                .contains("UNKNOWN")
+        );
+    };
+    check().await;
+    let _writer = OwnedReceipts::open(&state, &repo).await.unwrap();
+    check().await;
+}
+
 #[tokio::test]
 async fn pinned_newer_run_preserves_visible_created_time_and_rowid_tie_order() {
     let (_root, _repo, state, _receipts) = fixture(5, 1).await;

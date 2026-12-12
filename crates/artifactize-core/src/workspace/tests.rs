@@ -25,6 +25,28 @@ fn state_and_output_creation_refuse_other_current_or_legacy_workspaces() {
 }
 
 #[test]
+fn a_later_snapshot_rechecks_missing_checkout_aliases_after_repeated_paths() {
+    let root = crate::test_os::tempdir();
+    let other = root.path().join("other");
+    let repo = root.path().join("repo");
+    let output = repo.join("state");
+    let alias = root.path().join("alias");
+    std::fs::create_dir_all(&output).unwrap();
+    std::fs::create_dir(&other).unwrap();
+    let paths = [other.as_path(), other.as_path(), alias.as_path()];
+    outside_workspaces(paths, &output).unwrap();
+    if crate::test_os::symlink_dir(&repo, &alias).is_none() {
+        return;
+    }
+    let error = outside_workspaces(paths, &output).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("outside the reviewed repository")
+    );
+}
+
+#[test]
 fn workspace_marker_scan_refuses_an_unlistable_ancestor() {
     // Unix root can enumerate a search-only directory regardless of its mode.
     #[cfg(unix)]

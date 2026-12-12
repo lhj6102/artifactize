@@ -400,18 +400,9 @@ fn snapshot(state: &std::path::Path, id: &RunId, errors: bool) -> Result<Observa
         }, row.get(2)?))).optional()?.ok_or_else(|| Error::Invalid("Run not found.".into()))?;
     crate::workspace::outside_workspace(&saved.repo, state)
         .map_err(|e| Error::Invalid(e.to_string()))?;
-    saved.counts = {
-        let mut statement = transaction
-            .prepare("SELECT status,count(*) FROM requests WHERE run_id=? GROUP BY status")?;
-        statement
-            .query_map([id], |row| {
-                Ok((
-                    row.get(0)?,
-                    u64::try_from(row.get::<_, i64>(1)?).expect("COUNT(*) is nonnegative"),
-                ))
-            })?
-            .collect::<Result<_, _>>()?
-    };
+    saved.counts = super::runs::request_counts(&transaction, &[id])?
+        .remove(id)
+        .unwrap_or_default();
     if errors && saved.counts.contains_key(&RequestStatus::Error) {
         let mut statement = transaction.prepare(
             "SELECT DISTINCT json_extract(data,'$.errorCode') FROM requests WHERE run_id=? AND status=?",

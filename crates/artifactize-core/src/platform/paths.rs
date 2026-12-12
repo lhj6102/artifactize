@@ -24,7 +24,9 @@ pub(crate) fn target_is_dir(path: &Path) -> bool {
     path.is_dir()
 }
 
-pub(crate) use artifactize_foundation::platform::paths::{canonical_target, resolve_target};
+pub(crate) use artifactize_foundation::platform::paths::{
+    PathInspection, canonical_target, resolve_target,
+};
 
 fn open_directory_no_links(path: &Path) -> io::Result<File> {
     let resolved = super::resolve_system_aliases(path)?;

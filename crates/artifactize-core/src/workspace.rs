@@ -47,7 +47,13 @@ pub(crate) fn outside_workspaces<'a>(
     if workspaces.peek().is_none() {
         return Ok(());
     }
-    if workspaces.any(|workspace| crate::platform::is_within(output, workspace)) {
+    // Share native identity and missing-path resolution only within this snapshot. Deduplicate
+    // exact spellings, not Path components: distinct aliases still need a containment check.
+    let mut inspected = crate::platform::paths::PathInspection::default();
+    let mut seen = std::collections::BTreeSet::new();
+    if workspaces.any(|workspace| {
+        seen.insert(workspace.as_os_str()) && inspected.is_within(output, workspace)
+    }) {
         return Err(io::Error::other(
             "State and output directories must be outside the reviewed repository.",
         ));
