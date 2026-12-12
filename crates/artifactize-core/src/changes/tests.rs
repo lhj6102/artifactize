@@ -537,7 +537,10 @@ async fn committed_worker_notifies_even_after_awaiting_caller_is_cancelled() {
         .call(|db| db.execute_batch("CREATE TABLE fixture(value INTEGER);"))
         .await
         .unwrap();
-    let mut subscriber = Subscription::new(state.path()).await;
+    // Only a published hint can satisfy the assertion, not a periodic database probe.
+    let (_tick, ticks) = tokio::sync::mpsc::unbounded_channel();
+    let mut subscriber =
+        Subscription::with_reconciliation(state.path(), Reconciliation::Controlled(ticks)).await;
     let outcome = unwound(async {
         registered(&mut subscriber).await;
         let connection =
@@ -821,8 +824,10 @@ async fn a_write_names_the_runs_it_touched_and_a_new_run_changes_the_list() {
         .await
         .unwrap();
     drain().await;
-    // Subscribed after the setup's writes: each later write is its own hint.
-    let mut subscriber = Subscription::new(state.path()).await;
+    // Neither setup writes nor a reconciliation tick can supersede the per-Run hints.
+    let (_tick, ticks) = tokio::sync::mpsc::unbounded_channel();
+    let mut subscriber =
+        Subscription::with_reconciliation(state.path(), Reconciliation::Controlled(ticks)).await;
     let inner = tokio_rusqlite::Connection::open(state.path().join(crate::store::DATABASE))
         .await
         .unwrap();

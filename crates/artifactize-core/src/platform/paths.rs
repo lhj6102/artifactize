@@ -205,6 +205,11 @@ pub(crate) enum LinkedPath {
 /// (and on Windows the volume prefix): no `..`, and no existing component that is a link,
 /// a reparse point or another special entry. Missing components are allowed.
 pub(crate) fn absolute_without_links(path: &Path) -> Result<PathBuf, LinkedPath> {
+    // Windows can fold away `..` while making an ordinary path absolute. Inspect the
+    // caller's components first, as well as the resulting path below.
+    if path.components().any(|part| part == Component::ParentDir) {
+        return Err(LinkedPath::ParentTraversal);
+    }
     let absolute = std::path::absolute(path).map_err(LinkedPath::Io)?;
     let mut current = PathBuf::new();
     for component in absolute.components() {
