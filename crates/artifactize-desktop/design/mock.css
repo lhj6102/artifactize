@@ -2,16 +2,15 @@
    and radius is a token of tokens.css: this sheet names roles, never values. The UI's own
    stylesheets follow the same anatomy (the D- rules of each page say what must hold). */
 
-/* The window: one dark backdrop lit by two glows; the bar and the panels stand on it a narrow
-   gap apart, each a rounded pane of glass with a faint sheen lit from its top. */
+/* The window, the base layer: one dark backdrop lit by two glows, the Main area lying on it with
+   no frame of its own and the bottom bar a solid baseline along its bottom. The Pane and the
+   Detail float over it as panes of glass. */
 .m-window {
   display: grid;
   grid-template-rows: minmax(0, 1fr) var(--bar-height);
-  gap: var(--editor-gap);
   box-sizing: border-box;
   width: 100%;
   height: 100%;
-  padding: var(--editor-gap);
   overflow: hidden;
   background:
     radial-gradient(ellipse 85% 75% at 8% 0%, var(--glow-cool), transparent 72%),
@@ -146,10 +145,8 @@
   align-items: stretch;
   gap: var(--gap);
   padding: 0 var(--pad);
-  background: var(--glass-sheen), var(--surface-bar);
-  border-radius: var(--radius-panel);
-  box-shadow: inset 0 0 0 1px var(--line-panel), inset 0 1px 0 var(--glass-highlight);
-  overflow: hidden;
+  background: var(--surface-bar);
+  border-top: 1px solid var(--line-panel);
 }
 .m-bar > .m-bar-side {
   display: flex;
@@ -166,9 +163,9 @@
 .m-window > .m-screen {
   grid-row: 1;
 }
-/* The modes and Settings: borderless cells, each its icon over its word in the bar's grey; the
-   shown mode is a pill of blue glass inset in the bar, its icon and word white at the same
-   weight, over the bar's blue mark along the pill's bottom; Settings is its icon alone. */
+/* The modes and Settings: borderless cells as tall as the bar, each its icon over its word in the
+   bar's grey; the shown mode's cell is tinted with the active blue, its icon and word white at
+   the same weight, over the bar's blue mark along its bottom; Settings is its icon alone. */
 .m-modes {
   display: flex;
   align-items: stretch;
@@ -182,8 +179,6 @@
   justify-content: center;
   gap: 3px;
   width: 80px;
-  margin-block: 5px;
-  border-radius: var(--radius-control);
   color: var(--bar-ink);
   font-size: var(--text-label);
   box-shadow: inset 0 -2px 0 transparent;
@@ -201,9 +196,9 @@
   width: 44px;
 }
 .m-mode.on {
-  background: var(--glass-sheen), var(--bar-active);
+  background: var(--bar-active);
   color: var(--bar-ink-on);
-  box-shadow: inset 0 -2px 0 var(--bar-mark), inset 0 0 0 1px var(--line-panel), inset 0 1px 0 var(--glass-highlight);
+  box-shadow: inset 0 -2px 0 var(--bar-mark);
 }
 /* The count of Human reviews waiting for a person, at the top right of Review's icon. */
 .m-count {
@@ -342,7 +337,7 @@
   outline-offset: -1px;
 }
 
-/* The one screen: the Pane left, the Main area right, the editor gap between them, which takes
+/* The one screen: the floating Pane left, the Main area right, the gap between them, which takes
    the drag. */
 .m-screen {
   display: grid;
@@ -363,10 +358,18 @@
   flex-direction: column;
   min-height: 0;
   min-width: 0;
+}
+/* The Pane floats: a pane of glass a margin in from the window's top, left and the bar. */
+.m-pane {
+  margin: var(--editor-gap) 0 var(--editor-gap) var(--editor-gap);
   background: var(--glass-sheen), var(--surface-panel);
   border-radius: var(--radius-panel);
-  box-shadow: inset 0 0 0 1px var(--line-panel), inset 0 1px 0 var(--glass-highlight);
+  box-shadow: 0 8px 24px var(--scrim), inset 0 0 0 1px var(--line-panel), inset 0 1px 0 var(--glass-highlight);
   overflow: hidden;
+}
+/* The Main area is the base: it lies on the backdrop with no frame, fill or corner of its own. */
+.m-main {
+  background: transparent;
 }
 
 /* The Pane: Search, Branches, the Waiting stack. */
@@ -913,11 +916,13 @@
   right: 0;
   bottom: 0;
   width: var(--detail-width, 46%);
+  margin: var(--editor-gap);
   display: flex;
   flex-direction: column;
   min-height: 0;
-  background: var(--surface-panel);
-  border-left: 1px solid var(--line-panel);
+  background: var(--glass-sheen), var(--surface-panel);
+  border-radius: var(--radius-panel);
+  box-shadow: 0 8px 24px var(--scrim), inset 0 0 0 1px var(--line-panel), inset 0 1px 0 var(--glass-highlight);
   overflow: hidden;
 }
 .m-dock.focused .m-main-head h2 {
@@ -3025,8 +3030,8 @@
   flex: none;
   padding: 0 var(--pad);
   box-sizing: border-box;
-  border-bottom: 1px solid var(--line-panel);
-  background: var(--surface-panel);
+  border-bottom: 1px solid var(--line-group);
+  background: transparent;
   font-size: var(--text-small);
 }
 .m-stage-head + .m-chat,
@@ -3700,4 +3705,24 @@
 .m-pet,
 .m-navigator {
   box-shadow: 0 2px 8px var(--scrim), inset 0 1px 0 var(--glass-highlight);
+}
+
+/* The Pane is where things are chosen: its rows are pills inset from its sides, a hovered one
+   a faint face, the chosen one a pill of blue glass inside a brighter blue hairline. The whole
+   row still takes the click, across the Pane's width. */
+.m-pane .m-session,
+.m-pane .m-entry,
+.m-pane .m-waiting-row,
+.m-pane .m-item,
+.m-pane .m-branch.folded,
+.m-pane .m-chat-project {
+  margin-inline: 6px;
+  border-radius: var(--radius-control);
+}
+.m-pane .m-session.selected,
+.m-pane .m-entry.filled,
+.m-pane .m-waiting-row.selected,
+.m-pane .m-item.selected {
+  background: var(--glass-sheen), var(--selection);
+  box-shadow: inset 0 0 0 1px var(--selection-edge);
 }

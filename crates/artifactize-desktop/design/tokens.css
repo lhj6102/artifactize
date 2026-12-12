@@ -1,25 +1,26 @@
 /* The desktop app's design tokens, named by role. This file is the reference the UI mirrors
    (ui/src/tokens.css is a copy, and an eval keeps the two equal).
 
-   The style is modern dark glass over a 3D editor's structure. The window is one dark backdrop,
-   lit only by two faint glows; on it the bottom bar and each panel stand a narrow gap apart as
-   rounded panes of dark glass: a translucent fill, a hairline edge and a highlight along the top
-   with a faint sheen fading down from it.
-   Grey steps lighten from the backdrop toward the controls, one step at a time: the backdrop,
-   the bar, the working area inside a panel (the graph canvas, a conversation), the panel, a group
-   inside it, a control's face; a field is darker than the panel around it, and what floats (a
-   dialog, a menu, the find field) is raised one step and blurs what lies under it. Lines
-   separate what surfaces alone cannot: a group from a group, a field from its panel, a node from
-   the canvas. A graph is drawn in neutral lines (a node's outline, an edge); a status shows on
-   it as an icon and a strip, not as the colour of its lines. Colour carries meaning only on the
-   element that has the meaning (a status dot or word, a node's light, a verdict button), and a
-   meaning has one colour wherever the app shows it, in a list, a chip or a graph. States follow
-   a 3D editor's emphasis grammar: a chosen item is brighter text, never bolder; a selected row is
-   a dark blue row with white text; an active setting (a checked box, the shown mode's pill and
-   mark) is the one blue, --active; a primary action differs by its outline alone; and the one warm
-   colour, --current-mark, marks the single current or edited item as a thin line or a small mark
-   (a chosen tab's underline, a selected node's outline, the field being edited, a radio's dot),
-   never a fill or text.
+   The style is modern dark glass in two layers over a 3D editor's structure. The base layer is
+   the window itself: one dark backdrop lit by two glows, the Main area lying on it with no frame
+   of its own (its stage header, its graph canvas or its conversation), and the bottom bar laid
+   along the window's bottom as a solid, flat baseline. The floating layer holds what is chosen
+   from and what is inspected: the Pane at the left and the Detail at the right of the Main area
+   float over the base as rounded panes of glass a margin in from the window's edges, each with a
+   translucent fill, a hairline edge, a highlight along the top with a faint sheen fading down
+   from it, and a soft shadow; dialogs and menus float above them. Grey steps lighten from the
+   backdrop toward the controls: the backdrop, the working area, a floating pane, a group inside
+   it, a control's face; a field is darker than the pane around it. Lines separate what surfaces
+   alone cannot: a group from a group, a field from its pane, a node from the canvas. A graph is
+   drawn in neutral lines (a node's outline, an edge); a status shows on it as an icon and a
+   strip, not as the colour of its lines. Colour carries meaning only on the element that has
+   the meaning (a status dot or word, a node's light, a verdict button), and a meaning has one
+   colour wherever the app shows it. States follow a 3D editor's emphasis grammar: a chosen item
+   is brighter text, never bolder; the Pane's chosen row is a pill of blue glass with white text;
+   an active setting (a checked box, the shown mode's cell and mark) is the one blue, --active; a
+   primary action differs by its outline alone; and the one warm colour, --current-mark, marks the
+   single current or edited item as a thin line or a small mark (a chosen tab's underline, a
+   selected node's outline, the field being edited, a radio's dot), never a fill or text.
 
    The app is dark only, whatever the system's appearance. The values are our own: a 3D editor's
    default theme was a comparison point for the steps and the two hues, not a source. */
@@ -30,12 +31,12 @@
   --glow-warm: rgb(255 142 40 / 24%);
   --glass-highlight: rgb(255 255 255 / 14%);
   --glass-blur: 24px;
-  --editor-gap: 6px;
+  --editor-gap: 8px;
 
   /* Surfaces */
-  --surface-bar: rgb(28 30 38 / 58%);
-  --surface-app: rgb(5 6 10 / 42%);
-  --surface-panel: rgb(34 37 46 / 54%);
+  --surface-bar: #101116;
+  --surface-app: rgb(0 0 0 / 16%);
+  --surface-panel: rgb(34 37 47 / 58%);
   --surface-group: rgb(255 255 255 / 8%);
   --surface-input: rgb(0 0 0 / 34%);
   --surface-raised: rgb(40 43 53 / 72%);
@@ -60,7 +61,8 @@
   /* Interaction */
   --accent: #d6d8de;
   --accent-soft: rgb(255 255 255 / 11%);
-  --selection: rgb(74 123 200 / 32%);
+  --selection: rgb(74 123 200 / 30%);
+  --selection-edge: rgb(120 165 235 / 45%);
   --active: #4a7bc8;
   --focus: #e6e7eb;
   --current-mark: #ff9b2e;
@@ -70,11 +72,11 @@
   --outline-selected: #dcdee5;
   --scrim: rgb(0 0 0 / 50%);
 
-  /* The bottom bar, a glass strip: its items' muted ink, the shown mode's pill of blue glass and
-     the mark along that pill's bottom, the active blue, which is the bar's and no status */
+  /* The bottom bar, a solid baseline: its items' muted ink, the shown mode's blue-tinted cell and
+     the mark along that cell's bottom, the active blue, which is the bar's and no status */
   --bar-ink: #9a9ca2;
   --bar-ink-on: #ffffff;
-  --bar-active: rgb(74 123 200 / 30%);
+  --bar-active: rgb(74 123 200 / 18%);
   --bar-mark: #4a7bc8;
   --bar-count-fill: rgb(74 123 200 / 32%);
   --bar-count-ink: #d3def2;
