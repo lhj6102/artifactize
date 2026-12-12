@@ -314,7 +314,7 @@
     padding: 6px 8px;
     border: 1px solid var(--line-input);
     border-radius: var(--radius-control);
-    background: var(--surface-panel);
+    background: var(--surface-input);
     color: var(--ink);
     font: inherit;
     font-size: var(--text-small);

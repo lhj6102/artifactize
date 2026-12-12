@@ -220,16 +220,17 @@
         })),
   );
 
-  /** How much of the canvas the docked Detail covers, measured as the Detail opens, closes or
-   * changes width: the Navigator shows for, and frames, only what shows. */
-  const docked: Attachment<HTMLElement> = () => {
+  /** How much of the canvas the Detail covers, measured as the Detail opens, closes or changes
+   * width: from its left edge to the canvas's right, past the margin it pops out at (D-INS-1).
+   * The Navigator shows for, and frames, only what shows. */
+  const docked: Attachment<HTMLElement> = (canvas) => {
     const pane = opened !== null ? m.panes.detail : undefined;
     if (!pane) {
       v.covered = 0;
       return;
     }
     const sized = new ResizeObserver(() => {
-      v.covered = pane.getBoundingClientRect().width;
+      v.covered = Math.max(0, canvas.getBoundingClientRect().right - pane.getBoundingClientRect().left);
       keepAim();
     });
     sized.observe(pane);

@@ -347,7 +347,8 @@
     white-space: nowrap;
   }
   /* Two columns under the stage header (D-CODE-2): the explorer and the chosen file's code. The
-   * Detail docks over the code's right part; the lenses end at its edge (--cover). */
+   * Detail pops out over the code's right part, --editor-gap in from its edge; the lenses end at
+   * its left edge (--cover). */
   .code {
     container-type: inline-size;
     --cover: 0px;
@@ -360,7 +361,7 @@
   }
   /* The width the stage's dock takes (GraphStage), in this area's width. */
   .code.covered {
-    --cover: min(clamp(var(--detail-min), var(--detail-width, min(46cqw, 680px)), 100cqw), max(0px, calc(100cqw - var(--graph-keep))));
+    --cover: calc(min(clamp(var(--detail-min), var(--detail-width, min(46cqw, 680px)), 100cqw), max(0px, calc(100cqw - var(--graph-keep) - var(--editor-gap)))) + var(--editor-gap));
   }
   .note {
     grid-column: 1 / -1;
@@ -588,8 +589,10 @@
     padding: 4px 0;
     border: 1px solid var(--line-panel);
     border-radius: var(--radius-control);
-    background: var(--surface-raised);
-    box-shadow: 0 2px 8px var(--scrim);
+    background: var(--glass-sheen), var(--surface-raised);
+    -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(1.3);
+    backdrop-filter: blur(var(--glass-blur)) saturate(1.3);
+    box-shadow: 0 2px 8px var(--scrim), inset 0 1px 0 var(--glass-highlight);
     font: var(--text-small) / 16px var(--font);
   }
   .menu button {

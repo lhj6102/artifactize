@@ -6,7 +6,7 @@ export class GraphViewState {
   canvas = $state.raw<HTMLElement | null>(null);
   /** The canvas as last measured with a size. */
   area = $state.raw<Area | null>(null);
-  /** How wide the docked Detail covers the canvas's right side, in screen pixels; 0 without one. */
+  /** How much of the canvas's right side the Detail covers, its margin included, in screen pixels; 0 without one. */
   covered = $state(0);
   /** Svelte Flow measured the first draw. */
   initialized = $state(false);

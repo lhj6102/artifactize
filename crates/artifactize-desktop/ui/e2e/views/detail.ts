@@ -1,4 +1,4 @@
-// The Detail docked at the graph's right edge, as a person reads it: its title, its chips, its
+// The Detail popped out over the graph's right side, as a person reads it: its title, its chips, its
 // sections, an eval's Summary, an Artifact's tools and, on a Current, its Definition; each
 // action waits for what it shows.
 import { press } from "../keys.ts";
@@ -10,14 +10,14 @@ const DETAIL = 'main:not([hidden]) aside[aria-label="Detail"]';
 /** The Detail as read: its title, its chips (on an eval's tab), the evals its Artifact's tab
  * lists with their status and, for a Human eval waiting for a person, its stage under it
  * (`claimable`, `yours`, `taken by {reviewer}`), its sections' names with whether each is
- * unfolded, and whether it is docked at the graph's right edge from the graph's top to the
- * main area's bottom. */
+ * unfolded, and whether it pops out over the graph's right side exactly --editor-gap in from the
+ * graph's top, the main area's right edge and its bottom (J-DETAIL). */
 export type Shown = {
   title: string;
   tabs: { name: string; selected: boolean }[];
   evals: { id: string; name: string; status: string; stage: string }[];
   sections: { name: string; open: boolean }[];
-  docked: boolean;
+  poppedOut: boolean;
   starred: boolean;
 };
 
@@ -37,7 +37,10 @@ export class Detail {
     return this.browser.execute((detail) => {
       const aside = document.querySelector<HTMLElement>(detail);
       if (!aside) return null;
-      const stage = aside.closest(".stage")!.getBoundingClientRect();
+      const area = aside.closest<HTMLElement>(".stage")!;
+      const stage = area.getBoundingClientRect();
+      // The margin a floating pane keeps, as the window's style resolves the token.
+      const gap = Number.parseFloat(getComputedStyle(area).getPropertyValue("--editor-gap"));
       const graph = aside.closest(".stage")!.querySelector("[data-graph-area]")?.getBoundingClientRect();
       const box = aside.getBoundingClientRect();
       return {
@@ -55,8 +58,8 @@ export class Detail {
           name: section.getAttribute("aria-label") ?? "",
           open: section.querySelector(":scope > .head")?.getAttribute("aria-expanded") !== "false",
         })),
-        docked: box.left > stage.left && Math.abs(stage.right - box.right) <= 1 && Math.abs(stage.bottom - box.bottom) <= 1
-          && !!graph && Math.abs(box.top - graph.top) <= 1,
+        poppedOut: gap > 0 && box.left > stage.left && Math.abs(stage.right - box.right - gap) <= 1 && Math.abs(stage.bottom - box.bottom - gap) <= 1
+          && !!graph && Math.abs(box.top - graph.top - gap) <= 1,
         starred: aside.querySelector('button.star[aria-label^="Star "]')?.getAttribute("aria-pressed") === "true",
       };
     }, DETAIL);
@@ -197,12 +200,15 @@ export class Detail {
   }
 
   /** How wide the Detail is, and how far it lies from the main area's left and right edges. */
-  placed(): Promise<{ width: number; left: number; right: number } | null> {
+  placed(): Promise<{ width: number; left: number; right: number; gap: number } | null> {
     return this.browser.execute((detail) => {
       const aside = document.querySelector(detail);
       const dock = aside?.getBoundingClientRect();
-      const stage = aside?.closest(".stage")?.getBoundingClientRect();
-      return dock && stage ? { width: Math.round(dock.width), left: Math.round(dock.left - stage.left), right: Math.round(stage.right - dock.right) } : null;
+      const area = aside?.closest<HTMLElement>(".stage");
+      const stage = area?.getBoundingClientRect();
+      // The margin a floating pane keeps, as the window's style resolves the token.
+      const gap = area ? Number.parseFloat(getComputedStyle(area).getPropertyValue("--editor-gap")) : Number.NaN;
+      return dock && stage ? { width: Math.round(dock.width), left: Math.round(dock.left - stage.left), right: Math.round(stage.right - dock.right), gap } : null;
     }, DETAIL);
   }
 

@@ -297,7 +297,7 @@
   <PaneGroup direction="horizontal" autoSaveId="review-layout" class="columns">
     {#if app.paneShown}
       <Split id="review-pane" order={1} defaultSize={24} minSize={12}>
-        <section class="pane" class:focused={r.focus === "pane"} aria-label="Reviews" onfocusin={() => (r.focus = "pane")}>
+        <section class="pane floating-pane" class:focused={r.focus === "pane"} aria-label="Reviews" onfocusin={() => (r.focus = "pane")}>
           <SearchField
             bind:value={() => query, setQuery}
             bind:input={r.panes.filter}
@@ -321,7 +321,7 @@
               <li class="group" role="presentation">{group.rows[0]?.project}</li>
               {#each group.rows as row (row.id)}
                 {@const opened = r.shown.kind === "review" && r.shown.id === (app.reviews[row.id]?.id ?? row.id)}
-                <li role="option" aria-selected={opened} class:selected={opened} class:cursor={r.selected === row.id} data-key={row.id} onclick={() => open(row)} onkeydown={() => {}}>
+                <li role="option" aria-selected={opened} class="pill-row" class:selected={opened} class:pill-chosen={opened} class:cursor={r.selected === row.id} data-key={row.id} onclick={() => open(row)} onkeydown={() => {}}>
                   <span class="glyph {tone(row.mark.status)}"><Icon name={statusIcon(row.mark.status)} label={row.mark.status.replaceAll("_", " ")} /></span>
                   <span class="eval">{row.eval}</span>
                   <span class="age">{#if row.claimant}<span class="claimant">{row.claimant}</span> · {/if}{row.age}</span>
@@ -331,7 +331,7 @@
               <li class="empty">{r.searched ? "No review matches the filter." : "Loading…"}</li>
             {/each}
             {#if r.next !== null && !r.invalidFilter}
-              <li role="presentation"><button class="more" aria-disabled={loadingMore} onclick={moreReviews}>More reviews</button></li>
+              <li role="presentation"><button class="more pill-row" aria-disabled={loadingMore} onclick={moreReviews}>More reviews</button></li>
             {/if}
           </ul>
         </section>
@@ -460,12 +460,11 @@
   .main {
     --dock-width: clamp(min(320px, 100%), var(--detail-width, min(46%, 680px)), calc(100% - 240px));
   }
+  /* A floating pane of glass, as Verify's (D-REV-7, D-SYS-2): the filter, then the reviews. */
   .pane {
-    height: 100%;
     display: flex;
     flex-direction: column;
     min-height: 0;
-    background: var(--surface-panel);
   }
   .list {
     flex: 1;
@@ -505,11 +504,12 @@
     color: var(--ink-2);
     cursor: pointer;
   }
+  /* Each review is a pill of the Pane (D-SYS-13): lit under the pointer, the open one the
+   * blue glass pill (.pill-chosen). */
   .list li[role="option"]:not(.selected):hover {
-    background: var(--surface-group);
+    --pill: var(--surface-group);
   }
   .list li.selected {
-    background: var(--selection);
     color: var(--ink);
   }
   .glyph {
@@ -548,7 +548,7 @@
     font-size: var(--text-small);
     cursor: pointer;
   }
-  .more:hover { background: var(--surface-group); }
+  .more:hover { --pill: var(--surface-group); }
   .more:focus-visible { outline-offset: -2px; }
   .list li.empty {
     padding: 6px var(--pad);

@@ -135,10 +135,12 @@
     bottom: var(--float-inset, 8px);
     z-index: 6;
     padding: 3px;
-    background: var(--surface-raised);
+    background: var(--glass-sheen), var(--surface-raised);
+    -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(1.3);
+    backdrop-filter: blur(var(--glass-blur)) saturate(1.3);
     border: 1px solid var(--line-panel);
     border-radius: var(--radius-control);
-    box-shadow: 0 2px 8px var(--scrim);
+    box-shadow: 0 2px 8px var(--scrim), inset 0 1px 0 var(--glass-highlight);
   }
   .map {
     position: relative;

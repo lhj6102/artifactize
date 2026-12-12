@@ -38,8 +38,11 @@ const box = (left: number, top: number, width: number, height: number) =>
   ({ left, top, width, height, right: left + width, bottom: top + height, x: left, y: top, toJSON: () => ({}) }) as DOMRect;
 /** At 1440×872: the graph's canvas right of the Pane, under the Run's headline. */
 const CANVAS = box(346, 110, 1094, 762);
-/** Where the Detail at its default width is docked: at the graph area's right edge, under its header. */
-const DETAIL = box(937, 42, 503, 830);
+/** The margin a popped-out Detail keeps from the graph area's top, right and bottom (--editor-gap). */
+const GAP = 8;
+/** Where the Detail at its default width pops out: GAP in from the graph area's right edge, from
+ * under its header to above the bar. */
+const DETAIL = box(1440 - GAP - 503, 42 + GAP, 503, 830 - 2 * GAP);
 
 /** The camera Svelte Flow would hold: the last viewport asked for, or one the person set. */
 let viewport: Viewport = { x: 0, y: 0, zoom: 1 };
@@ -261,7 +264,7 @@ it("keeps a found Artifact in the middle left of the Detail as the Detail settle
   const DOCS: Finding = { found: [{ node: "a:docs", tab: null, artifact: "docs", eval: null, glyph: "✓", tone: "green" }], more: 0 };
   const { app, canvas, rerender, onopen } = await drawn(() => DOCS);
   // The Detail opens narrower first, then takes its width.
-  let docked = box(1198, 42, 242, 830);
+  let docked = box(1440 - GAP - 242, 42 + GAP, 242, 830 - 2 * GAP);
   const detail = document.createElement("div");
   detail.tabIndex = -1;
   detail.getBoundingClientRect = () => docked;
@@ -288,7 +291,7 @@ it("keeps a found Artifact in the middle left of the Detail as the Detail settle
   viewport = { x: viewport.x - 120, y: viewport.y, zoom: viewport.zoom };
   const moved = viewport;
   camera.setViewport.mockClear();
-  docked = box(1100, 42, 340, 830);
+  docked = box(1440 - GAP - 340, 42 + GAP, 340, 830 - 2 * GAP);
   layOut(canvas, CANVAS.width, CANVAS.height, CANVAS);
   docked = DETAIL;
   layOut(canvas, CANVAS.width, CANVAS.height, CANVAS);

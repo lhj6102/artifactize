@@ -33,9 +33,10 @@
       data-key="{keyOf(branch.key)} {chipKey(chip)}"
     >
       <button
-        class="entry"
+        class="entry pill-row"
         data-chip={chipKey(chip)}
         class:filled={at === filled}
+        class:pill-chosen={at === filled || selected === chipKey(chip)}
         class:running={chip.running}
         tabindex="-1"
         aria-pressed={at === filled}
@@ -54,7 +55,7 @@
   {/each}
 </ol>
 {#if branch.older}
-  <button class="older" onclick={onolder} onkeydown={(event) => { if (event.key === "Enter") event.stopPropagation(); }}>Older runs</button>
+  <button class="older pill-row" onclick={onolder} onkeydown={(event) => { if (event.key === "Enter") event.stopPropagation(); }}>Older runs</button>
 {/if}
 
 <style>
@@ -101,13 +102,14 @@
     text-align: left;
     cursor: pointer;
   }
+  /* Each entry is a pill of the Pane (D-SYS-13): lit under the pointer, the shown or selected
+   * one the blue glass pill (.pill-chosen). */
   li:not(.selected) .entry:not(.filled):hover {
-    background: var(--surface-group);
+    --pill: var(--surface-group);
   }
   /* Selection and the view shown in Main are independent of the keyboard ring. */
   .entry.filled,
   li.selected .entry {
-    background: var(--selection);
     color: var(--ink);
   }
   .entry.filled .sub,
@@ -159,7 +161,7 @@
     cursor: pointer;
   }
   .older:hover {
-    background: var(--surface-group);
+    --pill: var(--surface-group);
     color: var(--ink);
   }
 </style>
