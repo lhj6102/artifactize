@@ -8,7 +8,7 @@ html {
 }
 body {
   margin: 0;
-  background: var(--surface-app);
+  background: linear-gradient(155deg, var(--glass-sheen), transparent 520px) var(--surface-bar);
   color: var(--ink);
   font: var(--text-body) / 1.55 var(--font);
   -webkit-font-smoothing: antialiased;
@@ -36,9 +36,10 @@ kbd {
   display: flex;
   align-items: baseline;
   justify-content: space-between;
-  gap: 16px;
-  padding: 14px 0 10px;
-  border-bottom: 1px solid var(--line-panel);
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  padding: 18px 0 12px;
+  border-bottom: 1px solid var(--line-group);
   font-size: var(--text-label);
   letter-spacing: 0.08em;
   text-transform: uppercase;
@@ -52,10 +53,66 @@ kbd {
   letter-spacing: 0;
   font-size: var(--text-small);
 }
-.doc-head nav a[aria-current] {
-  color: var(--ink);
-  font-weight: 600;
+.doc-head nav a {
+  color: var(--ink-2);
   text-decoration: none;
+  padding: 3px 0;
+}
+.doc-head nav a:hover,
+.doc-head nav a[aria-current] {
+  color: var(--ink-bright);
+}
+.doc-head nav a[aria-current] {
+  box-shadow: inset 0 -2px var(--current-mark);
+}
+a:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+.intro {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 480px), 1fr));
+  gap: 20px 36px;
+  align-items: center;
+  margin: 32px 0;
+}
+.intro h1 {
+  margin-top: 0;
+  font-size: clamp(28px, 4vw, 40px);
+  letter-spacing: -0.035em;
+}
+.intro .lead {
+  margin: 12px 0;
+  color: var(--ink);
+  font-size: var(--text-lead);
+}
+.intro p:last-child {
+  margin-bottom: 0;
+  color: var(--ink-2);
+}
+.material-study {
+  margin: 0;
+}
+.material-study .m-canvas {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 24px;
+  padding: 32px 12px;
+  border: 1px solid var(--line-group);
+  border-radius: var(--radius-panel);
+}
+.material-study .m-node,
+.material-study .m-find {
+  position: static;
+}
+.material-study .m-find {
+  width: min(240px, 100%);
+  box-sizing: border-box;
+}
+.material-study .m-found {
+  margin: 0;
 }
 h1 {
   margin: 20px 0 6px;
@@ -256,8 +313,9 @@ td code {
 .screens li {
   padding: 10px 12px;
   border: 1px solid var(--line-group);
-  border-radius: var(--radius-control);
-  background: var(--surface-panel);
+  border-radius: var(--radius-panel);
+  background: linear-gradient(155deg, var(--glass-sheen), transparent 54%) var(--surface-app);
+  box-shadow: inset 0 1px var(--glass-rim);
 }
 .screens a {
   font-weight: 600;

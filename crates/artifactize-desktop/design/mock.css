@@ -12,6 +12,7 @@
   color: var(--ink);
   font: var(--text-body) / 1.45 var(--font);
   text-align: left;
+  font-variant-numeric: tabular-nums;
 }
 
 /* The icon set: our own marks, each drawn on a 12 by 12 box with --icon-stroke, round caps and
@@ -155,7 +156,7 @@
   grid-row: 1;
 }
 /* The modes and Settings: borderless cells as tall as the bar, each its icon over its word in
-   the bar's grey; the shown mode's cell is the bar's black, its icon and word white at the same
+   the bar's grey; the shown mode's cell is a step lighter, its icon and word white at the same
    weight, over the bar's mark along its bottom; Settings is its icon alone. */
 .m-modes {
   display: flex;
@@ -266,7 +267,8 @@
   color: var(--ink-bright);
 }
 .m-button.small {
-  height: 22px;
+  height: var(--row-dense);
+  box-sizing: border-box;
   padding: 0 8px;
   font-size: var(--text-small);
 }
@@ -924,7 +926,8 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  height: 22px;
+  height: var(--row-dense);
+  box-sizing: border-box;
   padding: 0 8px;
   border: 1px solid var(--line-group);
   border-radius: var(--radius-chip);
@@ -1022,6 +1025,7 @@
   gap: 8px;
   align-items: baseline;
   min-height: var(--row-dense);
+  box-sizing: border-box;
   padding: 1px var(--pad);
 }
 .m-row > .m-icon {
@@ -1633,7 +1637,8 @@
 .m-facts {
   display: grid;
   grid-template-columns: max-content 1fr;
-  gap: 3px 12px;
+  gap: 0 12px;
+  line-height: var(--row-dense);
   margin: 6px 0 10px;
 }
 .m-facts dt {
@@ -3649,4 +3654,27 @@
 }
 .m-composer > .m-starters {
   margin-bottom: 8px;
+}
+
+/* Dark glass belongs to the frame, not to every box that happens to share its base
+   token. Keep the sheen inside the border so neither dividers nor hit areas move. */
+.m-bar, .m-frame, .m-pane, .m-stage-head, .m-review-head, .m-dock, .m-dpanel,
+.m-tree, .m-vstrip, .m-code-tree, .m-doc-head, .m-dialog, .m-menu, .m-code-menu,
+.m-find, .m-navigator, .m-pet, .m-notice.open {
+  background-image: linear-gradient(var(--glass-rim) 1px, transparent 1px),
+    linear-gradient(155deg, var(--glass-sheen), transparent 54%);
+}
+/* Only surfaces above other content sample the backdrop. Never filter the foreground
+   or pay for a blur on every graph node, list item or docked toolbar. */
+@supports (backdrop-filter: blur(1px)) and (background: color-mix(in srgb, currentColor, transparent)) {
+  @media not (prefers-reduced-transparency: reduce) {
+    .m-dock {
+      background-color: color-mix(in srgb, var(--surface-panel) var(--glass-tint), transparent);
+      backdrop-filter: blur(var(--glass-blur));
+    }
+    .m-dialog, .m-menu, .m-code-menu, .m-find, .m-navigator, .m-pet, .m-notice.open {
+      background-color: color-mix(in srgb, var(--surface-raised) var(--glass-tint), transparent);
+      backdrop-filter: blur(var(--glass-blur));
+    }
+  }
 }

@@ -25,24 +25,52 @@
   </nav>
 </header>
 <main data-screen="index">
-<h1>The desktop app, designed as a workbench in three modes</h1>
-<p class="lead">
-  This Artifact plans the desktop app's UI and UX: one page per screen, drawn with the same
-  anatomy the app must have, for the journeys of <code>rules/ux/</code>
-  (<code>J-…</code>). Each page ends in rules with ids (<code>D-…</code>); Agent
-  evals judge the app's UI against them. The style applies what a professional workbench
-  does well: the screen is divided by the work, the selection drives an inspector, surfaces
-  are few and neutral, boundaries are lines rather than gaps, and colour means something only
-  where it sits. The brand, images and icons of any other product stay theirs; every value
-  here is our own token.
-</p>
+<section class="intro">
+  <div>
+    <h1>Modern dark glass</h1>
+    <p class="lead">A graphite workbench for Chat, Verify and Review. The active object gets
+      an amber outline, the open row a deep blue ground. The green strip still tells you
+      the result, even when the object is selected.</p>
+    <p>From Blender’s Layout workspace: a broad canvas, compact tools at its edges and
+      aligned values in the inspector. Glass separates the tools from the work. The graph,
+      logs and text stay sharp.</p>
+  </div>
+  <figure class="material-study">
+    <div class="m-canvas">
+      <div class="m-node light-green selected"><span class="m-light"></span><span class="m-name">desktop-ui</span><span class="m-tally">4/4</span></div>
+      <div class="m-find">
+        <ul class="m-found">
+          <li><span class="m-icon i-green tone-green"></span>desktop</li>
+          <li><span class="m-icon i-green tone-green"></span>desktop-design</li>
+          <li class="active"><span class="m-icon i-green tone-green"></span>desktop-ui</li>
+          <li><span class="m-icon i-green tone-green"></span>desktop-ui / follows-design</li>
+        </ul>
+      </div>
+    </div>
+    <figcaption>Material samples: a solid <a href="monitor.html#D-NODE-2">selected node</a> and a frosted <a href="overlays.html#D-OVL-4">Find list</a>.</figcaption>
+  </figure>
+</section>
+
+<h2>Screens</h2>
+<ul class="screens">
+  <li><a href="chat.html">Chat</a><span>Chat mode: the sessions in the Pane with their search and states, a conversation in Markdown with its tool rows, summaries, details and Run references, read where it was left, and the composer with the model selector, its menu and filter open, Stopping and a message not sent, and the Changes panel of what a turn changed with what would run again.</span></li>
+  <li><a href="monitor.html">Verify</a><span>Verify mode with a Run shown: the bottom bar, the Pane, the stage header with the Run's way back to Chat and the graph's tools, and the Run graph with its status line, with its nodes, its Navigator and a large graph zoomed out.</span></li>
+  <li><a href="current.html">Current</a><span>A Chat session's Graph view: the stage header with the view tabs and the graph's tools, the branch's Current filling the area with the scan's state in its status line, and the chat floating over it, the composer and a reply's card; the graph reads the code and edits nothing.</span></li>
+  <li><a href="detail.html">Detail</a><span>The inspector, a panel docked at the graph's right edge: an Artifact's tab, an eval's Summary and, on a Current, an Artifact's Definition and Source.</span></li>
+  <li><a href="review.html">Review</a><span>Review mode: the filter and the reviews in the Pane, and a review as a conversation drawn with Chat's parts, the same in the Detail: the request with its instruction and tools, each tool's run folded to one line and each point added under it, the reviewer's issues as bubbles, the issues box with Add issue and, apart under it, the decision bar with the claim (Claim to review or Release claim), the GREEN / RED choice and Submit; under the stage header with its way back from Verify, Find and Open in Verify.</span></li>
+  <li><a href="viewers.html">Viewers</a><span>The Artifact Viewer windows: a plugin's viewer with Point, the File Explorer, the Markdown viewer and the Artifactize Viewer, and the pet overlay over them.</span></li>
+  <li><a href="settings.html">Settings</a><span>The modal over the screen, one size on every tab: Agents, MCP, Usage, Review, Notifications, Schedules and Team store.</span></li>
+  <li><a href="overlays.html">Overlays</a><span>The command palette, Help, Open by ID, the Leave and Update dialogs, and the graph's find field.</span></li>
+</ul>
 
 <h2>Layout by workflow</h2>
+<p>The figures and design rules (<code>D-…</code>) on these pages describe how the desktop
+  app presents the journeys in <code>rules/ux/</code> (<code>J-…</code>).</p>
 <p>
   The main window, titled <i>Artifactize</i>, has three modes, each a workspace of its own above one bar along the window's
   bottom. The bar never moves and holds three things, as the reference screens draw it: the
   brand at its left, which opens the command palette; the modes <b>Chat</b>, <b>Verify</b> and
-  <b>Review</b> in its middle, Review with the count of Human reviews waiting for a person; and
+  <b>Review</b> in its middle, Chat and Review with counts when something needs attention; and
   Settings at its right, whose header names the reviewer and holds the release notice. The
   Panes are shown and hidden from the palette. Above it,
   every mode reads left to right the same way: <b>find</b> (its Pane: Chat's sessions, Verify's
@@ -67,18 +95,6 @@
   elsewhere, holding the same draft as Review.
 </p>
 
-<h2>Screens</h2>
-<ul class="screens">
-  <li><a href="chat.html">Chat</a><span>Chat mode: the sessions in the Pane with their search and states, a conversation in Markdown with its tool rows, summaries, details and Run references, read where it was left, and the composer with the model selector, its menu and filter open, Stopping and a message not sent, and the Changes panel of what a turn changed with what would run again.</span></li>
-  <li><a href="monitor.html">Verify</a><span>Verify mode with a Run shown: the bottom bar, the Pane, the stage header with the Run's way back to Chat and the graph's tools, and the Run graph with its status line, with its nodes, its Navigator and a large graph zoomed out.</span></li>
-  <li><a href="current.html">Current</a><span>A Chat session's Graph view: the stage header with the view tabs and the graph's tools, the branch's Current filling the area with the scan's state in its status line, and the chat floating over it, the composer and a reply's card; the graph reads the code and edits nothing.</span></li>
-  <li><a href="detail.html">Detail</a><span>The inspector, a panel docked at the graph's right edge: an Artifact's tab, an eval's Summary and, on a Current, an Artifact's Definition and Source.</span></li>
-  <li><a href="review.html">Review</a><span>Review mode: the filter and the reviews in the Pane, and a review as a conversation drawn with Chat's parts, the same in the Detail: the request with its instruction and tools, each tool's run folded to one line and each point added under it, the reviewer's issues as bubbles, the issues box with Add issue and, apart under it, the decision bar with the claim (Claim to review or Release claim), the GREEN / RED choice and Submit; under the stage header with its way back from Verify, Find and Open in Verify.</span></li>
-  <li><a href="viewers.html">Viewers</a><span>The Artifact Viewer windows: a plugin's viewer with Point, the File Explorer, the Markdown viewer and the Artifactize Viewer, and the pet overlay over them.</span></li>
-  <li><a href="settings.html">Settings</a><span>The modal over the screen, one size on every tab: Agents, MCP, Usage, Review, Notifications, Schedules and Team store.</span></li>
-  <li><a href="overlays.html">Overlays</a><span>The command palette, Help, Open by ID, the Leave and Update dialogs, and the graph's find field.</span></li>
-</ul>
-
 <h2>Tokens</h2>
 <p>
   Every colour, size and radius in the app comes from <code>tokens.css</code>, named by role.
@@ -92,10 +108,14 @@
   <tbody>
     <tr><td><span class="swatch" style="--token: var(--surface-bar)"></span><code>--surface-bar</code></td><td>The bottom bar; an Artifact Viewer's frame</td><td>darkest</td></tr>
     <tr><td><span class="swatch" style="--token: var(--surface-app)"></span><code>--surface-app</code></td><td>The window behind the panes, and the graph canvas (the working area)</td><td>−1</td></tr>
-    <tr><td><span class="swatch" style="--token: var(--surface-panel)"></span><code>--surface-panel</code></td><td>A panel: the Pane, the Main area, the Detail, Settings</td><td>0</td></tr>
+    <tr><td><span class="swatch" style="--token: var(--surface-panel)"></span><code>--surface-panel</code></td><td>A panel: the Pane, the Main area, the Detail</td><td>0</td></tr>
     <tr><td><span class="swatch" style="--token: var(--surface-group)"></span><code>--surface-group</code></td><td>A group inside a panel: the shown entry's pill, a hovered row, a key cap, a quiet button</td><td>+1</td></tr>
     <tr><td><span class="swatch" style="--token: var(--surface-input)"></span><code>--surface-input</code></td><td>A field, a log box, saved output: one step below its panel</td><td>−1 from the panel</td></tr>
     <tr><td><span class="swatch" style="--token: var(--surface-raised)"></span><code>--surface-raised</code></td><td>What floats: dialogs, menus, Find's list, a graph's Navigator, the pet overlay</td><td>+1 from the panel</td></tr>
+    <tr><td><span class="swatch" style="--token: var(--glass-rim)"></span><code>--glass-rim</code></td><td>Light on the inner top edge of glass</td><td>1px</td></tr>
+    <tr><td><span class="swatch" style="--token: var(--glass-sheen)"></span><code>--glass-sheen</code></td><td>Cool reflection, fading from the upper left</td><td>over the base</td></tr>
+    <tr><td><code>--glass-tint</code></td><td>Share of the base colour over a blurred backdrop</td><td>84%</td></tr>
+    <tr><td><code>--glass-blur</code></td><td>Backdrop blur for overlapping surfaces only</td><td>16px</td></tr>
     <tr><td><span class="swatch" style="--token: var(--line-panel)"></span><code>--line-panel</code></td><td>Panel beside panel: the bar's top, the Pane/Main divider, the Detail's and a dialog's edge, a review's two panels and the header row above them</td><td>strongest</td></tr>
     <tr><td><span class="swatch" style="--token: var(--line-node)"></span><code>--line-node</code></td><td>A graph node's and a whole's outline on the canvas: neutral, whatever the node's status</td><td>strongest</td></tr>
     <tr><td><span class="swatch" style="--token: var(--line-group)"></span><code>--line-group</code></td><td>The flat divider inside a panel: section tops, branch rows, the chip row's bottom, a quiet button's edge</td><td>weaker</td></tr>
@@ -117,19 +137,19 @@
     <tr><td><span class="swatch" style="--token: var(--ink-on-accent)"></span><code>--ink-on-accent</code></td><td>Text and icons on a light neutral fill, should one be needed: dark; a primary button is no longer filled (D-SYS-13)</td></tr>
     <tr><td><span class="swatch" style="--token: var(--accent)"></span><code>--accent</code></td><td>A light neutral for what is interactive and emphasised in a document: links in rendered Markdown. Never a hue, so it cannot be read as a status</td></tr>
     <tr><td><span class="swatch" style="--token: var(--accent-soft)"></span><code>--accent-soft</code></td><td>A soft neutral fill: a point just added</td></tr>
-    <tr><td><span class="swatch" style="--token: var(--selection)"></span><code>--selection</code></td><td>The selected row of a list: a darker row, its text white, as a video editor's media pool marks it; a hovered row is <code>--surface-group</code></td></tr>
+    <tr><td><span class="swatch" style="--token: var(--selection)"></span><code>--selection</code></td><td>The selected row of a list: a dark blue row with bright text; a hovered row is <code>--surface-group</code></td></tr>
     <tr><td><span class="swatch" style="--token: var(--focus)"></span><code>--focus</code></td><td>The keyboard focus ring, 2px solid, on every control and inside a focused row: a light neutral</td></tr>
-    <tr><td><span class="swatch" style="--token: var(--current-mark)"></span><code>--current-mark</code></td><td>The one current or edited item, as a 1–2px line or a small mark only: a chosen tab's underline, a chosen effort's underline, a selected node's outline, the field being typed in, a radio's dot. Never a fill and never text, so with a status's icon and word beside it, it is not read as RED</td></tr>
-    <tr><td><span class="swatch" style="--token: var(--line-primary)"></span><code>--line-primary</code></td><td>The primary action's outline: a bright neutral, never red (red means current or being edited), clearly brighter than a secondary action's <code>--line-group</code> edge; its face is the secondary button's, its label <code>--ink-bright</code></td></tr>
+    <tr><td><span class="swatch" style="--token: var(--current-mark)"></span><code>--current-mark</code></td><td>Amber for the current or edited item, as a 1–2px line or a small mark only: a chosen tab's underline, a chosen effort's underline, a selected node's outline, the field being typed in, a radio's dot. Never a fill and never text, so with a status's icon and word beside it, it is not read as RED</td></tr>
+    <tr><td><span class="swatch" style="--token: var(--line-primary)"></span><code>--line-primary</code></td><td>The primary action's outline: a bright neutral, never amber, clearly brighter than a secondary action's <code>--line-group</code> edge; its face is the secondary button's, its label <code>--ink-bright</code></td></tr>
     <tr><td><span class="swatch" style="--token: var(--handle)"></span><code>--handle</code></td><td>A line drawn on the object itself, as a viewer's handles: the dashed outline of the place being pointed at</td></tr>
     <tr><td><span class="swatch" style="--token: var(--handle-edge)"></span><code>--handle-edge</code></td><td>The dark edge under a handle line, so it shows on any page</td></tr>
     <tr><td><span class="swatch" style="--token: var(--outline-selected)"></span><code>--outline-selected</code></td><td>A bright neutral outline: a chosen verdict button's edge, the Navigator's frame of the view; an opened node is ringed by <code>--current-mark</code> instead (D-NODE-2)</td></tr>
     <tr><td><span class="swatch" style="--token: var(--scrim)"></span><code>--scrim</code></td><td>Behind a dialog; the faint shadow under what floats</td></tr>
     <tr><td><span class="swatch" style="--token: var(--bar-ink)"></span><code>--bar-ink</code></td><td>The bottom bar's items: the brand, a mode not shown, Settings</td></tr>
     <tr><td><span class="swatch" style="--token: var(--bar-ink-on)"></span><code>--bar-ink-on</code></td><td>The shown mode's icon and word in the bottom bar: white, the emphasis being the grey level, not the weight</td></tr>
-    <tr><td><span class="swatch" style="--token: var(--bar-active)"></span><code>--bar-active</code></td><td>The shown mode's cell in the bottom bar, the bar's black</td></tr>
+    <tr><td><span class="swatch" style="--token: var(--bar-active)"></span><code>--bar-active</code></td><td>The shown mode's cell in the bottom bar, a lighter slate</td></tr>
     <tr><td><span class="swatch" style="--token: var(--bar-mark)"></span><code>--bar-mark</code></td><td>The 2px mark along the shown mode's cell, the bar's alone: never a status, never anywhere else</td></tr>
-    <tr><td><span class="swatch" style="--token: var(--bar-count-fill)"></span><code>--bar-count-fill</code></td><td>The quiet blue fill of Review's waiting count</td></tr>
+    <tr><td><span class="swatch" style="--token: var(--bar-count-fill)"></span><code>--bar-count-fill</code></td><td>The quiet blue fill of the Chat and Review counts</td></tr>
     <tr><td><span class="swatch" style="--token: var(--bar-count-ink)"></span><code>--bar-count-ink</code></td><td>The waiting count's number; at least 4.5:1 against its fill</td></tr>
   </tbody>
 </table>
@@ -153,22 +173,22 @@
 <table>
   <thead><tr><th>Token</th><th>Role</th></tr></thead>
   <tbody>
-    <tr><td><code>--radius-panel</code></td><td>A panel's or the Detail's corner: nearly square</td></tr>
+    <tr><td><code>--radius-panel</code></td><td>Freestanding frames: 8px. Docked panels meet squarely</td></tr>
     <tr><td><code>--radius-control</code></td><td>Buttons, fields, nodes, key caps, rows that highlight</td></tr>
     <tr><td><code>--radius-chip</code></td><td>The Detail's chips and the composer: rounded</td></tr>
     <tr><td><code>--row</code></td><td>A list row: palette items, Settings choices; a section's header row</td></tr>
-    <tr><td><code>--row-dense</code></td><td>A dense row: eval rows, find results, chips</td></tr>
+    <tr><td><code>--row-dense</code></td><td>A dense row (20px): eval rows, find results, chips, small tool buttons</td></tr>
     <tr><td><code>--row-head</code></td><td>A head row inside a panel: a section's header in Review, a reply card's head</td></tr>
     <tr><td><code>--row-pane</code></td><td>A single-line row a Pane chooses by a click (a Chat session, a single-line Verify branch head, a review), and the minimum height of Verify's two-line rows</td></tr>
     <tr><td><code>--control</code></td><td>A button's or field's height</td></tr>
     <tr><td><code>--bar-height</code></td><td>The bottom bar (44): an item's icon over its word</td></tr>
-    <tr><td><code>--pad</code></td><td>A panel's side padding (12); spacing follows the 4 / 8 / 12 / 16 scale</td></tr>
+    <tr><td><code>--pad</code></td><td>A panel's side padding (8); spacing follows the 4 / 8 / 12 / 16 scale</td></tr>
     <tr><td><code>--gap</code></td><td>The gap between controls in a row (8)</td></tr>
     <tr><td><code>--measure</code></td><td>The widest a column of reading and form gets: a Human review's column, a Chat's conversation and composer, a rendered document</td></tr>
     <tr><td><code>--icon</code></td><td>An icon's box (12): a status's, an action's</td></tr>
     <tr><td><code>--icon-stroke</code></td><td>1.0 unit in the 12 by 12 box, scaled with the icon</td></tr>
     <tr><td><code>--icon-bar</code></td><td>A bottom bar item's icon (16), over its word</td></tr>
-    <tr><td><code>--bar-count-size</code></td><td>The diameter of Review’s waiting count (18px), also the height of its overflow pill</td></tr>
+    <tr><td><code>--bar-count-size</code></td><td>The diameter of the Chat and Review counts (18px), also the height of its overflow pill</td></tr>
     <tr><td><code>--strip</code></td><td>The strip in its status's colour along a node's bottom and along the top of a whole's box (2)</td></tr>
     <tr><td><code>--grid</code></td><td>The canvas grid's cell (24)</td></tr>
     <tr><td><code>--port</code></td><td>A graph node's port: the triangle where edges reach it, the square where they leave it</td></tr>
@@ -252,11 +272,11 @@
   <dt id="D-SYS-1">D-SYS-1</dt>
   <dd>Every colour, radius, row height and font size of the UI is a token of <code>tokens.css</code>, used by its role; a component declares no colour literal. <span class="avoid">a hex value or <code>white</code> in a component; a token used for a role it does not name (a status colour as a border of emphasis, the accent as a status).</span></dd>
   <dt id="D-SYS-2">D-SYS-2</dt>
-  <dd>Surfaces step by role: the bar is darkest, the window and the graph canvas next, a panel above them, a group inside the panel one step lighter; a field or log box is one step darker than its panel; what floats is raised one step and set apart by a panel line and at most a faint shadow (<code>--scrim</code>, 2px offset, 8px blur; a modal dialog or a menu, which stands over the whole screen, at most 8px offset and 24px blur, D-OVL-1), except the chat floating over a Current (D-CUR-10), whose composer and reply card keep a field's dark face inside a thin edge and no shadow, so they read as the composer, not as a menu. <span class="avoid">gradients; large soft shadows; a card around every item; a status colour as a panel or row background.</span></dd>
+  <dd>Surfaces step by role: the bar is darkest, the window and the graph canvas next, a panel above them, a group inside the panel one step lighter; a field or log box is one step darker than its panel; what floats is raised one step and set apart by a panel line and at most a faint shadow (<code>--scrim</code>, 2px offset, 8px blur; a modal dialog or a menu, which stands over the whole screen, at most 8px offset and 24px blur, D-OVL-1), except the chat floating over a Current (D-CUR-10), whose composer and reply card keep a field's dark face inside a thin edge and no shadow, so they read as the composer, not as a menu. <span class="avoid">decorative gradients on content; large soft shadows; a card around every item; a status colour as a panel or row background.</span></dd>
   <dt id="D-SYS-3">D-SYS-3</dt>
   <dd>Boundaries are 1px lines in the strength of what they separate: <code>--line-panel</code> between panels (the bar's top, the Pane/Main divider, the Detail's and a dialog's edge), <code>--line-group</code> between groups inside a panel (section tops, branch rows, the chip row's bottom), <code>--line-input</code> around a field, <code>--line-node</code> around a graph's node and whole. Large panels meet at a line, not at a gap. <span class="avoid">gaps of 16px or more between panels; boxes drawn around single items.</span></dd>
   <dt id="D-SYS-4">D-SYS-4</dt>
-  <dd>Density: a list row is <code>--row</code> (24px), a dense row <code>--row-dense</code> (22px), a control <code>--control</code> (24px) tall, the stage header 32px, a reply card's head <code>--row-head</code> (28px), and every row a Pane chooses by a click (Chat's top row, a project and a session, a Verify branch and its Run entries, a review) at least <code>--row-pane</code> (36px) tall—exactly <code>--row-pane</code> for single-line rows, taller where a Verify branch or Run entry shows a second line so both lines and the space between rows breathe (D-PANE-2, D-PANE-3)—chosen by a click anywhere on it, across the Pane's width (J-PANE-ROWS); a panel pads its sides by <code>--pad</code> (12px); spacing uses the 4 / 8 / 12 / 16 scale and never exceeds 16px between groups of one panel. <span class="avoid">32px controls; 20px panel paddings; empty space doing a line's job.</span></dd>
+  <dd>Density: a list row is <code>--row</code> (24px), a dense row <code>--row-dense</code> (20px), a control <code>--control</code> (24px) tall, the stage header 32px, a reply card's head <code>--row-head</code> (28px), and every row a Pane chooses by a click (Chat's top row, a project and a session, a Verify branch and its Run entries, a review) at least <code>--row-pane</code> (36px) tall—exactly <code>--row-pane</code> for single-line rows, taller where a Verify branch or Run entry shows a second line so both lines and the space between rows breathe (D-PANE-2, D-PANE-3)—chosen by a click anywhere on it, across the Pane's width (J-PANE-ROWS); a panel pads its sides by <code>--pad</code> (8px); spacing uses the 4 / 8 / 12 / 16 scale and never exceeds 16px between groups of one panel. <span class="avoid">32px controls; 20px panel paddings; empty space doing a line's job.</span></dd>
   <dt id="D-SYS-5">D-SYS-5</dt>
   <dd>Type: body 13px, secondary 12px. A section of the inspector, of a review or of Settings stands under a header row: its name at 12px semibold in <code>--ink</code>, in sentence case (D-INS-9). A group label inside a list (a provider in the model menu, a palette group, a Help group, a table's head) is 11px uppercase and letter-spaced in <code>--ink-2</code>. Neither is ever the accent. Numbers that align or change (ages, times, counts, tokens, IDs) use tabular figures. Weight is hierarchy alone: a title, a section's or a group's name, a branch's name, a whole's or an Artifact's name, and the brand may be semibold; a status word, a chosen choice, a selected row and every other state are at the text's own weight (D-SYS-13). <span class="avoid">accent-coloured headings; uppercase letter-spaced labels as section headings; proportional figures in an age column.</span></dd>
   <dt id="D-SYS-6">D-SYS-6</dt>
@@ -272,9 +292,22 @@
   <dt id="D-SYS-11">D-SYS-11</dt>
   <dd>A working screen shows what the task at hand needs and says it once. A fact has one home on a screen (an Artifact's name: its node and the Detail's title; a review's title: the header above it; a Run's tally, duration and comment: the Run's Detail), and other places point to it with an icon or a count rather than repeat it without need. Where the journeys give a fact two places for two tasks, both show it: the Run's entry in the Pane says its verdict and age for the glance, and the Run's Detail, opened by the stage header's Run details, says its outcome with the evals that failed in full; the stage header says nothing of what is shown, its controls only. The app's own words are names, values and numbers. What goes well, runs or is the default is not put in a sentence: progress is an icon with a count, an end is a time, a success is the result itself. Eight things get a sentence: what went wrong (a Run a commit would cite as evidence that is not GREEN included, D-CHAT-34), why a control is disabled, a place that would otherwise be empty (D-MAIN-3), a decision that cannot be undone, what a setting is or when it applies when its name cannot say it (the sign-off idle grace, D-SET-8; when an MCP change applies, D-SET-14; when schedules run, D-SET-15), what a figure counts when its name cannot say it (the Usage tab's costs, D-SET-13), what a dialog's choice does when its field and buttons cannot say it (Move chat, D-CHAT-12; Open folder, D-CHAT-23; Trust workspace, D-OVL-8; Commit with evidence, D-CHAT-34), and what a list leaves out by design (Changes shows only the edits the agent reported, D-CHAT-31). What is read now and then starts folded to a row that is its name alone (D-INS-9), and what does not exist (no claimant, no run yet, a single group) is not said. What an author wrote (an instruction, a tool's description, a log, a result) is content and is shown whole where it is read, with one place the journeys cut it short: a Run's comment is one line in a branch's timeline (whole in the Run's Detail). <span class="avoid">a sentence that describes a normal state; the same fact twice in view for one task; a line that explains a control or a dialog beyond the eight things above; a legend, a hint or a count standing beside the thing it describes.</span></dd>
   <dt id="D-SYS-13">D-SYS-13</dt>
-  <dd>States follow one emphasis grammar, a video editor's (measured on DaVinci Resolve): a state is told by luminance, position and a small mark, never by weight and never by changing a work object's own colour. Chosen or active is brighter text (<code>--ink</code>, the bar's white), normal is <code>--ink-2</code>, unavailable is <code>--ink-3</code>. Each kind of selection has one mark in one place: a list's selected row is the darker <code>--selection</code> row with white text, hover never on it; a tab or a chosen effort is its brighter label over a 2px <code>--current-mark</code> line; a graph's selected node or block is outlined in <code>--current-mark</code>; the field being typed in has a 1px <code>--current-mark</code> outline, the keyboard's <code>--focus</code> ring staying separate; a radio's chosen option a small <code>--current-mark</code> dot on a fixed dark face; a choice that swaps what an area shows, such as Chat's Conversation and Graph, is a tab: its shown side <code>--ink-bright</code> over a 2px <code>--current-mark</code> underline, the other <code>--ink-off</code>, at weight 400, with no edge, face or divider; a choice within a tab, such as an eval's Summary and its log or a Source's Authored and Expanded, is plain text instead, the chosen word <code>--ink</code> over the same mark, the other <code>--ink-2</code>, the two words apart by a quiet <code>|</code> in <code>--ink-3</code> (D-INS-5); a stage header's tool is luminance alone, <code>--ink-2</code>, <code>--ink</code> under the pointer, <code>--ink-bright</code> while what it opens is open, with no edge or face; a boolean toggle such as Point is luminance alone, <code>--ink-bright</code> while on and <code>--ink-2</code> while off, on the same surface. The <code>--current-mark</code> red means current or being edited, and nothing else. Selection always wins over hover: a hovered selected row stays the darker row, a hovered selected node keeps its <code>--current-mark</code> outline; the keyboard's ring is drawn apart from both. A primary action has the secondary button's face, a bright neutral 1px <code>--line-primary</code> outline (clearly brighter than a secondary button's edge, never red) and an <code>--ink-bright</code> label. The verdict choice is a pair of tabs: the chosen verdict's word in <code>--ink-bright</code> over the <code>--current-mark</code> underline, the other in <code>--ink-off</code>, its meaning a small status dot of the same size on both. Information hierarchy (a title, a label in <code>--label</code>, a value in <code>--ink</code>) is apart from state; a panel header's title is <code>--ink</code> whatever has focus, and references to another mode are <code>--ink-2</code>, told by their icon and border (an Artifact reference in an instruction is a link in the text, D-INS-13). <span class="avoid">bold or semibold as a state; a selected row lighter than the rest or marked by a side bar; an accent fill on a primary button; a filled or bordered tab or toggle; a bordered tool in the stage header; <code>--current-mark</code> as a fill or as text; a status colour on a whole verdict button.</span></dd>
+  <dd>The workbench distinguishes selection from status: a state is told by luminance, position and a small mark, never by weight and never by changing a work object's own colour. Chosen or active is brighter text (<code>--ink</code>, the bar's white), normal is <code>--ink-2</code>, unavailable is <code>--ink-3</code>. Each kind of selection has one mark in one place: a list's selected row is the dark blue <code>--selection</code> row with bright text, hover never on it; a tab or a chosen effort is its brighter label over a 2px <code>--current-mark</code> line; a graph's selected node or block is outlined in <code>--current-mark</code>; the field being typed in has a 1px <code>--current-mark</code> outline, the keyboard's <code>--focus</code> ring staying separate; a radio's chosen option a small <code>--current-mark</code> dot on a fixed dark face; a choice that swaps what an area shows, such as Chat's Conversation and Graph, is a tab: its shown side <code>--ink-bright</code> over a 2px <code>--current-mark</code> underline, the other <code>--ink-off</code>, at weight 400, with no edge, face or divider; a choice within a tab, such as an eval's Summary and its log or a Source's Authored and Expanded, is plain text instead, the chosen word <code>--ink</code> over the same mark, the other <code>--ink-2</code>, the two words apart by a quiet <code>|</code> in <code>--ink-3</code> (D-INS-5); a stage header's tool is luminance alone, <code>--ink-2</code>, <code>--ink</code> under the pointer, <code>--ink-bright</code> while what it opens is open, with no edge or face; a boolean toggle such as Point is luminance alone, <code>--ink-bright</code> while on and <code>--ink-2</code> while off, on the same surface. The <code>--current-mark</code> amber means current or being edited, and nothing else. Selection always wins over hover: a hovered selected row stays the darker row, a hovered selected node keeps its <code>--current-mark</code> outline; the keyboard's ring is drawn apart from both. A primary action has the secondary button's face, a bright neutral 1px <code>--line-primary</code> outline (clearly brighter than a secondary button's edge, never amber) and an <code>--ink-bright</code> label. The verdict choice is a pair of tabs: the chosen verdict's word in <code>--ink-bright</code> over the <code>--current-mark</code> underline, the other in <code>--ink-off</code>, its meaning a small status dot of the same size on both. Information hierarchy (a title, a label in <code>--label</code>, a value in <code>--ink</code>) is apart from state; a panel header's title is <code>--ink</code> whatever has focus, and references to another mode are <code>--ink-2</code>, told by their icon and border (an Artifact reference in an instruction is a link in the text, D-INS-13). <span class="avoid">bold or semibold as a state; a selected row lighter than the rest or marked by a side bar; an accent fill on a primary button; a filled or bordered tab or toggle; a bordered tool in the stage header; <code>--current-mark</code> as a fill or as text; a status colour on a whole verdict button.</span></dd>
   <dt id="D-SYS-12">D-SYS-12</dt>
   <dd>Keyboard shortcuts are optional: every action has a visible way (a button, a menu, the palette, a click), and the screens are drawn for that way. Where the app offers keys, they are named where keys are looked up, not where the work is: in the palette, beside each command, and in Help (D-OVL-2, D-OVL-5). A key cap shows in one place of the app outside the palette and Help: as hints, on the Leave dialog's two buttons (D-OVL-1); no other control shows one, the bottom bar included. <span class="avoid">a key cap on a tool of the stage header, a panel's header, a form or any other dialog; a line that teaches a key; a key that only an inline cap names.</span></dd>
+  <dt id="D-SYS-14">D-SYS-14</dt>
+  <dd>Dark glass starts with the opaque step in D-SYS-2. The bottom bar and Viewer frame,
+    Panes, stage and review headers, inspector and viewer chrome catch a 1px inner top
+    highlight (<code>--glass-rim</code>) and a faint <code>--glass-sheen</code> fading
+    diagonally to clear by mid-surface. Keep the 1px structural borders. Where a surface
+    covers work (the Detail, a dialog, menu, Find list, Navigator, open notice or pet),
+    use the same light over its base at <code>--glass-tint</code> with
+    <code>--glass-blur</code> on the backdrop only. With reduced transparency or without
+    backdrop blur, keep the light and the fully opaque base. In both cases the text,
+    controls and status marks retain their contrast. Graph objects keep D-NODE-1 to
+    D-NODE-4; fields, the floating chat, logs and documents have no glass effect.
+    <span class="avoid">blurring text, applying opacity to a panel’s contents, a glow around
+    a selection, glass on each row, or an effect that hides a focus ring.</span></dd>
 </dl>
 
 <h2>Before handing over a screen</h2>
@@ -290,6 +323,7 @@
   <li>Every reference shows its exact target, and the target shows its way back.</li>
   <li>Nothing in view is said twice, and no sentence describes a normal state.</li>
   <li>Every action has a visible way; a key cap shows outside the palette and Help only on the Leave dialog's two buttons.</li>
+  <li>With transparency reduced, raised surfaces still separate from the work below.</li>
   <li>Contrast and click targets are checked in our own environment.</li>
   <li>No value is copied from another product's screenshot; every value is a role token.</li>
 </ul>
