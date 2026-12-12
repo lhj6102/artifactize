@@ -23,16 +23,16 @@ struct Fixture {
     root: owned_run::Root,
     repo: PathBuf,
     state: PathBuf,
-    launched_pid: PathBuf,
-    launched_release: PathBuf,
+    launch_inputs: Option<tempfile::TempDir>,
 }
 
 impl Fixture {
     fn new(fingerprint: bool) -> Self {
         let root = owned_run::Root::from(support::os::tempdir());
         let repo = root.path().join("repo");
-        let launched_pid = root.path().join("launched.pid");
-        let launched_release = root.path().join("launched.release");
+        let launch_inputs = support::os::tempdir();
+        let mut launch_args = support::os::python(owned_run::launch::LAUNCH);
+        launch_args.push(launch_inputs.path().to_str().unwrap());
         let child = repo.join("child");
         fs::create_dir_all(&child).unwrap();
         // Beside the child rather than around it, so that the child is no part of it.
@@ -61,13 +61,8 @@ impl Fixture {
                     "open":{
                         "description":"Launch",
                         "kind":"launch",
-                        "command":support::os::steps(),
-                        "args":[
-                            "pid",
-                            launched_pid.to_str().unwrap(),
-                            "wait",
-                            launched_release.to_str().unwrap(),
-                        ],
+                        "command":support::os::python_program(),
+                        "args":launch_args,
                     },
                 },
             },
@@ -111,8 +106,7 @@ impl Fixture {
             repo,
             state,
             root,
-            launched_pid,
-            launched_release,
+            launch_inputs: Some(launch_inputs),
         }
     }
 
@@ -357,7 +351,7 @@ fn request_list_is_bounded_and_keeps_newest_run_order_and_explicit_scope() {
 
 #[test]
 fn fingerprint_cli_claim_tool_correctable_submission_and_next_verify() {
-    let fixture = Fixture::new(true);
+    let mut fixture = Fixture::new(true);
     assert_eq!(fixture.json(&["request", "list"], 0), json!([]));
     assert!(!fixture.state.exists());
     // The Run remains waiting; the next verify reuses the submitted result.
@@ -421,8 +415,8 @@ fn fingerprint_cli_claim_tool_correctable_submission_and_next_verify() {
         .unwrap();
     assert!(tool.status.success());
     assert!(String::from_utf8_lossy(&tool.stdout).contains("review-v1"));
-    let mut launched = owned_run::Processes::protect(&fixture.root);
-    let release_gate = owned_run::FileGate::new(fixture.launched_release.clone());
+    // Own even the pending PID handoff before the CLI can start the detached tool.
+    let mut launched = owned_run::launch::Launched::new(fixture.launch_inputs.take().unwrap());
     let launch = fixture
         .command()
         .args(["request", "tool", id, "child-tools_open_child"])
@@ -430,20 +424,8 @@ fn fingerprint_cli_claim_tool_correctable_submission_and_next_verify() {
         .unwrap();
     assert!(launch.status.success());
     assert!(String::from_utf8_lossy(&launch.stdout).contains("launched"));
-    support::os::wait_until(Duration::from_secs(10), || {
-        fs::read_to_string(&fixture.launched_pid)
-            .ok()
-            .and_then(|text| text.trim().parse::<u32>().ok())
-            .is_some()
-    });
-    let launched_pid: u32 = fs::read_to_string(&fixture.launched_pid)
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
-    launched.own(launched_pid);
-    release_gate.release().unwrap();
-    launched.release().unwrap();
+    support::os::wait_until(Duration::from_secs(10), || launched.own().is_some());
+    launched.close().unwrap();
     // GREEN takes no issue and RED needs one; a refusal never echoes the review.
     for (args, expected) in [
         (

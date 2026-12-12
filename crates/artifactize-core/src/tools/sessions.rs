@@ -488,8 +488,12 @@ fn prepare(
 /// Recover abandoned session journals through their existing identity-checked allocation sweep.
 pub(crate) fn recover(state: &Path) -> io::Result<()> {
     let root = state.join("tool-sessions");
-    if root.is_dir() {
-        let _ = allocate(&root)?;
+    match platform::path_kind(&root) {
+        Ok(platform::FileKind::Directory) => allocate(&root).map(drop),
+        Ok(_) => Err(io::Error::other(
+            "Expected a tool session directory, not a link or file.",
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
     }
-    Ok(())
 }

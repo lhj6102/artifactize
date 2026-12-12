@@ -141,11 +141,8 @@ pub(crate) fn validate_file_target(root: &Path, artifact: &Artifact) -> Result<(
         }
     }
     if artifact.file_name().is_some() {
-        artifact
-            .path
-            .local()
-            .expect("file target")
-            .to_str()
+        let local = artifact.path.local().expect("file target");
+        crate::platform::os_text(local.as_os_str())
             .ok_or_else(|| ScopeError("Artifact paths must be UTF-8.".into()))?;
         let target = artifact.path.to_string();
         let file = open_scoped(root, &target).map_err(|error| {

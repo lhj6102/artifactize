@@ -14,14 +14,15 @@ use std::{
 /// The session directories this process still supervises. A child forked while a
 /// session's lease was open holds a copy of that descriptor until it execs, which a
 /// gated child delays until its admission, so the lease lock cannot tell this
-/// process's finished sessions from its live ones. This set can.
-static LIVE: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+/// process's finished sessions from its live ones. Compare opened directory identities:
+/// two allocations can reach the same journal through different path spellings.
+static LIVE: Mutex<BTreeSet<platform::FileIdentity>> = Mutex::new(BTreeSet::new());
 
 /// A session's lease: the locked file other processes test, and this process's own
 /// entry in [`LIVE`]. Dropping it ends both.
 pub(super) struct Lease {
     _file: File,
-    directory: PathBuf,
+    directory: platform::FileIdentity,
 }
 
 impl Drop for Lease {
@@ -182,7 +183,8 @@ pub(super) fn allocate(root: &Path) -> io::Result<(platform::PrivateTempDir, Lea
         };
         if let Some(record) = record {
             if record.owner == this {
-                if LIVE.lock().expect("live sessions").contains(&path) {
+                let identity = platform::file_identity(&directory)?;
+                if LIVE.lock().expect("live sessions").contains(&identity) {
                     continue;
                 }
             } else if process::is_alive(Some(record.owner))? {
@@ -231,13 +233,15 @@ pub(super) fn allocate(root: &Path) -> io::Result<(platform::PrivateTempDir, Lea
         .open(directory.path().join("lease"))?;
     crate::platform::paths::lock(&lease)?;
     save_owner(directory.path(), None)?;
-    // Registered before the allocation lock is released, so no sweep sees it unowned.
-    LIVE.lock()
-        .expect("live sessions")
-        .insert(directory.path().to_owned());
+    // Register before releasing the allocation lock. Never take over an identity that
+    // another supervisor is still retiring, even if the filesystem reuses it immediately.
+    let identity = platform::file_identity(&platform::open_directory(directory.path())?)?;
+    if !LIVE.lock().expect("live sessions").insert(identity) {
+        return Err(io::Error::other("Session directory identity still in use."));
+    }
     let lease = Lease {
         _file: lease,
-        directory: directory.path().to_owned(),
+        directory: identity,
     };
     Ok((directory, lease))
 }

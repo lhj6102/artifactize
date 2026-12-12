@@ -3,6 +3,36 @@ use crate::test_os;
 use std::fs;
 
 #[test]
+fn recovery_recognizes_a_live_session_through_a_different_root_spelling() {
+    let fixture = test_os::tempdir();
+    let root = fixture.path().join("sessions");
+    let (directory, lease) = allocate(&root).unwrap();
+    let path = directory.keep().unwrap();
+    // Two paths to the same directory, including on case-sensitive filesystems.
+    let alternate = root.join("..").join("sessions");
+    drop(allocate(&alternate).unwrap());
+    assert!(path.join("owner.json").is_file());
+    drop(lease);
+    drop(allocate(&alternate).unwrap());
+    assert!(!path.exists());
+}
+
+#[test]
+fn recovery_does_not_sweep_a_linked_journal_root() {
+    let fixture = test_os::tempdir();
+    let state = fixture.path().join("state");
+    let elsewhere = fixture.path().join("elsewhere");
+    fs::create_dir(&state).unwrap();
+    fs::create_dir_all(elsewhere.join("unrelated")).unwrap();
+    let root = state.join("tool-sessions");
+    test_os::link_dir(&elsewhere, &root);
+    let result = super::super::recover(&state);
+    test_os::remove_link_dir(&root);
+    assert!(result.is_err());
+    assert!(elsewhere.join("unrelated").is_dir());
+}
+
+#[test]
 fn recovery_refuses_linked_owner_and_process_records() {
     let fixture = test_os::tempdir();
     let root = fixture.path().join("sessions");
