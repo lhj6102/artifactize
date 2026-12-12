@@ -447,6 +447,69 @@ fn changed_input_or_failed_recheck_cannot_become_a_semantic_verdict() {
     assert_eq!(run["requests"][0]["status"], "GREEN");
 }
 
+fn whole_with_nested_part(leaf: Value, checks: &[Value]) -> Fixture {
+    let fixture = Fixture::new();
+    // Disjoint folders keep a change to the leaf out of the whole's own file hash.
+    fixture.write(
+        "whole/index.artf",
+        json!({"name":"whole", "parts":["group"], "evals":checks}),
+    );
+    fixture.write(
+        "group/index.artf",
+        json!({
+            "name":"group", "parts":["leaf"],
+            "fingerprint":fingerprint(&["append", "calls", "group", "print", "stable"]),
+        }),
+    );
+    fixture.write(
+        "leaf/index.artf",
+        json!({"name":"leaf", "basis":true, "fingerprint":leaf}),
+    );
+    fs::write(fixture.repo.join("leaf/key"), "before").unwrap();
+    fixture
+}
+
+#[test]
+fn runtime_evals_share_composition_script_fingerprints_only_within_one_run() {
+    let fixture = whole_with_nested_part(
+        fingerprint(&["append", "calls", "leaf", "cat", "key"]),
+        &[
+            eval("change", &["write", "../leaf/key", "after"]),
+            eval("check", &["exit", "0"]),
+        ],
+    );
+    // Both evals keep the prepared key. The next Run sees the edit, then both results reuse.
+    for (token, calls, executions) in [("before", 1, 2), ("after", 2, 2), ("after", 3, 0)] {
+        let run = fixture.verify(&["--all"], 0);
+        assert_eq!(run["executionsStarted"], executions);
+        for request in run["requests"].as_array().unwrap() {
+            assert!(request["key"].is_string());
+            assert_eq!(request["fingerprints"]["group"], "stable");
+            assert_eq!(request["fingerprints"]["leaf"], token);
+        }
+        for part in ["group", "leaf"] {
+            let log =
+                support::declaration::read_text(fixture.repo.join(part).join("calls")).unwrap();
+            assert_eq!(log.lines().count(), calls, "{part}");
+        }
+    }
+}
+
+#[test]
+fn runtime_rechecks_script_parts_named_as_dependencies_and_builtin_parts() {
+    let change = eval("change", &["write", "../leaf/key", "after"]);
+    let mut direct = change.clone();
+    direct["payload"]["instruction"] = json!("Check {leaf}.");
+    for (leaf, check) in [(fingerprint(&["cat", "key"]), direct), (json!({}), change)] {
+        let fixture = whole_with_nested_part(leaf, &[check]);
+        let run = fixture.verify(&["--all"], 2);
+        let request = &run["requests"][0];
+        assert!(request["key"].is_string());
+        assert_eq!(request["errorCode"], "INPUT_CHANGED");
+        fixture.no_records();
+    }
+}
+
 #[test]
 fn preparation_covers_only_required_artifacts_but_includes_unselected_dependencies() {
     let fixture = Fixture::new();

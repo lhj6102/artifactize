@@ -156,9 +156,12 @@ pub(super) async fn execute(
             .iter()
             .find(|eval| eval.id == request.eval_id)
             .expect("included eval");
+        let runtime_fingerprints = matches!(eval.declaration.profile(), Profile::Runtime { .. })
+            .then_some(&request.fingerprints);
         match cache::recheck_with_env(
             &config,
             eval,
+            runtime_fingerprints,
             &run_dir,
             parallelism,
             cancellation.clone(),
