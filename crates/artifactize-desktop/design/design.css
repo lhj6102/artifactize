@@ -2,20 +2,22 @@
    rules. It uses the same tokens as the screens, so the pages read in the app's one dark scheme:
    the page is the window's backdrop and its glows, its rule lists and screen cards glass. */
 :root {
-  --page-max: 1120px;
+  --page-max: 1240px;
 }
 html {
   background:
-    radial-gradient(ellipse 60% 40% at 0% 0%, var(--glow-cool), transparent 70%),
-    radial-gradient(ellipse 50% 40% at 100% 100%, var(--glow-warm), transparent 70%),
+    radial-gradient(ellipse 70% 55% at 0% 0%, var(--glow-cool), transparent 70%),
+    radial-gradient(ellipse 55% 45% at 100% 100%, var(--glow-warm), transparent 70%),
     var(--backdrop);
   background-attachment: fixed;
 }
 body {
   margin: 0;
   color: var(--ink);
-  font: var(--text-body) / 1.55 var(--font);
+  font: 14px / 1.65 var(--font);
+  letter-spacing: -0.01em;
   -webkit-font-smoothing: antialiased;
+  counter-reset: section;
 }
 a {
   color: var(--accent);
@@ -34,42 +36,66 @@ kbd {
 .doc {
   max-width: var(--page-max);
   margin: 0 auto;
-  padding: 0 16px 64px;
+  padding: 0 24px 72px;
 }
+/* The page's bar: a strip of glass that stays at the top while the page scrolls, the page's name
+   at its left and the pages at its right, the shown page brighter over the warm mark. */
 .doc-head {
+  position: sticky;
+  top: 0;
+  z-index: 10;
   display: flex;
-  align-items: baseline;
+  align-items: stretch;
   justify-content: space-between;
-  gap: 16px;
-  padding: 14px 0 10px;
+  gap: 24px;
+  height: 56px;
+  margin: 0 calc(50% - 50vw);
+  padding: 0 calc(50vw - 50% + 24px);
+  background: var(--surface-bar);
   border-bottom: 1px solid var(--line-panel);
-  font-size: var(--text-label);
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  color: var(--ink-2);
+  box-shadow: inset 0 -1px 0 var(--glass-highlight);
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(1.3);
+  backdrop-filter: blur(var(--glass-blur)) saturate(1.3);
+  font-size: var(--text-small);
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--ink);
+}
+.doc-head > span {
+  display: flex;
+  align-items: center;
 }
 .doc-head nav {
   display: flex;
-  flex-wrap: wrap;
-  gap: 4px 12px;
-  text-transform: none;
-  letter-spacing: 0;
-  font-size: var(--text-small);
+  align-items: stretch;
+  gap: 22px;
+  font-weight: 500;
 }
-.doc-head nav a[aria-current] {
-  color: var(--ink);
-  font-weight: 600;
+.doc-head nav a {
+  display: flex;
+  align-items: center;
+  color: var(--ink-2);
   text-decoration: none;
 }
+.doc-head nav a:hover {
+  color: var(--ink);
+}
+.doc-head nav a[aria-current] {
+  color: var(--ink-bright);
+  box-shadow: inset 0 -2px 0 var(--current-mark);
+}
 h1 {
-  margin: 20px 0 6px;
-  font-size: 26px;
+  margin: 44px 0 12px;
+  font-size: 38px;
+  font-weight: 700;
   line-height: 1.2;
-  letter-spacing: -0.01em;
+  letter-spacing: -0.045em;
 }
 .lead {
-  margin: 0 0 20px;
-  max-width: 72ch;
+  margin: 0 0 32px;
+  max-width: 78ch;
+  font-size: 15px;
+  line-height: 1.75;
   color: var(--ink-2);
 }
 h2 {
@@ -79,6 +105,35 @@ h2 {
 h3 {
   margin: 20px 0 6px;
   font-size: 14px;
+}
+/* A page's section heading, numbered as the sheet's sections are: its number in a small glass
+   plate. Only the page's own headings; a screen's headings are its anatomy's. */
+main > h2 {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 48px 0 16px;
+  padding-top: 28px;
+  border-top: 1px solid var(--line-group);
+  font-size: 22px;
+  font-weight: 650;
+  letter-spacing: -0.035em;
+  counter-increment: section;
+}
+main > h2::before {
+  content: counter(section, decimal-leading-zero);
+  padding: 2px 7px;
+  border: 1px solid var(--line-panel);
+  border-radius: var(--radius-control);
+  background: var(--surface-group);
+  font: 600 13px / 1.4 var(--mono);
+  letter-spacing: 0.02em;
+  color: var(--ink-2);
+}
+main > h3 {
+  margin: 24px 0 8px;
+  font-size: 16px;
+  letter-spacing: -0.025em;
 }
 p {
   max-width: 76ch;
@@ -92,6 +147,7 @@ p {
 .notes + .figure {
   margin-top: 20px;
 }
+/* A figure is a card: the screen on its own backdrop, rounded, lifted off the page. */
 .stage {
   position: relative;
   width: 100%;
@@ -100,6 +156,7 @@ p {
   border-radius: var(--radius-panel);
   overflow: hidden;
   background: var(--backdrop);
+  box-shadow: 0 8px 24px var(--scrim);
 }
 .stage-inner {
   position: absolute;
@@ -115,7 +172,7 @@ p {
   inset: 0;
 }
 figcaption {
-  margin: 8px 0 0;
+  margin: 12px 0 0;
   font-size: var(--text-small);
   color: var(--ink-2);
 }
@@ -134,7 +191,7 @@ figcaption {
   pointer-events: none;
 }
 .notes {
-  margin: 14px 0 0;
+  margin: 22px 0 0;
   padding: 0;
   list-style: none;
   display: grid;
@@ -154,7 +211,7 @@ figcaption {
   place-items: center;
   border-radius: 50%;
   background: var(--ink);
-  color: var(--surface-bar);
+  color: var(--backdrop);
   font: 700 12px var(--font);
 }
 .notes b {
