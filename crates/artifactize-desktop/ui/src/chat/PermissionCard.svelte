@@ -65,7 +65,7 @@
 {/snippet}
 
 {#snippet shownCall()}
-  <p class="perm-summary">{KIND_LABELS[permission.toolKind]}{#if permission.summary} · <span class="mono">{permission.summary}</span>{/if}</p>
+  <p class="perm-summary">{KIND_LABELS[permission.toolKind]}{#if permission.summary}&nbsp;· <span class="mono">{permission.summary}</span>{/if}</p>
   {#if permission.detail}<pre class="perm-detail">{permission.detail}</pre>{/if}
   {#if permission.content.length > 0}
     <!-- The tool call the request is about, as the agent shows it (D-CHAT-13). -->
