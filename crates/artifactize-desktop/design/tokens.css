@@ -1,69 +1,82 @@
 /* The desktop app's design tokens, named by role. This file is the reference the UI mirrors
    (ui/src/tokens.css is a copy, and an eval keeps the two equal).
 
-   Surfaces step by role, one step at a time: the global bar is the darkest, the working area
-   (window and graph canvas) next, then a panel, then a group inside it; a field is darker than
-   the panel around it, and what floats (a dialog, a menu, the find field) is raised one step. Lines
-   separate what surfaces alone cannot: a panel from a panel, a group from a group, a field from
-   its panel, a node from the canvas. A graph is drawn in neutral lines (a node's outline, an
-   edge); a status shows on it as an icon and a strip, not as the colour of its lines. Colour carries meaning only on the element that has the meaning (a status dot or
-   word, a node's light, a verdict button), and a meaning has one colour wherever the app shows
-   it, in a list, a chip or a graph; the accent is for what is interactive, a light neutral as a
-   video editor's controls are, the focus ring a light neutral too. States follow a video
-   editor's emphasis grammar: a chosen item is brighter text, never bolder; a selected row is a
-   darker row with white text; a primary action differs by its outline alone; and the one warm
-   colour, --current-mark, marks the single current or edited item as a thin line or a small
-   mark (a chosen tab's underline, a selected node's outline, the field being edited, a radio's
-   dot), never a fill or text.
+   The style is modern dark glass over a 3D editor's structure. The window is one dark backdrop,
+   lit only by two faint glows; on it the bottom bar and each panel stand a narrow gap apart as
+   rounded panes of dark glass: a translucent fill, a hairline edge and a highlight along the top.
+   Grey steps lighten from the backdrop toward the controls, one step at a time: the backdrop,
+   the bar, the working area inside a panel (the graph canvas, a conversation), the panel, a group
+   inside it, a control's face; a field is darker than the panel around it, and what floats (a
+   dialog, a menu, the find field) is raised one step and blurs what lies under it. Lines
+   separate what surfaces alone cannot: a group from a group, a field from its panel, a node from
+   the canvas. A graph is drawn in neutral lines (a node's outline, an edge); a status shows on
+   it as an icon and a strip, not as the colour of its lines. Colour carries meaning only on the
+   element that has the meaning (a status dot or word, a node's light, a verdict button), and a
+   meaning has one colour wherever the app shows it, in a list, a chip or a graph. States follow
+   a 3D editor's emphasis grammar: a chosen item is brighter text, never bolder; a selected row is
+   a dark blue row with white text; an active setting (a checked box, the shown mode's mark) is
+   the one blue, --active; a primary action differs by its outline alone; and the one warm
+   colour, --current-mark, marks the single current or edited item as a thin line or a small mark
+   (a chosen tab's underline, a selected node's outline, the field being edited, a radio's dot),
+   never a fill or text.
 
-   The app is dark only, whatever the system's appearance. The values are our
-   own: the handoff's sampled HEX values were a comparison point, not a source. */
+   The app is dark only, whatever the system's appearance. The values are our own: a 3D editor's
+   default theme was a comparison point for the steps and the two hues, not a source. */
 :root {
+  /* Backdrop and glass */
+  --backdrop: #0c0d11;
+  --glow-cool: rgb(74 123 200 / 34%);
+  --glow-warm: rgb(255 150 46 / 12%);
+  --glass-highlight: rgb(255 255 255 / 7%);
+  --glass-blur: 18px;
+  --editor-gap: 4px;
+
   /* Surfaces */
-  --surface-bar: #16171a;
-  --surface-app: #202127;
-  --surface-panel: #26272e;
-  --surface-group: #2e3038;
-  --surface-input: #1d1e23;
-  --surface-raised: #2b2c34;
+  --surface-bar: rgb(26 27 33 / 74%);
+  --surface-app: rgb(10 11 14 / 40%);
+  --surface-panel: rgb(40 42 50 / 62%);
+  --surface-group: rgb(255 255 255 / 7%);
+  --surface-input: rgb(0 0 0 / 30%);
+  --surface-raised: rgb(46 48 57 / 84%);
 
   /* Lines, strongest first */
-  --line-panel: #101114;
-  --line-node: #101114;
-  --line-group: #4c4d52;
-  --line-section: #1c1d21;
-  --line-input: #757985;
-  --edge: #7f8490;
+  --line-panel: rgb(255 255 255 / 11%);
+  --line-node: rgb(255 255 255 / 15%);
+  --line-group: rgb(255 255 255 / 7%);
+  --line-section: rgb(0 0 0 / 38%);
+  --line-input: rgb(255 255 255 / 17%);
+  --edge: #858a96;
 
   /* Ink */
-  --ink: #e8e9ec;
-  --ink-2: #a4a8b2;
-  --label: #c3c3c5;
+  --ink: #e7e8eb;
+  --ink-2: #a3a7b0;
+  --label: #c4c5c8;
   --ink-bright: #ffffff;
-  --ink-off: #8e9198;
-  --ink-3: #6f7480;
-  --ink-on-accent: #16171a;
+  --ink-off: #96989d;
+  --ink-3: #6c707a;
+  --ink-on-accent: #0b0c10;
 
   /* Interaction */
-  --accent: #d4d6dc;
-  --accent-soft: #3b3d45;
-  --selection: #1c1d21;
+  --accent: #d6d8de;
+  --accent-soft: rgb(255 255 255 / 11%);
+  --selection: rgb(66 110 180 / 34%);
+  --active: #4a7bc8;
   --focus: #e6e7eb;
-  --current-mark: #ee4e3f;
-  --line-primary: #d4d6dc;
+  --current-mark: #ff9b2e;
+  --line-primary: #d6d8de;
   --handle: #ffffff;
-  --handle-edge: #1a1f22;
+  --handle-edge: #121417;
   --outline-selected: #dcdee5;
-  --scrim: rgb(0 0 0 / 45%);
+  --scrim: rgb(0 0 0 / 50%);
 
-  /* The bottom bar, a page bar: its items' muted ink, the shown mode's black cell and the mark
-     along that cell's bottom, which is the bar's alone and no status */
-  --bar-ink: #909296;
+  /* The bottom bar, a glass strip: its items' muted ink, the shown mode's lighter glass cell and
+     the mark along that cell's bottom, the active blue, which is the bar's and no status */
+  --bar-ink: #9a9ca2;
   --bar-ink-on: #ffffff;
-  --bar-active: #0b0b0d;
-  --bar-mark: #e0443c;
-  --bar-count-fill: #26384f;
-  --bar-count-ink: #a8b9d1;
+  --bar-active: rgb(255 255 255 / 9%);
+  --bar-mark: #4a7bc8;
+  --bar-count-fill: rgb(74 123 200 / 32%);
+  --bar-count-ink: #d3def2;
 
   /* Statuses, one colour each wherever they show (a list, a chip, a graph's node), read with
      their glyph or word; the last two are what verify would do, on a Current */
@@ -79,9 +92,9 @@
   --checking: #6f7480;
 
   /* Shape and rhythm */
-  --radius-panel: 2px;
-  --radius-control: 3px;
-  --radius-chip: 4px;
+  --radius-panel: 8px;
+  --radius-control: 4px;
+  --radius-chip: 6px;
   --row: 24px;
   --row-dense: 22px;
   --row-head: 28px;

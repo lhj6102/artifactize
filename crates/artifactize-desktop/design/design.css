@@ -1,14 +1,18 @@
 /* The design pages' own chrome: the page around a screen's figure, its callouts, notes and
-   rules. It uses the same tokens as the screens, so the pages read in the app's one dark scheme. */
+   rules. It uses the same tokens as the screens, so the pages read in the app's one dark scheme:
+   the page is the window's backdrop and its glows, its rule lists and screen cards glass. */
 :root {
   --page-max: 1120px;
 }
 html {
-  background: var(--surface-app);
+  background:
+    radial-gradient(ellipse 60% 40% at 0% 0%, var(--glow-cool), transparent 70%),
+    radial-gradient(ellipse 50% 40% at 100% 100%, var(--glow-warm), transparent 70%),
+    var(--backdrop);
+  background-attachment: fixed;
 }
 body {
   margin: 0;
-  background: var(--surface-app);
   color: var(--ink);
   font: var(--text-body) / 1.55 var(--font);
   -webkit-font-smoothing: antialiased;
@@ -95,7 +99,7 @@ p {
   border: 1px solid var(--line-panel);
   border-radius: var(--radius-panel);
   overflow: hidden;
-  background: var(--surface-app);
+  background: var(--backdrop);
 }
 .stage-inner {
   position: absolute;
@@ -168,9 +172,10 @@ figcaption {
   grid-template-columns: max-content minmax(0, 1fr);
   gap: 8px 16px;
   padding: 12px 14px;
-  border: 1px solid var(--line-group);
-  border-radius: var(--radius-control);
+  border: 1px solid var(--line-panel);
+  border-radius: var(--radius-panel);
   background: var(--surface-panel);
+  box-shadow: inset 0 1px 0 var(--glass-highlight);
 }
 .rules dt {
   font: 600 var(--text-small) var(--mono);
@@ -255,9 +260,10 @@ td code {
 }
 .screens li {
   padding: 10px 12px;
-  border: 1px solid var(--line-group);
-  border-radius: var(--radius-control);
+  border: 1px solid var(--line-panel);
+  border-radius: var(--radius-panel);
   background: var(--surface-panel);
+  box-shadow: inset 0 1px 0 var(--glass-highlight);
 }
 .screens a {
   font-weight: 600;

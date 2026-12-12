@@ -2,13 +2,21 @@
    and radius is a token of tokens.css: this sheet names roles, never values. The UI's own
    stylesheets follow the same anatomy (the D- rules of each page say what must hold). */
 
+/* The window: one dark backdrop lit by two faint glows, the only gradients of the app; the bar
+   and the panels stand on it a narrow gap apart, each a rounded pane of glass. */
 .m-window {
   display: grid;
   grid-template-rows: minmax(0, 1fr) var(--bar-height);
+  gap: var(--editor-gap);
+  box-sizing: border-box;
   width: 100%;
   height: 100%;
+  padding: var(--editor-gap);
   overflow: hidden;
-  background: var(--surface-app);
+  background:
+    radial-gradient(ellipse 70% 60% at 0% 0%, var(--glow-cool), transparent 70%),
+    radial-gradient(ellipse 60% 55% at 100% 100%, var(--glow-warm), transparent 70%),
+    var(--backdrop);
   color: var(--ink);
   font: var(--text-body) / 1.45 var(--font);
   text-align: left;
@@ -137,7 +145,9 @@
   gap: var(--gap);
   padding: 0 var(--pad);
   background: var(--surface-bar);
-  border-top: 1px solid var(--line-panel);
+  border-radius: var(--radius-panel);
+  box-shadow: inset 0 0 0 1px var(--line-panel), inset 0 1px 0 var(--glass-highlight);
+  overflow: hidden;
 }
 .m-bar > .m-bar-side {
   display: flex;
@@ -155,8 +165,8 @@
   grid-row: 1;
 }
 /* The modes and Settings: borderless cells as tall as the bar, each its icon over its word in
-   the bar's grey; the shown mode's cell is the bar's black, its icon and word white at the same
-   weight, over the bar's mark along its bottom; Settings is its icon alone. */
+   the bar's grey; the shown mode's cell is a lighter glass cell, its icon and word white at the
+   same weight, over the bar's blue mark along its bottom; Settings is its icon alone. */
 .m-modes {
   display: flex;
   align-items: stretch;
@@ -328,14 +338,15 @@
   outline-offset: -1px;
 }
 
-/* The one screen: the Pane left, the Main area right, a panel line between them. */
+/* The one screen: the Pane left, the Main area right, the editor gap between them, which takes
+   the drag. */
 .m-screen {
   display: grid;
-  grid-template-columns: var(--pane-width, 280px) 1px minmax(0, 1fr);
+  grid-template-columns: var(--pane-width, 280px) var(--editor-gap) minmax(0, 1fr);
   min-height: 0;
 }
 .m-divider {
-  background: var(--line-panel);
+  background: transparent;
 }
 /* With the Pane hidden the Main area takes the window's width. */
 .m-screen.pane-hidden {
@@ -349,6 +360,9 @@
   min-height: 0;
   min-width: 0;
   background: var(--surface-panel);
+  border-radius: var(--radius-panel);
+  box-shadow: inset 0 0 0 1px var(--line-panel), inset 0 1px 0 var(--glass-highlight);
+  overflow: hidden;
 }
 
 /* The Pane: Search, Branches, the Waiting stack. */
@@ -1293,8 +1307,8 @@
   background: var(--surface-input);
 }
 .m-check.on::before {
-  border-color: var(--current-mark);
-  background: var(--current-mark);
+  border-color: var(--active);
+  background: var(--active);
 }
 /* Running work in a review's action row: its icon, its seconds and Cancel. */
 .m-busy {
@@ -3649,4 +3663,29 @@
 }
 .m-composer > .m-starters {
   margin-bottom: 8px;
+}
+
+/* Glass: what floats over content blurs what lies under it, so it reads on any content; the
+   docked panels stand on the still backdrop and do not blur. A highlight runs along a float's
+   top edge as along a panel's. */
+.m-dialog,
+.m-navigator,
+.m-find,
+.m-menu,
+.m-code-menu,
+.m-pet,
+.m-notice.open,
+.m-dock,
+.m-vwindow {
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(1.3);
+  backdrop-filter: blur(var(--glass-blur)) saturate(1.3);
+}
+.m-dialog,
+.m-menu,
+.m-code-menu {
+  box-shadow: 0 8px 24px var(--scrim), inset 0 1px 0 var(--glass-highlight);
+}
+.m-pet,
+.m-navigator {
+  box-shadow: 0 2px 8px var(--scrim), inset 0 1px 0 var(--glass-highlight);
 }
