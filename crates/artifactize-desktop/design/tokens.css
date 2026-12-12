@@ -26,20 +26,20 @@
    default theme was a comparison point for the steps and the two hues, not a source. */
 :root {
   /* Backdrop and glass */
-  --backdrop: #191a1c;
-  --glow-cool: rgb(117 137 156 / 5%);
-  --glow-warm: rgb(186 145 102 / 3%);
-  --glass-highlight: rgb(255 255 255 / 11%);
+  --backdrop: #0c0d11;
+  --glow-cool: rgb(70 122 214 / 15%);
+  --glow-warm: rgb(255 142 40 / 4%);
+  --glass-highlight: rgb(255 255 255 / 10%);
   --glass-blur: 24px;
   --editor-gap: 8px;
 
   /* Surfaces */
-  --surface-bar: #141517;
-  --surface-app: rgb(0 0 0 / 8%);
-  --surface-panel: rgb(60 61 64 / 57%);
+  --surface-bar: #16171c;
+  --surface-app: rgb(0 0 0 / 12%);
+  --surface-panel: rgb(42 43 51 / 60%);
   --surface-group: rgb(255 255 255 / 8%);
   --surface-input: rgb(0 0 0 / 39%);
-  --surface-raised: rgb(73 74 77 / 87%);
+  --surface-raised: rgb(44 46 56 / 88%);
 
   /* Lines, strongest first */
   --line-panel: rgb(255 255 255 / 16%);
@@ -61,8 +61,8 @@
   /* Interaction */
   --accent: #d9dcdf;
   --accent-soft: rgb(255 255 255 / 11%);
-  --selection: rgb(18 59 119 / 67%);
-  --selection-edge: rgb(118 177 255 / 62%);
+  --selection: rgb(52 80 124 / 70%);
+  --selection-edge: rgb(110 160 235 / 50%);
   --active: #4373c1;
   --focus: #e6e7eb;
   --current-mark: #ffa541;
