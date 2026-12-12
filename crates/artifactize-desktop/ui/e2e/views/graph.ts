@@ -166,7 +166,10 @@ export class Graph {
     const tool = this.browser.$(`${VERIFY_MAIN} > header`).$("button=Run details");
     await tool.waitForEnabled({ timeoutMsg: "timed out: the Run is read and Run details is enabled" });
     if (await tool.getAttribute("aria-pressed") !== "true") await tool.click();
-    await holds(this.browser, async () => await tool.getAttribute("aria-pressed") === "true" && await this.browser.$(`${DETAIL} h2`).isExisting(), "the Run's Detail opened");
+    // The dock and its title can appear before the Run's record has arrived.
+    await holds(this.browser, async () => await tool.getAttribute("aria-pressed") === "true"
+      && await this.browser.$(`${DETAIL} h2`).isExisting()
+      && await this.browser.$(`${DETAIL} section[aria-label="Outcome"] dd.status`).isDisplayed(), "the Run's Detail opened with its Outcome status");
   }
 
   /** Click Run details again: the Run's Detail closes. */
