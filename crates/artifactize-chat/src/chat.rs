@@ -902,7 +902,7 @@ impl Chat {
         if let Some(target) = self.cached_target(worktree, identity).await? {
             return Ok(Some(target));
         }
-        let agents = catalog::list_catalog(self.acp_state(), Some(worktree)).unwrap_or_default();
+        let agents = self.worktree_catalog(worktree).await?;
         let backends = self.direct_backends()?;
         // Persist each group as it arrives. Create can use a ready group even while this first
         // discovery is waiting for other agents/providers.
@@ -929,6 +929,20 @@ impl Chat {
         Ok(agents.into_iter().chain(direct).flatten().next())
     }
 
+    // Listing custom agents validates their sources against Git. Like checkout_for, that
+    // must leave the daemon free to admit pending child launches and answer other clients.
+    async fn worktree_catalog(
+        &self,
+        worktree: &Path,
+    ) -> Result<Vec<catalog::CatalogEntry>, String> {
+        let state = self.acp_state().clone();
+        let worktree = worktree.to_owned();
+        crate::task::blocking(move || {
+            catalog::list_catalog(&state, Some(&worktree)).unwrap_or_default()
+        })
+        .await
+    }
+
     async fn cached_target(
         &self,
         worktree: &Path,
@@ -938,7 +952,7 @@ impl Chat {
             return Ok(Some(target));
         }
         let cached = self.agent_catalogues().await?;
-        let agents = catalog::list_catalog(self.acp_state(), Some(worktree)).unwrap_or_default();
+        let agents = self.worktree_catalog(worktree).await?;
         if let Some(target) = agents
             .into_iter()
             .find_map(|entry| catalog_target(entry.id.clone(), cached.get(&entry.id)?))

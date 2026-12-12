@@ -1,4 +1,4 @@
-//! Daemon responsiveness regression, with this executable also standing in for an ACP agent.
+//! Daemon responsiveness regression, with this executable also standing in for Git and an ACP agent.
 use artifactize_acp::platform::environment;
 use artifactize_chat_client::{Client, Reply, Request, Target, platform};
 use artifactize_foundation::platform::process;
@@ -24,6 +24,7 @@ mod support;
 
 /// Watchdog for a broken fixture or daemon, not a response-time threshold.
 const WATCHDOG: Duration = Duration::from_secs(25);
+const GIT_GATE: &str = "CHAT_TEST_GIT_GATE";
 const PROBE_GATE: &str = "CHAT_TEST_PROBE_GATE";
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -37,6 +38,15 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Some("acp") => agent().await,
+        Some("-C") => {
+            // Hold Git's output open until the daemon has served another client. This
+            // workspace has no repository, so Git exits unsuccessfully after release.
+            let mut gate =
+                TcpStream::connect(environment::var_text(GIT_GATE).ok_or("missing Git gate")?)
+                    .await?;
+            gate.read_u8().await?;
+            Err("not a repository".into())
+        }
         _ => default_target_does_not_hold_up_another_client_while_a_probe_waits().await,
     }
 }
@@ -47,8 +57,10 @@ async fn default_target_does_not_hold_up_another_client_while_a_probe_waits() ->
     let programs = root.path().join("programs");
     std::fs::create_dir(&workspace)?;
     std::fs::create_dir(&programs)?;
-    // Only the native stand-in is on the daemon's PATH, outside the workspace.
+    // Only the native stand-ins are on the daemon's PATH, outside the workspace.
     support::install_self(&programs, "agy")?;
+    support::install_self(&programs, "git")?;
+    let git = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let gate = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let state = root.path().join("verify.chat");
     let mut command = process::resolved_command(
@@ -63,6 +75,7 @@ async fn default_target_does_not_hold_up_another_client_while_a_probe_waits() ->
     command.envs(env);
     command.env("ARTIFACTIZE_STATE_HOME", root.path().join("verify"));
     command.env("PATH", programs);
+    command.env(GIT_GATE, git.local_addr()?.to_string());
     command.env(PROBE_GATE, gate.local_addr()?.to_string());
     command.stdin(Stdio::null());
     command.stdout(Stdio::null());
@@ -71,7 +84,30 @@ async fn default_target_does_not_hold_up_another_client_while_a_probe_waits() ->
     let mut stderr = BufReader::new(daemon.stderr().take().expect("piped daemon stderr"));
     let outcome = timeout(WATCHDOG, async {
         ready(&mut stderr).await?;
-        sessions_while_probe_waits(state, workspace, gate).await
+        // Discovery can ask Git more than once. No such read may keep the daemon
+        // from serving a different client, including before the ACP probe starts.
+        let other = Client::local(state.clone());
+        let probe = sessions_while_probe_waits(state, workspace, gate);
+        tokio::pin!(probe);
+        let mut saw_git = false;
+        loop {
+            tokio::select! {
+                result = &mut probe => {
+                    result?;
+                    if !saw_git { return Err("discovery never reached Git".into()); }
+                    return Ok(());
+                }
+                accepted = git.accept() => {
+                    let (mut held, _) = accepted?;
+                    let sessions = other.call_if_running(Request::Sessions { worktree: None, query: None, with_archived: false }).await?;
+                    if !matches!(sessions, Some(Reply::Sessions(sessions)) if sessions.is_empty()) {
+                        return Err("expected the empty session list while Git was held".into());
+                    }
+                    held.write_u8(0).await?;
+                    saw_git = true;
+                }
+            }
+        }
     })
     .await;
     process::terminate(&mut daemon).await?;
