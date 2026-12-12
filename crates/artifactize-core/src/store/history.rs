@@ -12,6 +12,7 @@ use super::{
     DATABASE, Execution,
     receipts::{Error, NotifyingConnection, schema_initialized},
 };
+use crate::types::ReuseKey;
 
 /// Bound the history no checkout reuses now: records a newer one of the same eval and checkout
 /// replaced, and the records of checkouts that are gone. Eviction preserves execution audit.
@@ -35,7 +36,7 @@ pub(super) const LATEST: &str = "e.completed_at DESC, e.rowid DESC";
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Entry {
-    pub key: crate::types::ReuseKey,
+    pub key: ReuseKey,
     pub eval_def_hash: crate::types::DefinitionHash,
     pub execution_id: crate::types::ExecutionId,
     pub verdict: crate::types::ExecutionStatus,
@@ -145,7 +146,7 @@ pub async fn show(state: &Path, key: &str, history: bool) -> Result<Vec<Executio
     let Some(connection) = open(state, false).await? else {
         return Ok(Vec::new());
     };
-    let Ok(key) = key.parse::<crate::types::ReuseKey>() else {
+    let Ok(key) = key.parse::<ReuseKey>() else {
         return connection.finish(Ok(Vec::new())).await;
     };
     let result = connection
@@ -171,37 +172,52 @@ pub async fn show(state: &Path, key: &str, history: bool) -> Result<Vec<Executio
 /// The latest locally produced record (never a mirror) of each key after `after`, in key order.
 pub(crate) async fn local(
     state: &Path,
-    after: Option<crate::types::ReuseKey>,
+    after: Option<ReuseKey>,
     limit: usize,
-) -> Result<Vec<(crate::types::ReuseKey, Execution)>, String> {
-    let Some(connection) = open(state, false).await? else {
-        return Ok(Vec::new());
-    };
-    let result = connection
-        .call(move |db| -> Result<_, Error> {
-            let mut statement = db.prepare(&format!(
-                "SELECT key,data FROM (SELECT e.key,e.data,row_number() OVER (PARTITION BY e.key ORDER BY {LATEST}) AS rank FROM executions e WHERE {RECORD} AND json_extract(e.data,'$.origin') IS NULL AND e.key>?) WHERE rank=1 ORDER BY key LIMIT ?"
-            ))?;
-            let mut rows = statement.query(params![
-                after.as_ref().map_or("", crate::types::ReuseKey::as_str),
-                limit as i64
-            ])?;
-            let mut page = Vec::new();
-            while let Some(row) = rows.next()? {
-                let key: crate::types::ReuseKey = row.get(0)?;
-                let data: String = row.get(1)?;
-                let execution: Execution = super::unreadable::decode("execution", key.as_str(), &data)
-                    .map_err(Error::Unreadable)?;
-                if execution.key.as_ref() != Some(&key) {
-                    return Err(Error::Invalid(format!("Cached execution {} does not have its indexed reuse key {key}.", execution.id)));
-                }
-                page.push((key, execution));
-            }
-            Ok(page)
-        })
-        .await
-        .map_err(|e| e.to_string());
-    connection.finish(result).await
+) -> Result<Vec<(ReuseKey, Execution)>, String> {
+    // Release each read snapshot before the caller contacts the team store.
+    super::connection::read_existing(state, move |db| local_page(db, after.as_ref(), limit)).await
+}
+
+fn local_page(
+    db: &rusqlite::Connection,
+    after: Option<&ReuseKey>,
+    limit: usize,
+) -> Result<Vec<(ReuseKey, Execution)>, Error> {
+    // Stream distinct keys forward through key_history. For each key, walk the same
+    // index backward to its newest local record. Ranking the entire suffix and then
+    // sorting it by key would repeat that work for every page of a push.
+    let mut statement = db.prepare(&format!(
+        "SELECT k.key, (
+             SELECT e.data FROM executions e
+             WHERE e.key=k.key AND {RECORD} AND json_extract(e.data,'$.origin') IS NULL
+             ORDER BY {LATEST} LIMIT 1
+         )
+         FROM executions k
+         WHERE k.key>? AND k.completed_at IS NOT NULL
+         GROUP BY k.key ORDER BY k.key"
+    ))?;
+    let mut rows = statement.query([after.map_or("", ReuseKey::as_str)])?;
+    let mut page = Vec::new();
+    while page.len() < limit
+        && let Some(row) = rows.next()?
+    {
+        // A mirror-only key must not use up a slot or end the push early.
+        let Some(data) = row.get::<_, Option<String>>(1)? else {
+            continue;
+        };
+        let key: ReuseKey = row.get(0)?;
+        let execution: Execution = super::unreadable::decode("execution", key.as_str(), &data)
+            .map_err(Error::Unreadable)?;
+        if execution.key.as_ref() != Some(&key) {
+            return Err(Error::Invalid(format!(
+                "Cached execution {} does not have its indexed reuse key {key}.",
+                execution.id
+            )));
+        }
+        page.push((key, execution));
+    }
+    Ok(page)
 }
 
 /// Remove every record of an unused key from its history, preserving executions and Runs.
@@ -209,7 +225,7 @@ pub async fn remove(state: &Path, key: &str) -> Result<bool, String> {
     let Some(connection) = open(state, true).await? else {
         return Ok(false);
     };
-    let Ok(key) = key.parse::<crate::types::ReuseKey>() else {
+    let Ok(key) = key.parse::<ReuseKey>() else {
         return connection.finish(Ok(false)).await;
     };
     let result = connection
