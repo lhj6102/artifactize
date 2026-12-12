@@ -380,21 +380,55 @@ pub async fn recheck(
     parallelism: &Parallelism,
     cancellation: CancellationToken,
 ) -> Result<Option<crate::types::ReuseKey>, String> {
-    recheck_with_env(config, eval, output_root, parallelism, cancellation, None).await
+    recheck_with_env(
+        config,
+        eval,
+        None,
+        output_root,
+        parallelism,
+        cancellation,
+        None,
+    )
+    .await
 }
 
 pub(crate) async fn recheck_with_env(
     config: &RepoConfig,
     eval: &Eval,
+    runtime_fingerprints: Option<&BTreeMap<ArtifactName, crate::types::Fingerprint>>,
     output_root: &Path,
     parallelism: &Parallelism,
     cancellation: CancellationToken,
     caller_env: Option<Arc<BTreeMap<OsString, OsString>>>,
 ) -> Result<Option<crate::types::ReuseKey>, String> {
     validate_file_inputs(config, eval)?;
-    let fingerprints = prepare_with_env(
+    let mut fresh = dependencies(config, eval);
+    let mut parts = Vec::new();
+    if let Some(prepared) = runtime_fingerprints
+        && !config.artifacts[&eval.target].parts.is_empty()
+    {
+        // Only scripts included through composition alone keep this Run's value.
+        // Direct inputs (including argv references) win even when they are also parts.
+        let direct: BTreeSet<_> = std::iter::once(&eval.target).chain(&eval.deps).collect();
+        for id in fresh.extract_if(.., |&id| {
+            !direct.contains(id)
+                && matches!(
+                    config.artifacts[id].fingerprint,
+                    Some(Fingerprint::Script { .. })
+                )
+        }) {
+            parts.push((
+                id,
+                PreparedFingerprint {
+                    value: prepared[id].clone(),
+                    manifest: None,
+                },
+            ));
+        }
+    }
+    let mut fingerprints = prepare_with_env(
         config,
-        dependencies(config, eval),
+        fresh,
         output_root,
         parallelism,
         cancellation,
@@ -402,6 +436,7 @@ pub(crate) async fn recheck_with_env(
     )
     .await?;
     validate_file_inputs(config, eval)?;
+    fingerprints.extend(parts);
     Ok(eval_key(config, eval, &fingerprints)
         .ok()
         .map(|key| key.value))

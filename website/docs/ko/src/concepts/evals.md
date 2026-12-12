@@ -4,7 +4,7 @@
 
 | 종류 | 평가자 | 판정과 issue |
 |---|---|---|
-| `runtime` | `runtime(command = …, args = […])`: 프로그램 실행 | 종료 코드가 `0`이면 `GREEN`, 그 밖에는 `RED`입니다. `RED`에는 종료 코드와 마지막 출력을 담은 issue가 하나 붙습니다. 실행 파일 누락, 시간 초과, 출력 저장 실패, 실행 중 파일 변경(`INPUT_CHANGED`) 같은 실행 오류는 `ERROR`로 기록됩니다. |
+| `runtime` | `runtime(command = …, args = […])`: 프로그램 실행 | 종료 코드가 `0`이면 `GREEN`, 그 밖에는 `RED`입니다. `RED`에는 종료 코드와 마지막 출력을 담은 issue가 하나 붙습니다. 실행 파일 누락, 시간 초과, 출력 저장 실패, 입력 변경 감지(`INPUT_CHANGED`) 같은 실행 오류는 `ERROR`로 기록됩니다. |
 | `agent` | profile 이름: 조합된 읽기 전용 도구를 쓰는 단일 LLM (`backend` + `model`) | `{priority, reason}` 형식의 `issues`(`P0`~`P3`)를 반환합니다. Artifactize는 `red_at` 기준으로 `GREEN` 또는 `RED`를 판정합니다. |
 | `human` | `human`: 대기 중인 요청을 맡아 답하는 사람 | issue 없이 `GREEN`, 또는 `{reason}` issue를 하나 이상 적어 `RED`로 답합니다. issue마다 Artifact에서 고쳐야 할 것을 하나씩 적습니다. |
 
@@ -20,7 +20,7 @@ eval tests : runtime(command = "cargo", args = ["test", "--locked"], timeout_ms 
 
 - 지정한 실행 기준 폴더([대상 종류](artifacts.md#target-kinds-path-and-select))에서 `command`를 직접 실행합니다. 셸 명령 문자열을 해석하는 대신 `args`의 각 항목을 개별 인자로 넘깁니다(Windows에서는 `.cmd`/`.bat` 배치 스크립트도 지원). 표준 입력(`stdin`)은 비워 둡니다. 호출한 프로세스의 환경 변수를 명령에 넘기되 기존 `ARTIFACTIZE_*` 변수는 제외하고, `ARTIFACTIZE_WORKSPACE_DIR`, `ARTIFACTIZE_OUTPUT_DIR`, `ARTIFACTIZE_TMP_DIR`을 새로 넣어 전달합니다. `TMPDIR`/`TMP`/`TEMP`는 전용 임시 디렉터리를 가리킵니다.
 - `args`에 적은 `@{path name}`이나 `@{path name/하위경로}`는 해당 Artifact의 절대 경로(또는 Live URI)로 바뀝니다(`@{path self}`는 평가 대상 자신). 여기서 다른 Artifact를 가리키면 그 Artifact가 eval의 입력이 됩니다. 명령이 읽지만 `args`에 적지 않는 Artifact는 `deps`에 나열합니다. runtime eval에는 `instruction`이 없습니다. 판정은 종료 코드가 정하므로, 설명은 `//` 주석으로 남깁니다.
-- Artifactize는 실행 중에 수집한 `stdout`과 `stderr`를 실행 시도의 로그에 저장합니다. 저장된 출력은 `artifactize request logs REQUEST_ID`나 데스크톱 앱 Detail 패널에서 볼 수 있고, `RED` 결과에는 마지막 출력이 issue로 남습니다. 실행 전후의 fingerprint나 Live 스냅샷을 비교해 값이 달라졌으면 판정 대신 `ERROR`(`INPUT_CHANGED`)를 기록합니다.
+- Artifactize는 실행 중에 수집한 `stdout`과 `stderr`를 실행 시도의 로그에 저장합니다. 저장된 출력은 `artifactize request logs REQUEST_ID`나 데스크톱 앱 Detail 패널에서 볼 수 있고, `RED` 결과에는 마지막 출력이 issue로 남습니다. [실행 후 입력을 다시 확인할 때](reuse.md#the-reuse-key) fingerprint나 Live 스냅샷의 변경을 감지하면 판정 대신 `ERROR`(`INPUT_CHANGED`)를 기록합니다.
 
 ## Agent eval {#agent-evals}
 
