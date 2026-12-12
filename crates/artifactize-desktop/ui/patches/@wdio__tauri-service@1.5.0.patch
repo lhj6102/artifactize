@@ -2,7 +2,21 @@ diff --git a/dist/cjs/index.js b/dist/cjs/index.js
 index 7707403ba38c4493db29a82e50802051f58d64e0..1abc3804ad5bfc619b3eff3a90e29f0d88427890 100644
 --- a/dist/cjs/index.js
 +++ b/dist/cjs/index.js
-@@ -4668,17 +4668,25 @@ async function cleanup(browser) {
+@@ -3995,6 +3995,13 @@
+                 stage = 'waitUntilWindowAvailable:single';
+                 await nativeUtils.waitUntilWindowAvailable(browser);
+                 log$1.info('Standard browser window available');
++                // A handle may still point at the initial blank document. The embedded
++                // driver polls the document for execute results, which navigation loses.
++                // Select the window first so the lookup itself needs no focus script.
++                if (this.driverProvider === 'embedded') {
++                    await browser.switchToWindow(this.windowLabel);
++                    await browser.$('#app > *').waitForExist({ timeout: 30000, timeoutMsg: 'Waiting for the app page before plugin initialization' });
++                }
+             }
+             // Wait for the plugin to fully initialize (specifically attachConsole())
+             // This ensures frontend console logs will be captured
+@@ -4668,17 +4675,25 @@ async function cleanup(browser) {
      const launcher = activeLaunchers.get(browser);
      if (launcher) {
          const service = activeServices.get(browser);
@@ -39,7 +53,21 @@ diff --git a/dist/esm/index.js b/dist/esm/index.js
 index daf24be418bf9009ae5076595add15a1affe6af6..4b69431364eabb895c6df4015f56d4c8bb83276a 100644
 --- a/dist/esm/index.js
 +++ b/dist/esm/index.js
-@@ -4664,17 +4664,25 @@ async function cleanup(browser) {
+@@ -3991,6 +3991,13 @@
+                 stage = 'waitUntilWindowAvailable:single';
+                 await waitUntilWindowAvailable(browser);
+                 log$1.info('Standard browser window available');
++                // A handle may still point at the initial blank document. The embedded
++                // driver polls the document for execute results, which navigation loses.
++                // Select the window first so the lookup itself needs no focus script.
++                if (this.driverProvider === 'embedded') {
++                    await browser.switchToWindow(this.windowLabel);
++                    await browser.$('#app > *').waitForExist({ timeout: 30000, timeoutMsg: 'Waiting for the app page before plugin initialization' });
++                }
+             }
+             // Wait for the plugin to fully initialize (specifically attachConsole())
+             // This ensures frontend console logs will be captured
+@@ -4664,17 +4671,25 @@ async function cleanup(browser) {
      const launcher = activeLaunchers.get(browser);
      if (launcher) {
          const service = activeServices.get(browser);

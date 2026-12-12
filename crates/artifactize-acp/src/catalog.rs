@@ -883,6 +883,14 @@ pub fn invalidate_probe_cache(agent_id: &AgentId) {
     }
 }
 
+// Discovering the repository runs Git and waits for its output pipes to close. A concurrent
+// gated child can inherit a pipe until exec, which itself needs the executor to admit the
+// child. Never make the executor wait for that EOF.
+async fn probe_sources(worktree: Option<&Path>) -> io::Result<Sources> {
+    let worktree = worktree.map(Path::to_owned);
+    crate::task::blocking(move || Sources::discover(worktree.as_deref())).await?
+}
+
 /// Probe an ACP agent strictly inside an empty private tempdir (never `cwd = worktree`),
 /// returning availability, models, and live `configOptions` without triggering interactive auth.
 pub async fn probe_agent(
@@ -891,13 +899,14 @@ pub async fn probe_agent(
     repo: Option<&Path>,
     force_refresh: bool,
 ) -> AgentAvailability {
-    let validated = (|| {
-        let sources = Sources::discover(repo)?;
+    let validated = async {
+        let sources = probe_sources(repo).await?;
         let inventory = state.launch_inventory(&sources)?;
         let spec = resolve_spec_with_sources(agent_id, state, repo, &sources)
             .map_err(|error| error.redacted(&inventory.stream()))?;
         Ok::<_, LaunchError>((spec, inventory))
-    })();
+    }
+    .await;
     let (spec, inventory) = match validated {
         Ok(launch) => launch,
         Err(error) => {
@@ -958,7 +967,8 @@ async fn probe_unredacted(
             };
         }
     };
-    let resolved = match Sources::discover(worktree)
+    let resolved = match probe_sources(worktree)
+        .await
         .map_err(LaunchError::from)
         .and_then(|sources| sources.resolve(&declared))
     {
