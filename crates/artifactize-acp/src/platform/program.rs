@@ -67,6 +67,7 @@ fn host_git(
 
 fn admit_git(program: &Path, scope: &Path) -> Option<PathBuf> {
     let canonical = super::canonicalize(program).ok()?;
+    super::script_parent::verify_program(&canonical).ok()?;
     // Checkout discovery cannot depend on which repository already won discovery. A Git
     // executable from any checkout (including a sibling or an alias into it) is not host Git.
     let in_checkout = |path: &Path| {

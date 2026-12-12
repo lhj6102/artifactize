@@ -1,5 +1,7 @@
 use std::{fs::File, io, os::unix::fs::MetadataExt};
 
+pub(super) use verify as verify_program;
+
 pub(super) fn verify(directory: &File) -> io::Result<()> {
     let metadata = directory.metadata()?;
     // SAFETY: geteuid takes no arguments and returns this process's current OS identity.
@@ -10,7 +12,8 @@ pub(super) fn verify(directory: &File) -> io::Result<()> {
     const SHARED_WRITE: u32 = 0o022;
     const STICKY: u32 = 0o1000;
     if ![owner, ROOT_USER].contains(&metadata.uid())
-        || metadata.mode() & SHARED_WRITE != 0 && metadata.mode() & STICKY == 0
+        || metadata.mode() & SHARED_WRITE != 0
+            && !(metadata.is_dir() && metadata.mode() & STICKY != 0)
         || !protected_filesystem(directory)?
     {
         return Err(super::unprotected());

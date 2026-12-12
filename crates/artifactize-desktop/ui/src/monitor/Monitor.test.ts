@@ -622,6 +622,41 @@ it("searches the Pane as typed, and Esc puts sort:recent back before leaving the
   expect(document.activeElement).toBe(screen.getByRole("group", { name: "Pane entries" }));
 });
 
+it("keeps a chosen search value when the earlier key-only search arrives during typing", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    const key = "sort:recent repo:";
+    const chosen = `${key}other `;
+    let reply!: (view: BrowseView) => void;
+    const pending = new Promise<BrowseView>((resolve) => { reply = resolve; });
+    const snapshot = (revision: number, text: string) => browseView(revision, { query: { start: "sort:recent", text, error: null } });
+    mockIPC((command, args) => {
+      if (command === "pane_complete") return { keep: "sort:recent ", candidates: ["repo:other"] };
+      if (command === "browse") {
+        const text = (args as { navigate: Navigate }).navigate.query;
+        return text === key ? pending : snapshot(3, text ?? "sort:recent");
+      }
+      throw new Error(`Unexpected command: ${command}`);
+    });
+    const { app } = renderHosted(Monitor);
+    app.browse.view = snapshot(1, "sort:recent");
+    await vi.advanceTimersByTimeAsync(0);
+    const field = screen.getByLabelText<HTMLInputElement>("Search the branches");
+    field.focus();
+    await fireEvent.input(field, { target: { value: key } });
+    await vi.runOnlyPendingTimersAsync();
+    await fireEvent.mouseDown(screen.getByRole("option", { name: "repo:other" }));
+    expect(field.value).toBe(chosen);
+    reply(snapshot(2, key));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(app.browse.revision).toBe(2);
+    expect(field.value).toBe(chosen);
+    await vi.runOnlyPendingTimersAsync();
+    expect(app.browse.query).toBe(chosen);
+    expect(field.value).toBe(chosen);
+  } finally { vi.useRealTimers(); }
+});
+
 it("opens the newest waiting review when started with review alone", async () => {
   backend({ ...monitor(), mode: "review" }, () => browseView(1, { waiting: [waitingRow("run-9-1"), waitingRow("run-8-1")] }));
   render(App);
