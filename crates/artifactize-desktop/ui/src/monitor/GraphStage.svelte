@@ -111,11 +111,19 @@
     width: var(--dock-width);
     contain: inline-size;
     overflow: hidden;
-    background: var(--glass-sheen), var(--surface-panel);
+    background: var(--glass-sheen), var(--surface-inspector);
     border-radius: var(--radius-panel);
     box-shadow: 0 8px 24px var(--scrim), inset 0 0 0 1px var(--line-panel), inset 0 1px 0 var(--glass-highlight);
-    -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(1.3);
-    backdrop-filter: blur(var(--glass-blur)) saturate(1.3);
+  }
+  /* Detail, Changes and side chat cover moving content. Keep the face solid without blur. */
+  @supports (backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px)) {
+    @media not (prefers-reduced-transparency: reduce) {
+      .dock {
+        background-color: color-mix(in srgb, var(--surface-inspector) 90%, transparent);
+        -webkit-backdrop-filter: blur(var(--inspector-blur)) saturate(1.05);
+        backdrop-filter: blur(var(--inspector-blur)) saturate(1.05);
+      }
+    }
   }
   .edge {
     position: absolute;

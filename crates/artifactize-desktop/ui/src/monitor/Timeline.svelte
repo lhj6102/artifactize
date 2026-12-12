@@ -103,7 +103,7 @@
     cursor: pointer;
   }
   /* Each entry is a pill of the Pane (D-SYS-13): lit under the pointer, the shown or selected
-   * one the blue glass pill (.pill-chosen). */
+   * one the smoked glass pill (.pill-chosen). */
   li:not(.selected) .entry:not(.filled):hover {
     --pill: var(--surface-group);
   }

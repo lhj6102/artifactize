@@ -505,7 +505,7 @@
     cursor: pointer;
   }
   /* Each review is a pill of the Pane (D-SYS-13): lit under the pointer, the open one the
-   * blue glass pill (.pill-chosen). */
+   * smoked glass pill (.pill-chosen). */
   .list li[role="option"]:not(.selected):hover {
     --pill: var(--surface-group);
   }

@@ -143,8 +143,8 @@
     margin-bottom: 4px;
     padding: 8px;
     background: var(--glass-sheen), var(--surface-raised);
-    -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(1.3);
-    backdrop-filter: blur(var(--glass-blur)) saturate(1.3);
+    -webkit-backdrop-filter: blur(var(--glass-blur));
+    backdrop-filter: blur(var(--glass-blur));
     border: 1px solid var(--line-panel);
     border-radius: var(--radius-control);
     box-shadow: 0 2px 8px var(--scrim), inset 0 1px 0 var(--glass-highlight);

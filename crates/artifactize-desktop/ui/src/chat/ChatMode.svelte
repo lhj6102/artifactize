@@ -2034,8 +2034,8 @@
     border: 1px solid var(--line-panel);
     border-radius: var(--radius-control);
     background: var(--glass-sheen), var(--surface-raised);
-    -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(1.3);
-    backdrop-filter: blur(var(--glass-blur)) saturate(1.3);
+    -webkit-backdrop-filter: blur(var(--glass-blur));
+    backdrop-filter: blur(var(--glass-blur));
     box-shadow: inset 0 1px 0 var(--glass-highlight);
   }
   .command {
@@ -2108,8 +2108,8 @@
    * they read on any content, and keep a field's dark face, without a shadow (D-SYS-2). */
   .float .reply,
   .float .box {
-    -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(1.3);
-    backdrop-filter: blur(var(--glass-blur)) saturate(1.3);
+    -webkit-backdrop-filter: blur(var(--glass-blur));
+    backdrop-filter: blur(var(--glass-blur));
   }
   .reply-head {
     display: flex;
