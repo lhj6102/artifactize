@@ -37,7 +37,13 @@
   const revision = $derived(browse.revision);
   /** The pane's search: the library's, overridden while typed until a pause searches it; a
    * failed search puts the library's back. */
-  let query = $derived(browse.query);
+  let pendingSearch: { text: string } | null = null;
+  let query = $derived.by(() => {
+    // An earlier search can update the snapshot after a suggestion was taken. Follow the
+    // applied query, but retain the override until the latest search itself answers.
+    const applied = browse.query;
+    return pendingSearch?.text ?? applied;
+  });
   let typing: ReturnType<typeof setTimeout> | undefined;
 
   /** The entries the keys move through: each branch and, expanded, its timeline. */
@@ -184,15 +190,17 @@
     return browse.onShown(accept);
   });
 
-  let queryRevision = 0;
   function setQuery(text: string) {
-    const typed = ++queryRevision;
+    const typed = { text };
+    pendingSearch = typed;
     query = text;
     clearTimeout(typing);
     typing = setTimeout(
       () =>
         void browse.search(text).then((searched) => {
-          if (!searched && typed === queryRevision) query = browse.query;
+          if (pendingSearch !== typed) return;
+          pendingSearch = null;
+          if (!searched) query = browse.query;
         }),
       120,
     );
