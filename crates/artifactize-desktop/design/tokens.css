@@ -2,7 +2,7 @@
    (ui/src/tokens.css is a copy, and an eval keeps the two equal).
 
    The style is modern dark glass in two layers over a 3D editor's structure. The base layer is
-   the window itself: one dark backdrop lit by two glows, the Main area lying on it with no frame
+   the window itself: one dark backdrop lit by two glows so faint and wide they read as light, not as gradients, the Main area lying on it with no frame
    of its own (its stage header, its graph canvas or its conversation), and the bottom bar laid
    along the window's bottom as a solid, flat baseline. The floating layer holds what is chosen
    from and what is inspected: the Pane at the left and the Detail at the right of the Main area
@@ -27,9 +27,9 @@
 :root {
   /* Backdrop and glass */
   --backdrop: #07080c;
-  --glow-cool: rgb(70 122 214 / 52%);
-  --glow-warm: rgb(255 142 40 / 24%);
-  --glass-highlight: rgb(255 255 255 / 14%);
+  --glow-cool: rgb(70 122 214 / 15%);
+  --glow-warm: rgb(255 142 40 / 6%);
+  --glass-highlight: rgb(255 255 255 / 11%);
   --glass-blur: 24px;
   --editor-gap: 8px;
 

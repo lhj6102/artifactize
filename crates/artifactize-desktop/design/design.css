@@ -6,8 +6,8 @@
 }
 html {
   background:
-    radial-gradient(ellipse 70% 55% at 0% 0%, var(--glow-cool), transparent 70%),
-    radial-gradient(ellipse 55% 45% at 100% 100%, var(--glow-warm), transparent 70%),
+    radial-gradient(ellipse 130% 110% at 0% 0%, var(--glow-cool), transparent 85%),
+    radial-gradient(ellipse 110% 100% at 100% 100%, var(--glow-warm), transparent 85%),
     var(--backdrop);
   background-attachment: fixed;
 }
