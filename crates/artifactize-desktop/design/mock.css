@@ -265,7 +265,7 @@
   padding: 0 10px;
   border: 1px solid var(--line-group);
   border-radius: var(--radius-control);
-  background: var(--surface-group);
+  background: var(--surface-control);
   color: var(--ink);
   font: inherit;
   white-space: nowrap;
@@ -367,9 +367,10 @@
   box-shadow: 0 8px 24px var(--scrim), inset 0 0 0 1px var(--line-panel), inset 0 1px 0 var(--glass-highlight);
   overflow: hidden;
 }
-/* The Main area is the base: it lies on the backdrop with no frame, fill or corner of its own. */
+/* The Main area is the base: it lies on the window with no frame or corner of its own, its
+   working area the viewport grey. */
 .m-main {
-  background: transparent;
+  background: var(--surface-app);
 }
 
 /* The Pane: Search, Branches, the Waiting stack. */
@@ -674,8 +675,8 @@
   min-height: 0;
   background-color: var(--surface-app);
   background-image:
-    linear-gradient(to right, color-mix(in srgb, var(--line-group) 40%, transparent) 1px, transparent 1px),
-    linear-gradient(to bottom, color-mix(in srgb, var(--line-group) 40%, transparent) 1px, transparent 1px);
+    linear-gradient(to right, color-mix(in srgb, var(--surface-control) 70%, transparent) 1px, transparent 1px),
+    linear-gradient(to bottom, color-mix(in srgb, var(--surface-control) 70%, transparent) 1px, transparent 1px);
   background-size: var(--grid) var(--grid);
   border-top: 1px solid var(--line-group);
   overflow: hidden;
@@ -920,7 +921,7 @@
   display: flex;
   flex-direction: column;
   min-height: 0;
-  background: var(--glass-sheen), var(--surface-panel);
+  background: var(--glass-sheen), var(--surface-inspector);
   border-radius: var(--radius-panel);
   box-shadow: 0 8px 24px var(--scrim), inset 0 0 0 1px var(--line-panel), inset 0 1px 0 var(--glass-highlight);
   overflow: hidden;
@@ -3031,7 +3032,7 @@
   padding: 0 var(--pad);
   box-sizing: border-box;
   border-bottom: 1px solid var(--line-group);
-  background: transparent;
+  background: color-mix(in srgb, var(--surface-inspector) 70%, transparent);
   font-size: var(--text-small);
 }
 .m-stage-head + .m-chat,
