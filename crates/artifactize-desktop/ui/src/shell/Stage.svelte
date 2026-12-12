@@ -223,8 +223,8 @@
     text-overflow: ellipsis;
   }
   .notice.open {
-    -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(1.3);
-    backdrop-filter: blur(var(--glass-blur)) saturate(1.3);
+    -webkit-backdrop-filter: blur(var(--glass-blur));
+    backdrop-filter: blur(var(--glass-blur));
     width: 460px;
     max-width: 100%;
     max-height: 96px;

@@ -6,7 +6,7 @@
 /* The sheen of a pane of glass: its highlight fading down from its top edge, too faint to read
    as a gradient (D-SYS-2). Built from the tokens, as the design's mock.css builds it. */
 :root {
-  --glass-sheen: linear-gradient(to bottom, color-mix(in srgb, var(--glass-highlight) 22%, transparent), transparent 220px);
+  --glass-sheen: linear-gradient(to bottom, color-mix(in srgb, var(--glass-highlight) 22%, transparent), transparent 100px);
 }
 
 /* A graph node or edge takes its light's colour as --light: the colour the same status has in a
@@ -33,12 +33,10 @@ body,
   margin: 0;
 }
 
-/* The base layer (D-SYS-2): the window's backdrop, lit by two glows so faint and wide they read
-   as light falling on it, never as a gradient. */
+/* One broad, neutral reflection on the near-black window (D-SYS-2). */
 body {
   background:
-    radial-gradient(ellipse 140% 120% at 0% 0%, var(--glow-cool), transparent 85%),
-    radial-gradient(ellipse 120% 110% at 100% 100%, var(--glow-warm), transparent 85%),
+    radial-gradient(ellipse 140% 120% at 0% 0%, var(--ambient), transparent 85%),
     var(--backdrop);
   color: var(--ink);
   font: var(--text-body) / 1.45 var(--font);
@@ -61,9 +59,30 @@ body {
 :is(input, textarea, select):focus-visible {
   outline-offset: 2px;
 }
-/* A checked box is filled with the one blue of an active setting, its check bright (D-SYS-13). */
-input[type="checkbox"] {
-  accent-color: var(--active);
+/* Leave the native check in forced colours. Otherwise its mark is dark on silver (D-SYS-13). */
+@media not (forced-colors: active) {
+  input[type="checkbox"] {
+    appearance: none;
+    display: inline-grid;
+    place-content: center;
+    flex: none;
+    width: 12px;
+    height: 12px;
+    padding: 0;
+    border: 1px solid var(--line-input);
+    border-radius: 2px;
+    background: var(--surface-input);
+    vertical-align: middle;
+  }
+  input[type="checkbox"]:checked {
+    border-color: var(--active);
+    background: var(--active);
+  }
+  input[type="checkbox"]:checked::before {
+    content: "✓";
+    font: 700 10px / 1 var(--font);
+    color: var(--ink-on-accent);
+  }
 }
 input[type="radio"] {
   appearance: none;
@@ -178,7 +197,7 @@ kbd {
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  background: var(--glass-sheen), var(--surface-raised);
+  background: var(--glass-sheen), var(--surface-dialog);
   color: var(--ink);
   border: 1px solid var(--line-panel);
   border-radius: var(--radius-chip);
@@ -358,8 +377,8 @@ kbd {
 .glass-blur,
 .dialog,
 .menu {
-  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(1.3);
-  backdrop-filter: blur(var(--glass-blur)) saturate(1.3);
+  -webkit-backdrop-filter: blur(var(--glass-blur));
+  backdrop-filter: blur(var(--glass-blur));
 }
 
 /* A floating pane of glass (D-SYS-2): the Pane, --editor-gap in from the window's top, its left
@@ -379,7 +398,7 @@ kbd {
 /* A row of the Pane is a pill inset 6px from the Pane's sides with control corners, drawn
    behind the row while the row itself, and its click, still spans the Pane's width
    (D-SYS-13, J-PANE-ROWS). A row lights its pill by --pill: --surface-group under the pointer;
-   the chosen row (.pill-chosen) is a pill of blue glass inside its brighter hairline, which
+   the chosen row (.pill-chosen) is a pill of smoked glass inside its brighter hairline, which
    hover never changes. */
 .pill-row {
   position: relative;

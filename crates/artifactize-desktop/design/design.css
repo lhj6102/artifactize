@@ -1,14 +1,11 @@
 /* The design pages' own chrome: the page around a screen's figure, its callouts, notes and
    rules. It uses the same tokens as the screens, so the pages read in the app's one dark scheme:
-   the page is the window's backdrop and its glows, its rule lists and screen cards glass. */
+   the page is the window's softly lit backdrop, its rule lists and screen cards glass. */
 :root {
   --page-max: 1240px;
 }
 html {
-  background:
-    radial-gradient(ellipse 130% 110% at 0% 0%, var(--glow-cool), transparent 85%),
-    radial-gradient(ellipse 110% 100% at 100% 100%, var(--glow-warm), transparent 85%),
-    var(--backdrop);
+  background: var(--window-light), var(--backdrop);
   background-attachment: fixed;
 }
 body {
@@ -54,8 +51,6 @@ kbd {
   background: var(--surface-bar);
   border-bottom: 1px solid var(--line-panel);
   box-shadow: inset 0 -1px 0 var(--glass-highlight);
-  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(1.3);
-  backdrop-filter: blur(var(--glass-blur)) saturate(1.3);
   font-size: var(--text-small);
   font-weight: 600;
   letter-spacing: -0.01em;
