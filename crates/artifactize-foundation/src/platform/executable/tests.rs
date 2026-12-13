@@ -157,6 +157,28 @@ async fn modified_bytes_never_reach_spawn() {
     assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::PermissionDenied));
 }
 
+// Only Windows checks a directory's sharing mask against concurrent child writers.
+#[cfg(windows)]
+#[test]
+fn directory_identity_checks_coexist_with_child_writes_without_relaxing_launch_leases() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_ADD_FILE, FILE_FLAG_BACKUP_SEMANTICS};
+
+    let fixture = Fixture::new();
+    let other = Fixture::new();
+    let directory = crate::platform::files::open_directory(&fixture.cwd).unwrap();
+    let writer = File::options()
+        .access_mode(FILE_ADD_FILE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(&fixture.cwd)
+        .unwrap();
+    assert!(same_directory(&directory, &fixture.cwd).unwrap());
+    assert!(!same_directory(&directory, &other.cwd).unwrap());
+    assert!(open_verified_directory(&fixture.cwd).is_err());
+    drop(writer);
+    open_verified_directory(&fixture.cwd).unwrap();
+}
+
 // Only Windows opens a batch script inside a separate command interpreter after spawning.
 #[cfg(windows)]
 #[tokio::test]
