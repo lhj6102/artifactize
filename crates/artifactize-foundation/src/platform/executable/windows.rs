@@ -18,7 +18,7 @@ use std::{
 use tokio::process::Command;
 use windows_sys::Win32::{
     Foundation::{ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED},
-    Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ},
+    Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ, FILE_SHARE_WRITE},
     System::Memory::{
         CreateFileMappingW, FILE_MAP_READ, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
         PAGE_READONLY, SEC_IMAGE, UnmapViewOfFile,
@@ -42,14 +42,16 @@ pub fn open_executable(path: &Path) -> io::Result<File> {
     }
 }
 
-/// Open a verified working directory directory without following reparse points and without
-/// `FILE_SHARE_DELETE`, preventing rename or deletion of the directory until the handle closes
-///.
+/// Pin a verified working directory against writes, rename and deletion until launch.
 pub fn open_verified_directory(path: &Path) -> io::Result<File> {
+    open_directory(path, FILE_SHARE_READ)
+}
+
+fn open_directory(path: &Path, sharing: u32) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options
         .read(true)
-        .share_mode(FILE_SHARE_READ)
+        .share_mode(sharing)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
     let file = super::super::files::open_no_follow(&mut options, path)?;
     if file.metadata()?.is_dir() {
@@ -72,7 +74,10 @@ pub fn same_file(file: &File, path: &Path) -> io::Result<bool> {
 /// Whether `path` currently resolves (without following reparse points) to the exact same
 /// directory identity as `dir`.
 pub fn same_directory(dir: &File, path: &Path) -> io::Result<bool> {
-    let current = open_verified_directory(path)?;
+    // A name check is not a launch lease. Replacing a child (e.g. the ACP catalog)
+    // can open the target directory with FILE_ADD_FILE. Denying write sharing here
+    // makes either the rename or an overlapping identity check fail with error 32.
+    let current = open_directory(path, FILE_SHARE_READ | FILE_SHARE_WRITE)?;
     Ok(file_identity(dir)? == file_identity(&current)?)
 }
 
