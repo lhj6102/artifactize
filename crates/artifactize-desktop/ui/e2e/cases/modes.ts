@@ -446,6 +446,9 @@ export const scenarios: Scenario[] = [
       await app.chat.model(AGY_MODELS[0].name);
       await app.chat.send(AGY_CHANGES_PROMPT, false);
       await app.chat.trustWorkspace();
+      // Echoing a send does not mean ACP has opened a session. Each turn can start a new
+      // child; its own edit is the first visible event from that agent, before the answer.
+      await app.until(async () => (await app.chat.conversation()).includes(`Edit ${AGY_CHANGES_FILE}`), "the agent reports the release edit", ACP_START_TIMEOUT);
       await app.chat.says(AGY_CHANGES_ANSWER);
       await app.chat.finished();
       // The reported edit is one line replaced; the command's change is not an edit it reported.
@@ -462,6 +465,7 @@ export const scenarios: Scenario[] = [
       await app.chat.closeChanges();
       // A later turn's line shows its own file; the session shows both.
       await app.chat.send(AGY_CHANGELOG_PROMPT);
+      await app.until(async () => (await app.chat.conversation()).includes(`Write ${AGY_CHANGELOG_FILE}`), "the agent reports the new changelog", ACP_START_TIMEOUT);
       await app.chat.says(AGY_CHANGELOG_ANSWER);
       await app.chat.finished();
       assert.deepEqual(await app.chat.changedLines(2), ["Changed 1 file +1 −1", "Changed 1 file +2 −0"]);
