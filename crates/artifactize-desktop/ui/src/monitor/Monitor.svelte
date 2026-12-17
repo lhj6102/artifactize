@@ -8,7 +8,7 @@
   import { PaneGroup, Pane as Split, PaneResizer } from "paneforge";
   import { onMount, tick } from "svelte";
   import type { BranchKey, BranchView, BrowseView, Chip } from "../ipc/client";
-  import { getAppState } from "../shell/app.svelte";
+  import { getAppState, web } from "../shell/app.svelte";
   import { chipKey, entryKey, keyOf, sourceOf, type Entry, type Focus } from "./monitor-state.svelte";
   import { mainSplitMinimum, PANE_MIN } from "./detail-width";
   import Pane from "./Pane.svelte";
@@ -173,9 +173,14 @@
     const mode = app.launch.mode;
     // A review's launch opens Review, which takes it.
     if (mode === "review") return;
+    if (app.linkedRun) {
+      app.showRun(app.linkedRun);
+      void focus("main");
+      return;
+    }
     // The launched branch opens expanded, so the entry it shows is in view.
     if (launched) m.expanded.add(keyOf(launched.key));
-    if (mode === "graph") {
+    if (!web && mode === "graph") {
       const target = next.launch ?? app.launch.graphBranch;
       if (launched) select(launched);
       if (target) void app.showBranchGraph(target, true);
@@ -339,7 +344,7 @@
           onkeydown={mainKey}
         >
           {#snippet back()}
-            {#if shown.kind === "run" && run?.origin?.kind === "chat"}
+            {#if !web && shown.kind === "run" && run?.origin?.kind === "chat"}
               {@const origin = run.origin}
               <!-- The way back: the Chat session that started the Run (J-RUN-ORIGIN). -->
               <Reference back onclick={() => app.showChat(origin.sessionId, run.id)}>Chat · {origin.title}</Reference>
@@ -359,7 +364,7 @@
             {#if shown.kind === "run"}
               <span class="tool-sep"></span>
               <button class="tool" aria-pressed={runOpen} title={run ? undefined : "The Run is not read yet"} disabled={!run} onclick={toggleRun}>Run details</button>
-              <button class="tool" title={run ? undefined : "The Run is not read yet"} disabled={!run} onclick={() => void app.showBranchGraph(run?.chatBranch ?? shown.branch)}><Icon name="open" />Open in Chat</button>
+              {#if !web}<button class="tool" title={run ? undefined : "The Run is not read yet"} disabled={!run} onclick={() => void app.showBranchGraph(run?.chatBranch ?? shown.branch)}><Icon name="open" />Open in Chat</button>{/if}
             {/if}
           {/snippet}
           {#if shown.kind === "run"}
@@ -373,7 +378,7 @@
           {:else if shown.kind === "branch"}
             <div class="empty branch-empty">
               <span>No Runs on this branch yet.</span>
-              <Reference onclick={() => void app.showBranchGraph(shown.branch)}>Open in Chat</Reference>
+              {#if !web}<Reference onclick={() => void app.showBranchGraph(shown.branch)}>Open in Chat</Reference>{/if}
             </div>
           {:else}
             <p class="empty">{app.paneShown ? "Choose a branch in the Pane." : "Show the Pane from the command palette to choose a branch."}</p>

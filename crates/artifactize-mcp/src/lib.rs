@@ -8,7 +8,10 @@ pub use resolver::{Launch, Projects, Repo, Tools};
 
 use artifactize_core::{
     auth::ManagedSecrets,
-    runs,
+    runs::{
+        self,
+        links::{Linked, Links},
+    },
     verify_tools::{self, Call, Error, Output},
 };
 use resolver::Resolver;
@@ -139,10 +142,18 @@ impl Server {
                 self.tasks.create(context, observation.run, secrets).await,
             )),
             Ok(Output::Observation(observation)) => {
-                encode(Ok(json!({"run": observation.run})), secrets)
-                    .map(|result| response::with_run_link(result, &observation.run).into())
+                linked_result(
+                    &context,
+                    &observation.run,
+                    json!({"run": observation.run}),
+                    secrets,
+                )
+                .await
             }
-            // A Run read or cancelled links to it as `verify` does; a failed call names no Run.
+            Ok(Output::Cancellation(value)) => {
+                linked_result(&context, &value.run, &value, secrets).await
+            }
+            // A Run read links to it as `verify` does; a failed call names no Run.
             result => encode(result, secrets).map(|result| {
                 match named.filter(|_| result.is_error != Some(true)) {
                     Some(run) => response::with_run_link(result, &run),
@@ -152,6 +163,18 @@ impl Server {
             }),
         }
     }
+}
+
+/// Small acknowledgements have no inspection page but carry both kinds of link too.
+async fn linked_result<T: serde::Serialize>(
+    context: &runs::Context,
+    run: &artifactize_core::types::RunId,
+    value: T,
+    secrets: &ManagedSecrets,
+) -> Result<CallToolResponse, ErrorData> {
+    let links = Links::current(context, run).await.map(Links::preview);
+    let result = encode(Ok(Linked { value, links }), secrets)?;
+    Ok(response::with_run_link(result, run).into())
 }
 
 impl ServerHandler for Server {
@@ -164,7 +187,7 @@ impl ServerHandler for Server {
                 .build(),
         )
             .with_server_info(Implementation::new("artifactize", env!("CARGO_PKG_VERSION")))
-            .with_instructions("Every tool takes an optional project, the absolute project folder. Use verify to submit a durable Run and keep its Run reference. Read it with run_show. Use summary for the state and requests that need action; wait_for_action returns that summary when a request fails, machine work is done, or the Run settles. Only run_cancel cancels a Run; disconnecting or cancelling an MCP Task leaves the Run active. Human sign-offs belong to people in Review. Inspection tools page JSON as UTF-8 text; append entries.text until next_cursor is null. A Run link (artifactize:run/<id>) a tool returns reads with resources/read.")
+            .with_instructions("Every tool takes an optional project, the absolute project folder. Use verify to submit a durable Run and keep its Run reference. Read it with run_show. Use summary for the state and requests that need action; wait_for_action returns that summary when a request fails, machine work is done, or the Run settles. Only run_cancel cancels a Run; disconnecting or cancelling an MCP Task leaves the Run active. Post verify_url and the review_urls for waiting requests in the conversation. They open on this computer. Only a person signs off in Review. For all links read the paged Run summary. Inspection tools page JSON as UTF-8 text; append entries.text until next_cursor is null. A Run link (artifactize:run/<id>) a tool returns reads with resources/read.")
     }
 
     async fn list_tools(

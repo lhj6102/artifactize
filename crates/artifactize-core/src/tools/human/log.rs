@@ -154,7 +154,15 @@ pub struct Event {
 #[derive(Debug, Clone)]
 pub struct Sink {
     sender: mpsc::UnboundedSender<Event>,
-    wait_for_viewer: bool,
+    launch: Launch,
+}
+
+/// Where a tool run hands off opening a view, if the caller hosts one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Launch {
+    Direct,
+    Desktop,
+    Browser,
 }
 
 /// The review's end of the log. Every run bounds its output, so the channel is unbounded.
@@ -165,7 +173,7 @@ pub fn channel() -> (Sink, Events) {
     (
         Sink {
             sender,
-            wait_for_viewer: false,
+            launch: Launch::Direct,
         },
         receiver,
     )
@@ -174,8 +182,19 @@ pub fn channel() -> (Sink, Events) {
 impl Sink {
     /// The desktop will complete a Viewer run after opening its native window.
     pub fn with_viewer_launch(mut self) -> Self {
-        self.wait_for_viewer = true;
+        self.launch = Launch::Desktop;
         self
+    }
+
+    /// The browser host opens both Artifact viewers and the current graph. It takes the
+    /// pending launch from the tool result and finishes that run's log.
+    pub fn with_browser_launch(mut self) -> Self {
+        self.launch = Launch::Browser;
+        self
+    }
+
+    pub(crate) fn in_browser(&self) -> bool {
+        self.launch == Launch::Browser
     }
 
     /// Start a run of `operation` of `artifact` in the log of `key`: its start line is logged
@@ -301,7 +320,14 @@ impl Run {
         self.shared
             .watch
             .as_ref()
-            .is_some_and(|(sink, _)| sink.wait_for_viewer)
+            .is_some_and(|(sink, _)| sink.launch != Launch::Direct)
+    }
+
+    pub(crate) fn waits_for_graph(&self) -> bool {
+        self.shared
+            .watch
+            .as_ref()
+            .is_some_and(|(sink, _)| sink.in_browser())
     }
 
     pub(crate) fn watched(&self) -> bool {

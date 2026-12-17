@@ -134,7 +134,7 @@ tool review = {
 toolset은 두 대상을 위한 도구와 session을 선언합니다.
 
 - `agent NAME = builtin(op = "...", args? = [...], description? = "...")` 또는 `command(description, protocol = "json"|"plain", command, args, input_schema?, execution_paths?, timeout_ms?, session?)`: Agent 리뷰가 호출하는 도구입니다. 내장 도구 중 `declarations`, `graph`, `help`, `section`은 `args`가 필수이고, 대상이 고정된 `read`/`list`는 선택입니다. [내장 도구](../guides/tools.md#builtin-tools)를 보세요.
-- `human NAME = builtin(op = "...", args? = [...], description?, kind?)` 또는 `command(description, kind = "launch"|"output", command, args, timeout_ms?)`(`timeout_ms`는 `output` 명령에만 적용되고 `launch`에는 적용되지 않음), 또는 viewer가 있는 플러그인 안에서 `viewer(description = "...")`. `viewer`는 데스크톱 앱에서 그 플러그인의 Artifact Viewer를 엽니다.
+- `human NAME = builtin(op = "...", args? = [...], description?, kind?)` 또는 `command(description, kind = "launch"|"output", command, args, timeout_ms?)`(`timeout_ms`는 `output` 명령에만 적용되고 `launch`에는 적용되지 않음), 또는 viewer가 있는 플러그인 안에서 `viewer(description = "...")`. `viewer`는 브라우저나 데스크톱 앱에서 그 플러그인의 Artifact Viewer를 엽니다.
 - `session NAME = session(start = command(command, args, execution_paths?), stop = command(command, args, execution_paths?))`: Agent 도구가 `session = "NAME"`으로 묶는 하네스 session입니다(`start`와 `stop`에는 `timeout_ms`가 없고, 묶인 도구가 각자 선언합니다).
 
 도구의 정규 이름은 `NAMESPACE.TOOL`(`review.coverage`)입니다. Agent는 점을 `_`로 바꾼 `NAMESPACE_TOOL_ARTIFACT`(`review_coverage_spec`)로 도구를 호출합니다. Human 리뷰 화면에는 Artifact별로 도구의 정규 이름이 나옵니다. Artifact는 toolset을 조합해 도구를 얻습니다(`artf spec : files & review`). Agent나 Human eval은 자기 Artifact의 도구와 instruction이 가리키는 모든 Artifact의 도구로 리뷰합니다. 내장 toolset과 같은 도구라면 따로 선언하지 말고 내장 toolset을 조합하세요.

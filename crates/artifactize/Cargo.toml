@@ -8,6 +8,8 @@ repository.workspace = true
 homepage.workspace = true
 documentation = "https://artifactize.dev/docs/"
 readme = "../../README.md"
+# Publication stages the compiled UI, not the checkout-only Node build script.
+include = ["/src/", "/build.rs", "/web-dist/"]
 keywords = ["collaboration", "ai", "agent", "review", "llm"]
 categories = ["command-line-utilities", "development-tools", "development-tools::testing"]
 

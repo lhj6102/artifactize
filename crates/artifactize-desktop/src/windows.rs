@@ -3,7 +3,7 @@
 //! sandboxed frame with a policy of its own. Closing the main window closes the others.
 use std::sync::{
     Mutex, OnceLock,
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicU64, Ordering},
 };
 
 use tauri::{
@@ -52,7 +52,6 @@ type Act = Box<dyn Fn(&App, Action) -> Result<(), String> + Send + Sync>;
 #[derive(Default)]
 pub(crate) struct Windows {
     action: OnceLock<Act>,
-    closing: AtomicBool,
     viewing: Mutex<()>,
     pet_visibility: Mutex<()>,
     pet_revision: AtomicU64,
@@ -63,10 +62,6 @@ impl Windows {
         let _ = self.action.set(Box::new(move |app, action| {
             act(&handle, app, action).map_err(|error| error.to_string())
         }));
-    }
-
-    pub(crate) fn is_closing(&self) -> bool {
-        self.closing.load(Ordering::Acquire)
     }
 
     pub(crate) fn close_viewers(&self, app: &App) {
@@ -237,66 +232,17 @@ pub async fn viewer_window(
     session: u32,
     title: String,
 ) -> Result<(), Failure> {
-    let ready = async {
-        let prepared = app.viewers.get(session)?;
-        let checkout = if let Some(review) = app.viewers.pending_review(session) {
-            let state = &app.launch.state;
-            let view = artifactize_core::review::request(state, &review)
-                .await
-                .map_err(Failure::Read)?;
-            if let Some(reason) =
-                artifactize_core::review::review_refusal(Some(&view), &app.launch.reviewer)
-            {
-                return Err(Failure::Action(reason));
-            }
-            Some(
-                artifactize_core::viewer::review_checkout(state, &view.request.run_id)
-                    .await
-                    .map_err(Failure::Read)?,
-            )
-        } else {
-            None
-        };
-        crate::failure::joined(
-            tokio::task::spawn_blocking(move || {
-                if let Some((worktree, saved)) = checkout
-                    && (prepared.checkout() != &saved
-                        || !artifactize_core::platform::paths_equal(
-                            prepared.workspace(),
-                            &worktree,
-                        ))
-                {
-                    return Err(Failure::Action(
-                        "Check out the review's branch to open its Artifact Viewer.".into(),
-                    ));
-                }
-                prepared.check_scope().map_err(Failure::Read)
-            })
-            .await,
-        )?
-    }
-    .await;
-    // Take the handoff once, including on a failed read, to end its log and release the job.
-    let pending = app
-        .viewers
-        .take_launch(session)
-        .ok_or_else(|| Failure::Missing("Viewer launch is no longer available.".into()))?;
-    let result = pending.open(|cancel| {
-        ready.and_then(|()| {
-            app.windows.act(
-                &app,
-                Action::Viewer {
-                    session,
-                    title,
-                    cancel,
-                },
-            )
-        })
-    });
-    if result.is_err() {
-        app.viewers.drop_session(session);
-    }
-    result
+    crate::viewer::open_window(&app, session, |cancel| {
+        app.windows.act(
+            &app,
+            Action::Viewer {
+                session,
+                title,
+                cancel,
+            },
+        )
+    })
+    .await
 }
 
 /// Show the pet overlay for the active review `request`, or hide it for `None`.
@@ -343,7 +289,7 @@ pub async fn main_focus(app: tauri::State<'_, App>) -> Result<(), Failure> {
 #[tauri::command]
 #[specta::specta]
 pub async fn main_close(app: tauri::State<'_, App>) -> Result<(), Failure> {
-    if app.windows.closing.swap(true, Ordering::AcqRel) {
+    if app.closing.swap(true, Ordering::AcqRel) {
         return Ok(());
     }
     let result = async {
@@ -366,7 +312,7 @@ pub async fn main_close(app: tauri::State<'_, App>) -> Result<(), Failure> {
     }
     .await;
     if result.is_err() {
-        app.windows.closing.store(false, Ordering::Release);
+        app.closing.store(false, Ordering::Release);
     }
     result
 }

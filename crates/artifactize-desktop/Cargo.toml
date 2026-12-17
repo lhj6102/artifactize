@@ -54,6 +54,7 @@ jiff = { version = "0.2", features = ["serde"] }
 url = "2"
 
 [dev-dependencies]
+artifactize-core = { path = "../artifactize-core", features = ["test-support"] }
 # The tests' own helpers (tests/support: operating system, fake provider, Run fixtures) need these.
 base64 = "0.22"
 sha2 = "0.11"

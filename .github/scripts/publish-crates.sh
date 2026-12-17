@@ -20,6 +20,13 @@ for crate in artifactize-foundation artifactize-provider artifactize-harness art
         echo "$crate $version is on crates.io already"
         continue
     fi
+    if [ "$crate" = artifactize ]; then
+        # Package the built UI so cargo install needs Rust alone. The frontend
+        # build and its children must not inherit the release job's credentials.
+        mkdir crates/artifactize/web-dist
+        trap 'rm -rf crates/artifactize/web-dist' EXIT
+        env -i PATH="$PATH" HOME="$HOME" RUNNER_TEMP="$RUNNER_TEMP" node crates/artifactize/build-web.mjs --package
+    fi
     # A timed-out wait still uploaded the crate; the index check below decides.
     cargo publish --locked --allow-dirty --no-verify -p "$crate" || echo "cargo publish $crate exited $?"
     attempt=1

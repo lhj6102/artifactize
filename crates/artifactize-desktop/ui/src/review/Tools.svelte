@@ -7,10 +7,12 @@
   import type { Attachment } from "svelte/attachments";
   import type { ToolView } from "../ipc/client";
   import type { Review } from "./review.svelte";
+  import { getAppState } from "../shell/app.svelte";
   import Icon from "../shell/Icon.svelte";
 
   let { review }: { review: Review } = $props();
 
+  const app = getAppState();
   const tools = $derived(review.view?.tools ?? []);
   /** Tools by Artifact, the reviewed eval's Artifact first, then by name. */
   const groups = $derived.by(() => {
@@ -23,7 +25,7 @@
   const usable = $derived(review.owned && !review.busy && !review.settled);
 
   function run(tool: ToolView) {
-    void review.run(tools.indexOf(tool));
+    app.runTool(review, tools.indexOf(tool));
   }
 
   /** A review opened with Tools focused gives them the keyboard once, as they appear; Tab

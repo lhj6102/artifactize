@@ -1,6 +1,12 @@
 //! Saved Run listing and bounded wait workflows.
 
-use artifactize_core::types::RunId;
+use artifactize_core::{
+    runs::{
+        RunEvent,
+        links::{self, Linked, Links},
+    },
+    types::RunId,
+};
 use clap::{ArgMatches, Args, Command, Error, FromArgMatches, Subcommand, error::ErrorKind};
 
 use super::{Context, INTERRUPTED_EXIT, print_json};
@@ -27,7 +33,8 @@ pub(super) async fn list(
         ListScope::Repo => Some(context.repo.unwrap_or_else(|| PathBuf::from("."))),
         ListScope::All => None,
     };
-    let runs = artifactize_core::runs::list(&state, repo.as_deref(), limit, offset).await?;
+    let program = artifactize_core::platform::current_executable().map_err(|e| e.to_string())?;
+    let runs = links::list(&state, repo.as_deref(), &program, limit, offset).await?;
     if context.json {
         print_json(&runs)?;
     } else {
@@ -37,7 +44,10 @@ pub(super) async fn list(
             "ID\tREPO\tCREATED\tCOMPLETED\tSTATUS\tREQUEST COUNTS\tCOMMENT"
         )
         .map_err(|e| e.to_string())?;
-        for run in runs {
+        for Linked { value: run, links } in runs {
+            if let Some(links) = links {
+                super::render::browser(io::stderr().lock(), &links)?;
+            }
             let counts = run
                 .counts
                 .iter()
@@ -147,10 +157,7 @@ pub(super) async fn show(
         result?;
     }
     let view = artifactize_core::runs::view(&runs, &run_id).await?;
-    print_json(&artifactize_core::query::run_output(
-        &view,
-        time::OffsetDateTime::now_utc(),
-    ))?;
+    print_json(&links::audit(&runs, &view, time::OffsetDateTime::now_utc()).await)?;
     let code = show_outcome(mode, &view.run);
     if code == WAIT_TIMEOUT_EXIT {
         writeln!(
@@ -180,7 +187,11 @@ pub(super) async fn cancel(
         &artifactize_core::platform::current_executable().map_err(|e| e.to_string())?,
     )
     .await?;
-    print_json(&artifactize_core::runs::cancel(&runs, &id).await?)?;
+    let value = artifactize_core::runs::cancel(&runs, &id).await?;
+    print_json(&Linked {
+        value,
+        links: Links::current(&runs, &id).await,
+    })?;
     Ok(0)
 }
 
@@ -203,10 +214,24 @@ pub(super) async fn watch_run(
     id: RunId,
 ) -> Result<u8, String> {
     let (cancellation, listener) = super::cancellation_listener()?;
+    let run = &id;
     let result =
-        artifactize_core::runs::watch(runs, &id, None, cancellation.clone(), |event| async move {
+        artifactize_core::runs::watch(runs, run, None, cancellation.clone(), |event| async move {
+            // A single update can be followed by thousands of individual eval results.
+            // Refresh the links once per Run update, not once per eval.
+            let links = match event {
+                RunEvent::Update(_) | RunEvent::Outcome(_) => Links::current(runs, run).await,
+                RunEvent::EvalResult(_) => None,
+            };
             let mut out = io::stdout().lock();
-            serde_json::to_writer(&mut out, &event).map_err(|e| e.to_string())?;
+            serde_json::to_writer(
+                &mut out,
+                &Linked {
+                    value: event,
+                    links,
+                },
+            )
+            .map_err(|e| e.to_string())?;
             writeln!(out)
                 .and_then(|()| out.flush())
                 .map_err(|e| e.to_string())
@@ -315,7 +340,7 @@ pub enum RunCommand {
     },
     /// Stream live updates, saved eval results and final validation as JSON lines.
     Watch { run_id: RunId },
-    /// Read the full saved audit as JSON, even without --json.
+    /// Read the full saved audit as JSON with verify_url and review_urls, even without --json.
     Show {
         run_id: RunId,
         #[command(flatten)]

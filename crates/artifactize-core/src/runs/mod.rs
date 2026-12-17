@@ -5,6 +5,7 @@ mod follow;
 #[cfg(test)]
 #[path = "tests/lifetime.rs"]
 mod lifetime_tests;
+pub mod links;
 mod observe;
 mod reference;
 mod result;
@@ -212,7 +213,7 @@ pub enum Origin {
 pub struct Context {
     pub(crate) repo: PathBuf,
     pub(crate) state: PathBuf,
-    executable: PathBuf,
+    pub(crate) executable: PathBuf,
     origin: Origin,
     pub(crate) env_overrides: BTreeMap<String, Option<String>>,
 }

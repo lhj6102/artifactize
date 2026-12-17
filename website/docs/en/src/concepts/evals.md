@@ -20,7 +20,7 @@ eval tests : runtime(command = "cargo", args = ["test", "--locked"], timeout_ms 
 
 - `command` (an executable, not a shell command string) and separate `args` run in the target's execution base ([Target kinds](artifacts.md#target-kinds-path-and-select); Windows `.cmd`/`.bat` batch scripts are supported), with empty `stdin`, the author's environment (minus caller `ARTIFACTIZE_*` variables), `ARTIFACTIZE_WORKSPACE_DIR`, `ARTIFACTIZE_OUTPUT_DIR`, and `ARTIFACTIZE_TMP_DIR` (with `TMPDIR`/`TMP`/`TEMP` redirected to that private scratch directory).
 - `@{path name}` or `@{path name/subpath}` in `args` resolves to the absolute path (or Live URI) of that Artifact (`@{path self}` is the eval's own target). Naming another Artifact there makes it an eval dependency; an Artifact the command reads without naming it in `args` is listed in `deps`. A runtime eval has no `instruction`: the exit code is the verdict, so explain it in a `//` comment.
-- Captured `stdout` and `stderr` are saved in the attempt's logs and inspected via `artifactize request logs REQUEST_ID` or the Desktop Detail view; a `RED` result keeps the end of what was printed as its issue. If the [post-execution recheck](reuse.md#the-reuse-key) detects a change in a fingerprint or Live snapshot, the result is `ERROR` (`INPUT_CHANGED`).
+- Captured `stdout` and `stderr` are saved in the attempt's logs and inspected via `artifactize request logs REQUEST_ID` or **Detail** in Verify; a `RED` result keeps the end of what was printed as its issue. If the [post-execution recheck](reuse.md#the-reuse-key) detects a change in a fingerprint or Live snapshot, the result is `ERROR` (`INPUT_CHANGED`).
 
 ## Agent evals {#agent-evals}
 
@@ -58,4 +58,4 @@ eval approved : human = {
 }
 ```
 
-A Human eval asks a person to claim the waiting request, optionally run its [Human tools](../guides/tools.md#human-tools), and answer `GREEN`, or `RED` with one issue for each thing to change (`artifactize request` commands, `artifactize review`, or the Desktop app). `GREEN` takes no issues: approval lists none. How Human sign-offs are scheduled after sibling machine evals, joined by follower Runs, and reused across Runs is covered in [Sign-offs and the end of a Run](runs.md#sign-offs-and-the-end-of-a-run).
+A Human eval asks a person to claim the waiting request, optionally run its [Human tools](../guides/tools.md#human-tools), and answer `GREEN`, or `RED` with one issue for each thing to change (in [your browser](../agent-plugin/plugin.md#browser), the desktop app or with the `artifactize request` commands). `GREEN` takes no issues: approval lists none. How Human sign-offs are scheduled after sibling machine evals, joined by follower Runs, and reused across Runs is covered in [Sign-offs and the end of a Run](runs.md#sign-offs-and-the-end-of-a-run).

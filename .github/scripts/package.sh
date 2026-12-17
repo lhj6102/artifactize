@@ -9,11 +9,23 @@
 #   artifactize-vVERSION-TARGET/ with both binaries (Windows: and artifactize-desktop with the
 #   Chat daemon it brings, artifactize-chat-daemon, which this script builds),
 #   LICENSE and README.md;
+# - on Windows, artifactize-runtime-vVERSION-TARGET.zip with just the two commands,
+#   LICENSE and README.md for the agent bootstrap;
 # - <archive>.sha256, one line "<hex digest>  <archive>", as sha256sum writes it.
 #
 # install.sh, install.ps1, cargo-binstall and every later channel point at these
 # names, so keep them stable. A new target needs a case here only for a new format.
 set -eu
+
+checksum() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sum=$(sha256sum "$1" | cut -d ' ' -f 1)
+    else
+        sum=$(shasum -a 256 "$1" | cut -d ' ' -f 1)
+    fi
+    printf '%s  %s\n' "$sum" "$1" >"$1.sha256"
+    cat "$1.sha256"
+}
 
 target=$1
 version=$2
@@ -26,8 +38,7 @@ esac
 mkdir -p dist
 rm -rf "dist/$name"
 mkdir "dist/$name"
-# Windows archives also carry the desktop app and its Chat daemon: the Store MSIX and later
-# channels take them from here.
+# Keep the full Windows zip for the Store MSIX and the desktop installer.
 bins="artifactize artifactize-tools"
 case $target in
     *-windows-*)
@@ -42,6 +53,13 @@ cp LICENSE README.md "dist/$name/"
 cd dist
 case $target in
     *-windows-*)
+        runtime="artifactize-runtime-v$version-$target"
+        rm -rf "$runtime" "$runtime.zip"
+        mkdir "$runtime"
+        cp "$name/artifactize.exe" "$name/artifactize-tools.exe" "$name/LICENSE" "$name/README.md" "$runtime/"
+        7z a -tzip -bso0 -bsp0 "$runtime.zip" "$runtime"
+        rm -r "$runtime"
+        checksum "$runtime.zip"
         archive="$name.zip"
         rm -f "$archive"
         7z a -tzip -bso0 -bsp0 "$archive" "$name"
@@ -57,11 +75,5 @@ case $target in
 esac
 rm -r "$name"
 
-if command -v sha256sum >/dev/null 2>&1; then
-    sum=$(sha256sum "$archive" | cut -d ' ' -f 1)
-else
-    sum=$(shasum -a 256 "$archive" | cut -d ' ' -f 1)
-fi
-printf '%s  %s\n' "$sum" "$archive" >"$archive.sha256"
+checksum "$archive"
 ls -l
-cat "$archive.sha256"

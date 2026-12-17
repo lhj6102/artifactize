@@ -23,6 +23,14 @@ async fn task(host: &Host, args: Value) -> (CreateTaskResult, String) {
         .as_str()
         .expect("MCP-TASK: the Task seed already carries the Run reference")
         .to_owned();
+    let meta = &task.meta.as_ref().unwrap().0;
+    assert!(
+        meta["verify_url"]
+            .as_str()
+            .unwrap()
+            .ends_with(&format!("/?run={run}"))
+    );
+    assert!(meta["review_urls"].is_object());
     (task, run)
 }
 
@@ -439,10 +447,14 @@ async fn every_run_outcome_completes_a_task_and_yellow_names_waiting_review() {
             .await
             .unwrap();
         assert_eq!(
-            serde_json::to_value(artifactize_core::query::run_output(
-                &direct,
-                time::OffsetDateTime::UNIX_EPOCH,
-            ))
+            serde_json::to_value(
+                artifactize_core::runs::links::audit(
+                    &context,
+                    &direct,
+                    time::OffsetDateTime::UNIX_EPOCH,
+                )
+                .await
+            )
             .unwrap(),
             audit,
             "LIB-ONE-RESULT: the library returns the same {status} Run as CLI and MCP"
@@ -456,6 +468,8 @@ async fn every_run_outcome_completes_a_task_and_yellow_names_waiting_review() {
         };
         let outcome = &result["structuredContent"];
         host.conforms("verify", outcome);
+        assert_eq!(outcome["verify_url"], audit["verify_url"]);
+        assert_eq!(outcome["review_urls"], audit["review_urls"]);
         assert_eq!(
             outcome["run"], run,
             "MCP-TASK-OUTCOME: final result carries seed Run reference"
@@ -494,6 +508,12 @@ async fn every_run_outcome_completes_a_task_and_yellow_names_waiting_review() {
                 "MCP-SIGNOFFS: identifies the exact waiting request"
             );
             let request = waiting["id"].as_str().unwrap();
+            assert!(
+                outcome["review_urls"][request]
+                    .as_str()
+                    .unwrap()
+                    .ends_with(&format!("/?request={request}"))
+            );
             let reviewer = "contract-yellow-reviewer";
             project.json(
                 "MCP-SIGNOFFS",
@@ -1460,7 +1480,10 @@ async fn an_inline_action_wait_returns_a_failure_before_other_machine_work_finis
         .await
         .unwrap();
     assert_eq!(
-        serde_json::to_value(direct).unwrap(),
+        serde_json::to_value(
+            artifactize_core::runs::links::summary(&project.context(), direct).await
+        )
+        .unwrap(),
         final_summary,
         "LIB-ONE-RESULT: both surfaces use the same summary"
     );
@@ -1492,7 +1515,12 @@ async fn action_tasks_notify_when_only_signoffs_remain_and_cancel_only_observati
         else {
             panic!("MCP-WAIT-FOR-ACTION: a Tasks host receives an observation handle");
         };
-        assert_eq!(wait.meta.unwrap().0["dev.artifactize/run"], run);
+        let meta = wait.meta.unwrap().0;
+        assert_eq!(meta["dev.artifactize/run"], run);
+        assert_eq!(
+            meta["verify_url"],
+            verify.meta.as_ref().unwrap().0["verify_url"]
+        );
         wait.task.task_id
     };
     let cancelled = start_observer(&host).await;
@@ -1528,6 +1556,15 @@ async fn action_tasks_notify_when_only_signoffs_remain_and_cancel_only_observati
     assert_eq!(summary["counts"], json!({"GREEN":1,"DEFERRED":1}));
     assert_eq!(summary["waiting_signoffs"][0]["eval"], "review/sign");
     assert_eq!(summary["waiting_signoffs"][0]["status"], "DEFERRED");
+    let request = summary["waiting_signoffs"][0]["request"].as_str().unwrap();
+    assert!(
+        page["review_urls"][request]
+            .as_str()
+            .unwrap()
+            .ends_with(&format!("/?request={request}"))
+    );
+    assert_eq!(page["review_urls"], summary["review_urls"]);
+    assert_eq!(page["verify_url"], summary["verify_url"]);
     assert_eq!(
         task_details(&host, &wait).await.status(),
         TaskStatus::Completed
@@ -1678,6 +1715,9 @@ async fn a_run_link_verify_returns_reads_as_the_run_on_both_protocol_eras() {
             .expect("MCP-RUN-RESOURCE: a verify result carries a Run link");
         assert_eq!(link.uri, format!("artifactize:run/{run}"));
         let audit = settled(host, &run).await;
+        let submission = result.structured_content.as_ref().unwrap();
+        assert_eq!(submission["verify_url"], audit["verify_url"]);
+        assert_eq!(submission["review_urls"], json!({}));
         assert_eq!(
             run_resource(host, &link.uri).await,
             audit,
@@ -1689,6 +1729,9 @@ async fn a_run_link_verify_returns_reads_as_the_run_on_both_protocol_eras() {
         ] {
             let result = host.result(tool, args).await;
             assert_ne!(result.is_error, Some(true), "{tool}: {result:?}");
+            let response = result.structured_content.as_ref().unwrap();
+            assert_eq!(response["verify_url"], audit["verify_url"]);
+            assert_eq!(response["review_urls"], json!({}));
             let links: Vec<_> = result
                 .content
                 .iter()
@@ -1747,6 +1790,104 @@ async fn a_run_link_verify_returns_reads_as_the_run_on_both_protocol_eras() {
     }
     other.close().await;
     legacy.close().await;
+}
+
+#[tokio::test]
+async fn paged_run_summaries_link_every_waiting_request() {
+    let project = Project::new();
+    // Enough waiting requests to exceed a single summary page and the Task preview.
+    const REVIEWS: usize = 60;
+    project.declare(
+        &(0..REVIEWS)
+            .map(|index| {
+                artifact(
+                    &format!("part{index}"),
+                    r#"eval sign : human = { title = "Sign off"
+ instruction = "Read the input." }"#,
+                )
+            })
+            .collect::<String>(),
+    );
+    project.json(
+        "MCP-WEB-LINKS",
+        &["limits", "--signoff-idle-grace", "0", "--json"],
+    );
+    let host = Host::start(project.command(), false, None).await;
+    let submit = host.tool("MCP-WEB-LINKS", "verify", verify_args()).await;
+    let id = submit["run"].as_str().unwrap();
+    let audit = crate::support::json_output(&project.run(&["run", "show", id, "--wait"]));
+    assert_eq!(audit["status"], "YELLOW");
+    let mut args = json!({"run":id,"summary":true});
+    let mut text = String::new();
+    loop {
+        let page = host.tool("MCP-WEB-LINKS", "run_show", args.clone()).await;
+        assert_eq!(page["verify_url"], audit["verify_url"]);
+        assert!(!page["review_urls"].as_object().unwrap().is_empty());
+        text.push_str(page["entries"][0]["text"].as_str().unwrap());
+        if page["next_cursor"].is_null() {
+            break;
+        }
+        assert_ne!(args["cursor"], page["next_cursor"]);
+        args["cursor"] = page["next_cursor"].clone();
+    }
+    assert!(
+        args["cursor"].is_string(),
+        "MCP-WEB-LINKS: exercised a continuation"
+    );
+    let summary: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(summary["review_urls"], audit["review_urls"]);
+    let history = host.read("MCP-WEB-LINKS", "run_list", json!({})).await;
+    assert_eq!(history[0]["review_urls"], audit["review_urls"]);
+    assert_eq!(history[0]["verify_url"], audit["verify_url"]);
+    let requests = summary["waiting_signoffs"].as_array().unwrap();
+    assert_eq!(requests.len(), REVIEWS);
+    for entry in requests {
+        let request = entry["request"].as_str().unwrap();
+        assert!(
+            summary["review_urls"][request]
+                .as_str()
+                .unwrap()
+                .ends_with(&format!("/?request={request}"))
+        );
+    }
+    // A browser server can idle out after YELLOW. Reading the saved Run must return
+    // a live link again, whether or not the OS happens to assign the same port.
+    artifactize_core::web::shutdown(&project.state, project.executable())
+        .await
+        .unwrap();
+    let reopened = host
+        .tool(
+            "MCP-WEB-LINKS",
+            "run_show",
+            json!({"run":id, "summary":true}),
+        )
+        .await;
+    let url = reopened["review_urls"]
+        .as_object()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap()
+        .as_str()
+        .unwrap();
+    assert!(
+        reqwest::Client::builder()
+            .no_proxy()
+            .timeout(WATCHDOG)
+            .build()
+            .unwrap()
+            .get(url)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success(),
+        "MCP-WEB-LINKS: the fresh Review link opens after YELLOW"
+    );
+    host.close().await;
+    artifactize_core::web::shutdown(&project.state, project.executable())
+        .await
+        .unwrap();
 }
 
 #[tokio::test]

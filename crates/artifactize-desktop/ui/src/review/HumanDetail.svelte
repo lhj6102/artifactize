@@ -55,7 +55,7 @@
     opener ??
       ((name: string) => {
         const index = review.viewerOf(name);
-        return index === null ? null : () => void review.run(index);
+        return index === null ? null : () => app.runTool(review, index);
       }),
   );
   const app = getAppState();

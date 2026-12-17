@@ -9,6 +9,11 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 fn settled_exit_codes_and_released_selectors() {
     let project = Project::new();
     declare_outcomes(&project);
+    let help = project.run(&["run", "show", "--help"]);
+    assert!(
+        String::from_utf8_lossy(&help.stdout).contains("verify_url"),
+        "CLI-WEB-LINKS: the skill probes this command for browser support"
+    );
     for (selector, status, code) in [
         ("green", "GREEN", 0),
         ("red", "RED", 1),
@@ -25,6 +30,20 @@ fn settled_exit_codes_and_released_selectors() {
         let run = json_output(&output);
         assert_eq!(run["status"], status, "CLI-OUTCOME / CLI-JSON: {selector}");
         let id = run["id"].as_str().unwrap();
+        let verify =
+            url::Url::parse(run["verify_url"].as_str().expect("CLI-WEB-LINKS: Verify")).unwrap();
+        assert_eq!(verify.host_str(), Some("127.0.0.1"));
+        let origin = verify.origin().ascii_serialization();
+        assert_eq!(verify.as_str(), format!("{origin}/?run={id}"));
+        if status == "YELLOW" {
+            let request = run["requests"][0]["id"].as_str().unwrap();
+            assert_eq!(
+                run["review_urls"],
+                json!({request: format!("{origin}/?request={request}")})
+            );
+        } else {
+            assert_eq!(run["review_urls"], json!({}));
+        }
         for args in [
             vec!["verify", selector, "--watch", "--json"],
             vec!["run", "watch", id, "--json"],
@@ -42,6 +61,12 @@ fn settled_exit_codes_and_released_selectors() {
                 .find(|event| event["kind"] == "outcome")
                 .expect("CLI-OUTCOME: watch emits the final outcome");
             assert_eq!(outcome["data"]["verdict"], status, "CLI-OUTCOME: {args:?}");
+            let watched = outcome["data"]["run"].as_str().unwrap();
+            assert_eq!(outcome["verify_url"], format!("{origin}/?run={watched}"));
+            assert_eq!(
+                outcome["review_urls"].as_object().unwrap().len(),
+                usize::from(status == "YELLOW")
+            );
         }
         let show = project.run(&["run", "show", id, "--wait"]);
         assert_eq!(
@@ -83,6 +108,17 @@ async fn detached_submission_and_observation_timeout_leave_the_run_active() {
         replay["run"], run,
         "CLI-RELEASED: retry the same durable request key"
     );
+    let verify = replay["verify_url"]
+        .as_str()
+        .expect("CLI-WEB-LINKS: JSON submission");
+    assert!(verify.ends_with(&format!("/?run={run}")));
+    assert!(
+        std::str::from_utf8(&accepted.stderr)
+            .unwrap()
+            .contains(verify),
+        "CLI-WEB-LINKS: plain submission keeps stdout to the ID and prints the URL on stderr"
+    );
+    assert_eq!(replay["review_urls"], json!({}));
     let timed_out = project.run(&["run", "show", run, "--wait", "--timeout-ms", "1"]);
     assert_eq!(
         timed_out.status.code(),

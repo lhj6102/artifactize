@@ -54,6 +54,38 @@ async fn snapshot<T: Send + 'static>(
     .await?
 }
 
+/// Review links for compact observations need only request IDs. Seek the requested Runs
+/// in one snapshot, without loading their definitions or any of the request bodies.
+pub(crate) async fn read_waiting_ids(
+    state: &Path,
+    repo: Option<&Path>,
+    ids: Vec<RunId>,
+) -> Result<BTreeMap<RunId, Vec<RequestId>>, String> {
+    if ids.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let repo = repo.map(crate::platform::path_text);
+    snapshot(state, Schema::ReadOnly, move |db, _| {
+        let mut query = db.prepare(
+            "SELECT q.run_id,q.id FROM json_each(?1) j
+             CROSS JOIN runs r ON r.id=j.value
+             CROSS JOIN requests q ON q.run_id=r.id
+             WHERE (?2 IS NULL OR r.repo=?2) AND q.status IN ('WAITING_HUMAN','DEFERRED')",
+        )?;
+        let rows = query.query_map(
+            rusqlite::params![serde_json::to_string(&ids)?, repo],
+            |row| Ok((row.get::<_, RunId>(0)?, row.get::<_, RequestId>(1)?)),
+        )?;
+        let mut waiting = BTreeMap::<_, Vec<_>>::new();
+        for row in rows {
+            let (run, request) = row?;
+            waiting.entry(run).or_default().push(request);
+        }
+        Ok(waiting)
+    })
+    .await
+}
+
 /// The Run with its definitions, but none of its requests.
 fn saved_run(db: &rusqlite::Connection, state: &Path, id: &RunId) -> Result<Run, Error> {
     let saved: Option<(std::path::PathBuf, String)> = db

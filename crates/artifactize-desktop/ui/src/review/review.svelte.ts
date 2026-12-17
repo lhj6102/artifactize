@@ -357,7 +357,7 @@ export class Review {
 
   /** Run a tool at once; the backend checks the claim when it starts. What the tool prints
    * reaches the Tool log as it runs ([`logged`](#logged)); a launch tool returns at once. */
-  async run(index = this.tool): Promise<void> {
+  async run(index = this.tool): Promise<Notice | undefined> {
     if (this.busy || this.settled) return;
     const tool = this.view?.tools[index];
     if (!tool) {
@@ -376,6 +376,7 @@ export class Review {
       if (notice.viewer) await call(this.ipc.viewerWindow(notice.viewer.session, notice.viewer.title));
       // Declarations may have changed; show what the next run resolves.
       await this.load();
+      return notice;
     } catch (error) {
       this.notice = { text: message(error), error: true };
     }

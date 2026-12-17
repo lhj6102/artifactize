@@ -99,6 +99,7 @@ export class ViewerState {
 
   /** Tell the other windows this viewer is open, for which Artifact and review. */
   async announce(open = true): Promise<void> {
+    if (import.meta.env.MODE === "web") return;
     const presence: Presence = {
       session: this.session,
       artifact: this.context?.artifact ?? "",

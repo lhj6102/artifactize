@@ -1,4 +1,5 @@
 mod cli;
+mod web_assets;
 
 fn main() -> std::process::ExitCode {
     cli::run()

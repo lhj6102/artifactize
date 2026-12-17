@@ -16,15 +16,15 @@ artf! desktop-backend-part(paths) : files = {
 }
 
 artf desktop-backend-entry = desktop-backend-part!(paths = [
-    "lib.rs", "main.rs", "launch.rs", "failure.rs",
-    "generation.rs", "ids.rs", "e2e_input", "e2e_input.rs",
+    "lib.rs", "main.rs", "launch.rs",
+    "e2e_input", "e2e_input.rs",
     "e2e_metadata", "e2e_metadata.rs", "e2e_observe.rs", "e2e_window_image.m",
   ])
 
 artf desktop-backend-verify = desktop-backend-part!(paths = [
-    "browse", "browse.rs", "code.rs", "definitions.rs", "detail.rs",
+    "browse.rs", "code.rs", "definitions.rs", "detail.rs",
     "graph", "graph.rs", "human", "human.rs",
-    "request.rs", "status.rs", "tools.rs", "transcript.rs",
+    "request.rs", "tools.rs", "transcript.rs",
     "watch.rs",
   ])
 

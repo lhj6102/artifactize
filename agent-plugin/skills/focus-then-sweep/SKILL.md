@@ -21,6 +21,14 @@ commands below; when a page and this skill disagree, the page wins. Use the MCP 
 when they answer, and the CLI otherwise. If a tool answers that the host names no
 project, pass `project`, the session's absolute project folder, with every call.
 
+For CLI commands in this plugin, use the `hey-arti` skill's launcher in place of
+`artifactize` (see its section 3). It finds or downloads the runtime. For each Run, post
+the actual `verify_url` in the conversation and link each waiting request to its own
+`review_urls` entry by request ID. Use `verify` or `run_show` (including Task metadata),
+or CLI `verify … --json` and `run show RUN_ID --json`. Read the Run again for fresh links
+if needed; never invent one. Leave browser pairing to the person: never read, request or
+relay the pairing code.
+
 ## Observe a Run without waiting on a person
 
 **CLI:** Start `artifactize verify SELECTOR` without `--wait` or `--watch`. It prints the
@@ -38,6 +46,7 @@ Run settles. A host with Tasks reports completion of the wait Task; without Task
 a reply with `action: null` means the bounded wait expired with nothing to act on.
 For paged results, concatenate `entries[].text`, passing `next_cursor` as `cursor`
 until it is `null`. Continue a paged action wait with `summary: true`, not a new wait.
+Use the reassembled summary for **all** Review links; an MCP preview can omit some.
 Hand off outstanding sign-offs to people in Review, never through MCP. If asked to use
 a named profile branch, pass its declared match variable in `profile_variables` on `verify`
 (for example, `{"REVIEW_TIER": "cheap"}`).
@@ -201,7 +210,6 @@ the Run ends **YELLOW** (exit 5): everything else passed and only sign-offs rema
 
 That is the target of the loop. Keep working while sign-offs wait, and do not wait, poll
 or keep turns alive for them. YELLOW is not approval: name the waiting sign-offs
-(`request_list`, `request_show`) and direct the people who give them to Review, for
-example with `artifactize review REQUEST_ID`. Never claim or submit a sign-off
-yourself, and never weaken an eval to reach GREEN. After people sign off, verify again:
+(`request_list`, `request_show`) and give the reviewers the returned Review links.
+Never claim or submit a sign-off yourself, and never weaken an eval to reach GREEN. After people sign off, verify again:
 when fingerprinting is enabled and inputs still match, the new Run reuses their sign-offs.

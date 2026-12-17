@@ -1,14 +1,10 @@
 # Working with Coding Agents
 
-The `artifactize` plugin gives **Claude Code** and **Codex** three things in one install:
+Start with [Hey Arti](#hey-arti-shape-and-audit-your-project) alone. In **Claude Code** or **Codex**, [install the skill folder with its scripts](../getting-started/install.md#skill), then ask `/hey-arti` (Claude Code) or `$hey-arti` (Codex) to help set up your project. The skill gets the runtime on first use and can verify your project without MCP, a separate CLI install or a desktop app. [Watch and review in your browser](#browser).
 
-- **[Hey Arti](#hey-arti-shape-and-audit-your-project)**: Artifactize's Forward Deployed Engineer skill (`/artifactize:hey-arti` in Claude Code, `$artifactize:hey-arti` in Codex), which learns your repository, proposes Artifacts and evals, and diagnoses results.
-- **[Focus then sweep](#focus-then-sweep-iterate-on-red-evals)**: the builder iteration skill (`/artifactize:focus-then-sweep` in Claude Code, or `$artifactize:focus-then-sweep` from the `$` skill picker in Codex), which reruns only the failing eval while fixing it and sweeps the full graph at the end.
-- **[The MCP server](../reference/cli-and-mcp.md#mcp-stdio-server)**: `artifactize mcp`, which lets the agent inspect the graph, start Runs, and read logs or verdicts.
+## Add the plugin instead {#updates}
 
-## Add the plugin {#updates}
-
-[Install `artifactize`](../getting-started/install.md) first so the binary is on `PATH`.
+The plugin packages **Hey Arti** with [Focus then sweep](#focus-then-sweep-iterate-on-red-evals) for fixing failures and connects the [MCP server](../reference/cli-and-mcp.md#mcp-stdio-server) for inspection and verification. It uses the same runtime setup. You'll need Git (Git for Windows on Windows).
 
 **Claude Code** (inside a session, or run `claude plugin ...` in a shell):
 
@@ -28,13 +24,13 @@ codex plugin add artifactize@artifactize
 
 Start a new Codex session in your project directory. Update later with `codex plugin marketplace upgrade artifactize`.
 
-**Other hosts (manual setup)**: register `artifactize mcp` over stdio ([Register the MCP server](../reference/cli-and-mcp.md#register-the-mcp-server)) and attach the canonical [`hey-arti/SKILL.md`](https://github.com/lhj6102/artifactize/blob/main/agent-plugin/skills/hey-arti/SKILL.md) and [`focus-then-sweep/SKILL.md`](https://github.com/lhj6102/artifactize/blob/main/agent-plugin/skills/focus-then-sweep/SKILL.md) files to your conversation. Do not combine the plugin and a manual MCP registration in the same host.
+**Other hosts (manual setup)**: [install the CLI](../getting-started/install.md#1-install-the-app-or-cli), register `artifactize mcp` over stdio ([Register the MCP server](../reference/cli-and-mcp.md#register-the-mcp-server)) and attach the canonical [`hey-arti/SKILL.md`](https://github.com/lhj6102/artifactize/blob/main/agent-plugin/skills/hey-arti/SKILL.md) and [`focus-then-sweep/SKILL.md`](https://github.com/lhj6102/artifactize/blob/main/agent-plugin/skills/focus-then-sweep/SKILL.md) files to your conversation. Do not combine the plugin and a manual MCP registration in the same host.
 
 For Artifactize Chat, [configure its own MCP plugin](../guides/interfaces.md#connect-chat-to-verify) instead. The Claude Code and Codex installs above do not configure Chat.
 
 ## Hey Arti: shape and audit your project
 
-Invoke `/artifactize:hey-arti` in Claude Code or select `$artifactize:hey-arti` from the `$` skill picker in Codex:
+The examples use the Claude Code plugin. In Codex, select `$artifactize:hey-arti` from the `$` skill picker instead. For the standalone skill, use `/hey-arti` or `$hey-arti` without the `artifactize:` prefix.
 
 ```text
 /artifactize:hey-arti Explain Artifactize and tell me how we could apply it to this project
@@ -45,10 +41,23 @@ How Arti works with you:
 
 1. **Learns and interviews.** Arti inspects your repository's code, docs, specs, and test commands, then asks about what it cannot read: your goals, which pieces change together, external specs or shared policies, and which decisions require a person.
 2. **Proposes a composition with reasons.** Arti suggests Artifacts and evals—drawing boundaries around independently edited modules rather than one whole-repository review—and waits for your agreement before writing `.artf` files under `.artifactize/`.
-3. **Applies and validates.** Once you agree, Arti writes the definitions, validates them with `config_check`, uses `status` to preview which evals verification would run or reuse, and submits a Run with `verify`.
+3. **Applies and validates.** Once you agree, Arti writes the definitions, checks them with `config check` (MCP: `config_check`), uses `status` to preview which evals verification would run or reuse, and submits a Run with `verify`.
 4. **Respects human authority.** Arti marks an Artifact `basis = true` only when your team agrees nobody reviews it, never claims or submits a Human sign-off, and hands waiting sign-offs over to you as described in [Working toward YELLOW](#working-toward-yellow).
 
-Arti also helps **adopt Artifactize gradually** in a large repo (starting with the single area that hurts most), **audit an existing setup** (`config_check` and `config_graph`), and **diagnose why checks re-ran** using `status`.
+Arti also helps **adopt Artifactize gradually** in a large repo (starting with the single area that hurts most), **audit an existing setup** (`config check` and `config graph`), and **diagnose why checks re-ran** using `status`.
+
+## Verify and Review in your browser {#browser}
+
+Open the links your agent posts in the conversation **on the computer running Artifactize**. Artifactize serves these pages locally on loopback, not on a public website. Viewing them needs no internet connection. Keep talking to your coding agent in its own app: the browser has no Chat workspace.
+
+1. **Pair your browser.** On **Connect to Artifactize**, open the `web-code.txt` file at the path shown. Paste its one-time code into **Pairing code** on that local page and click **Connect**. Don't share the code with your agent or put it in a link. After the server restarts or the browser session ends, reopen the file for a fresh code. Opening a link alone never runs a tool or submits a verdict.
+2. **Verify** opens the Run. Watch the Artifact Graph update, check which evals reused results and select a failed eval to see the reason and its logs. Use the branch timeline to revisit earlier Runs.
+3. Each **Review** link opens one waiting sign-off. Choose **Claim to review**, read the criteria and inspect the target. Check what each tool will run before using it. Only tools declared in the project and available for that request can run. `launch` starts a program on your computer, `output` streams its output to the page, and `open` uses your OS default app. [Artifact viewers](../guides/viewer-plugins.md) open in the browser.
+4. **Decide and submit.** Choose **GREEN** with no issues to approve, or **RED** and add an issue for each change you need. Click **Submit** yourself. The agent can't sign off through MCP. See [Review](../guides/interfaces.md#review) for drafts and claims.
+
+The browser and desktop app use the same declarations and review records when they share a [state directory](../reference/cli-and-mcp.md#state-cache-and-limits). A Run ending `YELLOW` doesn't close the review. The local server stops automatically when idle.
+
+If a link stops working, ask your agent for fresh links to the saved Run, not a new verification. Reopen the review to continue your saved draft. If the local server can't start, verification still works but there may be no links. Check the Run again with `artifactize run show RUN_ID` or MCP `run_show` for `verify_url` and the `review_urls` for waiting requests.
 
 ## Focus then sweep: iterate on RED evals
 
@@ -69,4 +78,4 @@ Inspect requests and evidence even while a Run is `WAITING_HUMAN`:
 1. Handle `RED` or `ERROR` first, without waiting for other work. A sign-off superseded by a newer Run is unanswered rather than failed; use the newer request.
 2. If no request failed and machine work can still run, keep observing. In MCP, call `run_show` with `wait_for_action: true` to get the Run summary at the next failure, when only sign-offs remain, or at settlement. If an inline wait returns `action: null`, continue observing.
 3. Once machine work is done, check the settled Run's `validation.obligations`. If the Run is open, also use `config_graph` or `status` to check for bare Artifacts. Resolve unmet non-sign-off obligations before sweeping again, or stop and report the blocker if you cannot resolve it.
-4. When all machine checks pass and only sign-offs remain, stop observing and hand off their request IDs for a person to answer in Review. A person can open one with `artifactize review REQUEST_ID` if the desktop app is installed, or use the [`artifactize request` commands](../reference/cli-and-mcp.md#command-reference). The builder never submits a sign-off.
+4. When all machine checks pass and only sign-offs remain, stop observing and hand off the request IDs and [Review links](#browser) to a person. They can also use `artifactize review REQUEST_ID` with the desktop app, or the [`artifactize request` commands](../reference/cli-and-mcp.md#command-reference). The builder never submits a sign-off.

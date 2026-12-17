@@ -58,7 +58,20 @@ Summary: executed 2 (runtime 1, agent 1, human 0), reused 1 (human 1)
 
 ### 1. Install
 
-**Download the desktop app** (includes the `artifactize` CLI):
+**Start with [Hey Arti](https://artifactize.dev/docs/getting-started/install.html#skill)**, Artifactize’s project guide. Paste this into Claude Code or Codex:
+
+```text
+Install the hey-arti skill from https://github.com/lhj6102/artifactize/tree/main/agent-plugin/skills/hey-arti, including its scripts.
+```
+
+The skill sets up Artifactize on first use, without admin rights or a desktop download. For MCP tools and the Focus then sweep skill too, **install the plugin instead**:
+
+```sh
+claude plugin marketplace add lhj6102/artifactize && claude plugin install artifactize@artifactize   # Claude Code
+codex plugin marketplace add lhj6102/artifactize && codex plugin add artifactize@artifactize         # Codex
+```
+
+**Optional: download the desktop app** (includes the `artifactize` CLI):
 - **macOS** (Apple silicon & Intel): [Artifactize.dmg](https://github.com/lhj6102/artifactize/releases/latest/download/Artifactize.dmg) — drag to Applications and open once.
 - **Windows** (x64): [Artifactize in the Microsoft Store](https://apps.microsoft.com/detail/9PB6W4LL165D), then open a new terminal.
 - **Linux** (x86_64 Ubuntu 22.04 / Debian 12+): [Artifactize-amd64.deb](https://github.com/lhj6102/artifactize/releases/latest/download/Artifactize-amd64.deb) (`sudo apt install ./Artifactize-amd64.deb`).
@@ -74,28 +87,15 @@ Or install from the command line:
 
 See the [installation guide](https://artifactize.dev/docs/getting-started/install.html) for PowerShell (`irm https://artifactize.dev/install.ps1 | iex`), AppImage, Cargo, and source builds.
 
-**Add the plugin to Claude Code or Codex** so your coding agent gets **Arti** (Artifactize's project guide) and the inspection and verification tools:
-
-```sh
-claude plugin marketplace add lhj6102/artifactize && claude plugin install artifactize@artifactize   # Claude Code
-codex plugin marketplace add lhj6102/artifactize && codex plugin add artifactize@artifactize         # Codex
-```
-
-Or paste this prompt into Claude Code or Codex to let your agent set up both the CLI and the plugin:
-
-```text
-Install Artifactize on this machine following https://artifactize.dev/docs/getting-started/install.html, then add its plugin to yourself following https://artifactize.dev/docs/agent-plugin/plugin.html.
-```
-
 ### 2. Try your first task
 
-In your project directory, ask Arti (in Codex, write `$artifactize:hey-arti`):
+Start a new session in your project. With the standalone skill, use `/hey-arti` in Claude Code or `$hey-arti` in Codex. With the plugin, use `$artifactize:hey-arti` in Codex or this command in Claude Code:
 
 ```text
 /artifactize:hey-arti Explain Artifactize and tell me how we could apply it to this project
 ```
 
-Arti reads your repository, asks what matters to your team, and proposes Artifacts and checks. After you agree, it writes the `.artf` declarations under `.artifactize/` and runs your first `verify`. To try Artifactize without an AI account, follow the [5-minute quick start](https://artifactize.dev/docs/getting-started/guide.html).
+Arti reads your project and proposes checks. Once you agree, it writes `.artf` declarations and runs `verify`. Open the [local browser links](https://artifactize.dev/docs/agent-plugin/plugin.html#browser) in the conversation to watch the Run in **Verify** and sign off in **Review**. No AI account? Try the [5-minute quick start](https://artifactize.dev/docs/getting-started/guide.html).
 
 ## How it works
 

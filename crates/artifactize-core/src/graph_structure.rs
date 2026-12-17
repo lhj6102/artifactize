@@ -334,6 +334,20 @@ impl Structure {
     }
 }
 
+/// Validate the same current graph the desktop opens, then address it in Verify by the
+/// checkout of the admitted tool's workspace, never by a branch supplied by the browser.
+pub(crate) async fn browser_place(repo: &Path) -> Result<crate::monitor::live::Place, String> {
+    let repo = repo.to_owned();
+    crate::task::blocking(move || {
+        read(&repo)?;
+        Ok(crate::monitor::live::Place::for_checkout(
+            &repo,
+            &crate::repository::identify(&repo),
+        ))
+    })
+    .await?
+}
+
 /// The existing desktop application's detached launch path, with a current-project graph
 /// screen rather than a historical Run. No shell or second renderer is involved.
 /// Open the graph viewer on `repo`; its output reaches `run`'s Tool log until it exits. A

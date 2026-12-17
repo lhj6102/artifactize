@@ -680,7 +680,10 @@ async fn watch_shared_run_reference_from_cli_mcp_and_library_at_the_same_time() 
         "LIB-ONE-RESULT / CLI-JSON: inspection returns the same Run JSON after settlement"
     );
     assert_eq!(
-        serde_json::to_value(query::run_output(&result, OffsetDateTime::UNIX_EPOCH)).unwrap(),
+        serde_json::to_value(
+            runs::links::audit(&context, &result, OffsetDateTime::UNIX_EPOCH).await
+        )
+        .unwrap(),
         cli,
         "LIB-ONE-RESULT: same library Run representation consumed by the surfaces"
     );
@@ -1357,13 +1360,16 @@ async fn cancellation_of_a_live_run_agrees_across_cli_mcp_and_library() {
                 host.close().await;
                 ack
             }
-            Surface::Library => {
-                serde_json::to_value(runs::cancel(&context, &id).await.unwrap()).unwrap()
-            }
+            Surface::Library => serde_json::to_value(runs::links::Linked {
+                value: runs::cancel(&context, &id).await.unwrap(),
+                links: runs::links::Links::current(&context, &id).await,
+            })
+            .unwrap(),
         };
         assert_eq!(
             ack,
-            json!({"run":id,"state":"cancelling","cancellation_requested":true}),
+            json!({"run":id,"state":"cancelling","cancellation_requested":true,
+                "verify_url":started["verify_url"],"review_urls":{}}),
             "LIB-ONE-RESULT: {surface:?} acknowledges the same cancellation of its live target"
         );
         assert_eq!(

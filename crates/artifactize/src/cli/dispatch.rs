@@ -96,6 +96,14 @@ async fn execute_general(command: Option<Command>, context: Context) -> Result<u
                 .map_err(|error| error.to_string())?;
             Ok(0)
         }
+        Some(Command::Web) => {
+            let state = artifactize_core::store::state_dir(context.state_dir.as_deref())?;
+            let browser = artifactize_core::surface::Browser::new(&state)?;
+            artifactize_core::web::serve(&state, browser, crate::web_assets::get)
+                .await
+                .map_err(|error| error.to_string())?;
+            Ok(0)
+        }
         Some(Command::VerifyEngine) => {
             let state = artifactize_core::store::state_dir(context.state_dir.as_deref())?;
             artifactize_core::runs::serve_engine(&state).await?;

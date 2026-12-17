@@ -12,14 +12,14 @@ Artifactize lets you declare how each part of a project is verified and reuses e
 ## How a project flows
 
 1. **Declare checks first.** Declare each Artifact in the small `.artf` language under `.artifactize/`, with macros for what repeats, and specify who evaluates it (`runtime`, `agent`, or `human`) and which other Artifacts it reads.
-2. **Build and iterate.** Run `artifactize verify --all --wait` (or let your coding agent run it through the plugin). Each verification is recorded as a durable **Run**.
+2. **Build and iterate.** Ask your coding agent to verify the project with **Hey Arti**, or run `artifactize verify --all --wait`. Each verification is recorded as a durable **Run**.
 3. **Reuse and sign off.** Unchanged work reuses earlier results locally. Sign in with GitHub and use the [team review store](/docs/guides/team-and-ci.html) to share matching results with teammates and CI. Human sign-offs are requested only after an Artifact's machine checks pass.
 
 ## Where to go next
 
-- **[Installation](/docs/getting-started/install.html)**: install the desktop app and CLI on Linux, macOS, or Windows, and connect AI backends.
+- **[Installation](/docs/getting-started/install.html)**: start with the Hey Arti skill or install the desktop app or CLI on Linux, macOS, or Windows. Set up AI backends for Agent evals.
 - **[First Project in 5 Minutes](/docs/getting-started/guide.html)**: create a minimal project, run `verify`, and see result reuse without an AI account.
 - **[Core Concepts](/docs/concepts/artifacts.html)**: learn how Artifacts, evals, fingerprints, and Runs fit together.
-- **[Working with Coding Agents](/docs/agent-plugin/plugin.html)**: add the Claude Code or Codex plugin to use **Hey Arti** and **Focus then sweep**.
+- **[Working with Coding Agents](/docs/agent-plugin/plugin.html)**: use Claude Code or Codex, follow [Verify and Review links](/docs/agent-plugin/plugin.html#browser) in your browser, and fix failures with **Focus then sweep**.
 - **[Guides](/docs/guides/tools.html)**: set up review tools, use the Desktop app, and share verdicts across a team and CI.
 - **[Reference](/docs/reference/declarations.html)**: look up `.artf` fields in the [Declarations Reference](/docs/reference/declarations.html) and commands, exit codes, and MCP tools in the [CLI and MCP Reference](/docs/reference/cli-and-mcp.html).

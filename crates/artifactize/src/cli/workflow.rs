@@ -7,7 +7,10 @@ use std::{
     path::PathBuf,
 };
 
-use artifactize_core::project::selection::Selection;
+use artifactize_core::{
+    project::selection::Selection,
+    runs::links::{Linked, Links},
+};
 
 use super::{Follow, PolicyArgs, outcome_code};
 
@@ -58,12 +61,17 @@ pub(super) async fn verify(
             return super::run::watch_run(&runs, observation.run).await;
         }
         Follow::Submit => {
+            let links = Links::current(&runs, &observation.run).await;
             if context.json {
-                print_json(
-                    &serde_json::json!({"run": observation.run, "state": observation.state}),
-                )?;
+                print_json(&Linked {
+                    value: serde_json::json!({"run": observation.run, "state": observation.state}),
+                    links,
+                })?;
             } else {
                 writeln!(io::stdout().lock(), "{}", observation.run).map_err(|e| e.to_string())?;
+                if let Some(links) = links {
+                    super::render::browser(io::stderr().lock(), &links)?;
+                }
             }
             return Ok(0);
         }
@@ -91,6 +99,7 @@ pub(super) async fn verify(
         let _ = writeln!(io::stderr().lock(), "{error}");
     }
     let observed_at = time::OffsetDateTime::now_utc();
-    super::render::verify(&view, context.json, observed_at)?;
+    let links = Links::view(&runs, &view).await;
+    super::render::verify(&view, context.json, observed_at, links)?;
     Ok(outcome_code(&view.run))
 }

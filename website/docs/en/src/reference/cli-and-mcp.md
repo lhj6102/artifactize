@@ -54,6 +54,10 @@ Most `artifactize` subcommands accept `--repo PATH`, `--state-dir PATH`, and `--
 | `monitor [PATH \| --repo PATH \| --all]` | `--json` | Opens the desktop app in **Verify**. `PATH` or `--repo PATH` selects an initial branch or project folder; `--all` (the default) starts without a selection. With `--json`, prints a snapshot of the live catalog instead of opening the app: `branches` with their Runs, `selected` (or `null`), and `unreadable`. | `0` |
 | `review [REQUEST_ID]` | `--repo PATH` \| `--all`, `--reviewer NAME` | Opens **Review** on the newest waiting Human review or on `REQUEST_ID` directly, even outside the filter. | `0` |
 
+`verify` and `run` results include links to [Verify and Review in your browser](../agent-plugin/plugin.md#browser). Open them on the computer running Artifactize. `verify_url` opens the Run. `review_urls` maps each waiting request ID (`WAITING_HUMAN` or `DEFERRED`) to its Review link. The map is empty when no sign-offs are waiting.
+
+In JSON, look for these fields on the submission, report, cancellation, each history row, and the `update` and `outcome` lines of a watch. In plain text, `verify` without a follow flag and `run list` print links on stderr so scripts can still read the Run ID or table from stdout. If the local server cannot start, the Run result still stands. To get fresh links, use `artifactize run show RUN_ID`.
+
 `run show` and `run_show` report the source of a new Run in `origin`: `{"kind":"cli"}` or `{"kind":"mcp"}`. A Run submitted through the MCP plugin in Chat also has MCP origin.
 
 ## Team store credentials and sharing {#remote-sharing}
@@ -161,6 +165,8 @@ Use `{"run":"RUN_ID","wait_for_action":true}` when you only need to hear about a
 Hosts that declare the MCP Tasks extension (2026-07-28) get a Task from `verify`, with the Run ID in `_meta["dev.artifactize/run"]`. The Task becomes `completed` when the Run settles, whether the outcome is `GREEN`, `RED`, `YELLOW`, `INCOMPLETE`, or `ERROR`. The completed result carries `run` and `outcome` (explicit Run cancellation reports `CANCELLED`). `failed` means a JSON-RPC error; `cancelled` means the Task itself was cancelled. Cancelling the Task does not cancel the Run.
 
 MCP never prompts for a Human sign-off; the Task never becomes `input_required`. On `YELLOW`, stop waiting and direct a person to Review. A completed `verify` Task previews sign-offs in `waiting_signoffs`; use `run_show` with `summary: true` for all sign-offs still pending.
+
+Post `verify_url` and the `review_urls` in the conversation, never a browser pairing code. Look for these fields in `verify` and `run_cancel` results, on each `run_show` page, and in each `run_list` row. Tasks return them in the initial `_meta` and again in the completed result. A single reply can show only a preview. For every waiting review link, read all pages of `run_show` with `summary: true` and use `review_urls` in the assembled JSON.
 
 Successful `verify`, `run_show`, and `run_cancel` results carry their Run as a link, `artifactize:run/RUN_ID`, so a host can show the Run without parsing the result. Any host of the same project reads it with `resources/read`, which returns the full `run_show` JSON at once, without waiting; a Run too large for one response is read in pages with `run_show`. An unknown Run or any other URI is an invalid-params error.
 

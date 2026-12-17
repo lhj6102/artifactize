@@ -15,7 +15,7 @@ Agent eval의 대상과 eval이 가리키는 Artifact에는 각각 **Agent 도�
 
 ## 내장 플러그인 {#built-in-plugins}
 
-내장 플러그인은 별도로 설치할 필요가 없습니다. 데스크톱 앱에서 Artifact의 **Tools** 목록이나 해당 Artifact가 포함된 Human 리뷰에서 뷰어 도구를 실행하세요. 앱의 별도 **Artifact Viewer** 창이 열립니다. 같은 Artifact에 같은 뷰어 도구를 다시 실행하면 이미 열린 창이 앞으로 나옵니다. 사용자 지정 `launch`와 `output` 도구는 기존과 같이 프로그램을 실행하거나 결과를 **Tool log**에 출력합니다.
+내장 플러그인은 별도로 설치할 필요가 없습니다. [브라우저의 Review](../agent-plugin/plugin.md#browser)에서 **Tools** 아래의 뷰어를 선택하면 브라우저에서 열립니다. 데스크톱 앱에서는 리뷰 화면이나 Artifact의 **Tools** 목록에서 같은 도구를 실행하면 별도의 **Artifact Viewer** 창이 열립니다. 같은 Artifact에 같은 뷰어 도구를 다시 실행하면 이미 열린 창이 앞으로 나옵니다. 사용자 지정 `launch`와 `output` 도구는 기존과 같이 프로그램을 실행하거나 결과를 **Tool log**에 출력합니다.
 
 | Toolset | Agent 도구 | Human 도구 |
 |---|---|---|
@@ -58,11 +58,11 @@ tool html = {
 }
 ```
 
-`namespace`는 패키지의 `.artf` 파일이 선언하는 toolset의 이름이고, 그 도구는 모두 `NAMESPACE.TOOL`(`html.view`)이 됩니다. `title`은 뷰어 창에 표시할 플러그인 이름입니다. 패키지의 `.artf` 파일은 프로젝트와 같은 [`.artf` 코드](../reference/declarations.md#toolsets)로, namespace 이름의 `tool` 하나와 필요한 매크로를 담습니다. 명령과 도구 경로는 플러그인 패키지가 아닌, toolset을 조합한 Artifact를 기준으로 해석합니다. 뷰어를 여는 Human 도구가 없다면 `[viewer]`를 생략하세요. 뷰어를 제공하려면 `human NAME = viewer(…)`를 하나 이상 선언하고, `viewer.entry`에 패키지 안에서 외부 파일 없이 동작하는 HTML 파일을 지정하세요. 데스크톱 앱이 이 파일을 직접 띄웁니다. 웹 서버를 실행하거나 브라우저를 열지 않습니다.
+`namespace`는 패키지의 `.artf` 파일이 선언하는 toolset의 이름이고, 그 도구는 모두 `NAMESPACE.TOOL`(`html.view`)이 됩니다. `title`은 뷰어 창에 표시할 플러그인 이름입니다. 패키지의 `.artf` 파일은 프로젝트와 같은 [`.artf` 코드](../reference/declarations.md#toolsets)로, namespace 이름의 `tool` 하나와 필요한 매크로를 담습니다. 명령과 도구 경로는 플러그인 패키지가 아닌, toolset을 조합한 Artifact를 기준으로 해석합니다. 뷰어를 여는 Human 도구가 없다면 `[viewer]`를 생략하세요. 뷰어를 제공하려면 `human NAME = viewer(…)`를 하나 이상 선언하고, `viewer.entry`에 패키지 안에서 외부 파일 없이 동작하는 HTML 파일을 지정하세요. Artifactize가 브라우저나 데스크톱 앱에서 이 파일을 엽니다. 직접 웹 서버를 띄울 필요는 없습니다.
 
 ## 뷰어 브리지 {#viewer-bridge}
 
-플러그인 페이지는 샌드박스에서 실행됩니다. `artifactize-viewer/v1` 브리지만 사용할 수 있으며 데스크톱 앱의 명령은 직접 호출할 수 없습니다. 페이지가 시작할 때 `context`를 요청하세요. 첫 브리지 요청을 받기 전까지 뷰어의 도구 막대에 **Loading {plugin title}…**가 표시됩니다. 페이지를 다 불러왔는데도 요청이 없으면, 요청이 도착할 때까지 플러그인이 연결되지 않았다고 표시합니다.
+플러그인 페이지는 샌드박스에서 실행됩니다. `artifactize-viewer/v1` 브리지만 사용할 수 있으며 다른 Artifactize 명령은 직접 호출할 수 없습니다. 페이지가 시작할 때 `context`를 요청하세요. 첫 브리지 요청을 받기 전까지 뷰어의 도구 막대에 **Loading {plugin title}…**가 표시됩니다. 페이지를 다 불러왔는데도 요청이 없으면, 요청이 도착할 때까지 플러그인이 연결되지 않았다고 표시합니다.
 
 `parent.postMessage`로 호스트에 호출을 전달하세요.
 

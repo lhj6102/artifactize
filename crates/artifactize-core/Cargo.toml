@@ -16,6 +16,8 @@ exclude = ["index.artf"]
 test-support = ["rusqlite/trace"]
 
 [dependencies]
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
+specta = { version = "=2.0.0-rc.25", features = ["derive"] }
 artifactize-foundation.workspace = true
 artifactize-provider.workspace = true
 artifactize-harness.workspace = true
@@ -72,7 +74,6 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
-axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
 # Count executed statements and VM steps at the SQLite boundary, without timing assertions.
 rusqlite = { version = "0.40.1", features = ["hooks", "trace"] }
 rig-core = { version = "=0.43.0", default-features = false, features = ["test-utils"] }

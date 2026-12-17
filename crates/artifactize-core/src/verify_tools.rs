@@ -60,7 +60,11 @@ impl ActionWait {
         cancel: CancellationToken,
     ) -> Result<Page, Error> {
         let summary = runs::wait_for_action(context, &self.run, bound, cancel).await?;
-        read::project_page(context, self.page, serde_json::to_string(&summary)?)
+        read::run_page(
+            context,
+            self.page,
+            runs::links::summary(context, summary).await,
+        )
     }
 }
 

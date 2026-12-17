@@ -5,10 +5,9 @@
   // only the viewer bridge (J-VIEWER-PLUGIN). Esc, or Point again, stops pointing.
   import { listen } from "@tauri-apps/api/event";
   import { convertFileSrc } from "@tauri-apps/api/core";
-  import { getCurrentWindow } from "@tauri-apps/api/window";
   import { onMount, untrack } from "svelte";
   import type { Attachment } from "svelte/attachments";
-  import { call, message, onActiveReviewChanged, subscribe } from "../ipc/client";
+  import { call, message, onActiveReviewChanged, onStateChanged, subscribe } from "../ipc/client";
   import Icon from "../shell/Icon.svelte";
   import { ARM, ASK, ViewerState, setViewerState } from "./viewer-state.svelte";
   import FilesViewer from "./FilesViewer.svelte";
@@ -99,16 +98,23 @@
 
   onMount(() => {
     void v.load();
-    const unreview = onActiveReviewChanged(() => {
+    function refreshReview() {
       void v.refresh().then(tellPoint);
       frame?.contentWindow?.postMessage({ channel: CHANNEL, event: "activeReviewChanged" }, "*");
-    });
+    }
+    const unreview = onActiveReviewChanged(refreshReview);
+    if (import.meta.env.MODE === "web") {
+      // EventSource reconnects after a gap. Point must follow the current claim, even when
+      // the change itself happened while this tab was offline.
+      const unstate = onStateChanged((resync) => { if (resync) refreshReview(); });
+      return () => { unreview(); unstate(); };
+    }
     // The pet overlay's Point points in this session only (the library matched it to the active
     // review's original request), and asks which viewers are open.
     const unarm = subscribe<{ session: number }>((handler) => listen(ARM, handler), (asked) => {
       if (!v.pointable || asked.session !== session || !context?.petMatch) return;
       point(!v.pointing);
-      void getCurrentWindow().setFocus().catch(() => {});
+      void import("@tauri-apps/api/window").then(({ getCurrentWindow }) => getCurrentWindow().setFocus()).catch(() => {});
     });
     const unask = subscribe<unknown>((handler) => listen(ASK, handler), () => void v.announce());
     const gone = () => void v.announce(false);
@@ -122,6 +128,10 @@
     };
   });
 </script>
+
+<svelte:head>
+  {#if import.meta.env.MODE === "web" && context}<title>{context.artifact} — {context.title}</title>{/if}
+</svelte:head>
 
 <svelte:window onmessage={(event) => void bridge(event)} onkeydown={keydown} />
 

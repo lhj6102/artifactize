@@ -1,24 +1,22 @@
+<script module lang="ts">
+  const desktop = import.meta.env.MODE === "web" ? null : await import("./shell/desktop");
+</script>
+
 <script lang="ts">
   // The window: three modes over one state, each a workspace of its own above the bottom bar,
   // the command palette, help, Open by ID, and what happens on quit. Every mode stays mounted,
   // the hidden ones out of sight and out of reach, so each keeps its place.
-  import { getCurrentWindow } from "@tauri-apps/api/window";
   import { Dialog } from "bits-ui";
   import { onMount, tick, untrack } from "svelte";
   import { Coalesced } from "./ipc/coalesced";
-  import { listen } from "@tauri-apps/api/event";
   import type { Attachment } from "svelte/attachments";
   import { call, message, subscribe, onActiveReviewChanged, onChatAttention, onCurrentChanged, onHumanDraftChanged, onHumanToolLog, onRunFinished, onSchedulesChanged, onSessionChanged, onStateChanged } from "./ipc/client";
-  import { PET_OPEN } from "./pet/pet";
   import Monitor from "./monitor/Monitor.svelte";
   import ReviewMode from "./review/ReviewMode.svelte";
-  import ChatMode from "./chat/ChatMode.svelte";
+  import LocalTools from "./shell/LocalTools.svelte";
   import BottomBar from "./shell/BottomBar.svelte";
-  import LeaveDialog from "./review/LeaveDialog.svelte";
   import Palette from "./shell/Palette.svelte";
   import Help from "./shell/Help.svelte";
-  import Settings from "./settings/Settings.svelte";
-  import ReleaseDialog from "./shell/ReleaseDialog.svelte";
   import { useCommands } from "./shell/commands.svelte";
   import { chord, composing, editable, plain } from "./shell/keys";
   import { help, type Focused } from "./shell/shortcuts";
@@ -27,7 +25,8 @@
 
   import { exposeActivity, refreshed, setActivity } from "./ipc/activity.svelte";
 
-  const app = new AppState();
+  let { run = null, request = null }: { run?: string | null; request?: string | null } = $props();
+  const app = new AppState(untrack(() => run));
   setActivity(app.activity);
   const commands = app.ipc;
   setAppState(app);
@@ -39,8 +38,8 @@
     const hideActivity = exposeActivity(app.activity);
     call(commands.launch()).then(
       (view) => {
-        app.start(view);
-        void app.onboard();
+        app.start(request ? { ...view, mode: "review", request } : view);
+        if (desktop) void app.onboard();
       },
       (error) => (app.failure = message(error)),
     );
@@ -48,25 +47,26 @@
     // Ages and running times redraw from the snapshot; nothing is read.
     const clock = setInterval(() => {
       app.now = Date.now();
-      if (app.mode === "verify" && !app.monitor.settings) void browse.redraw();
+      if (app.mode === "verify" && !app.monitor.settings) void browse.redraw().catch(() => { /* Keep the last snapshot while disconnected. */ });
     }, 1000);
-    const unwatched = release.watch();
+    const unwatched = desktop && release.watch();
     void app.countWaiting();
     // Each change reads again at most once at a time: the bar's count always, Verify's branches
     // and Run while Verify or a live Chat graph is on screen.
     const unchanged = onStateChanged((resync) => {
       resyncing ||= resync;
+      if (resync && app.local?.graph) void current.changed(app.local.graph.branchKey);
       if (resync) for (const review of new Set(Object.values(app.reviews))) if (review.owned) void review.readDraft();
       browsing.request();
       counting.request();
     });
     // The bar's Chat count, and the turns that ended or began to wait (J-CHAT-ATTENTION).
-    const unattended = onChatAttention((told) => app.chatAttention(told));
+    const unattended = desktop && onChatAttention((told) => app.chatAttention(told));
     // The schedules, and the scheduled Runs that ended RED or ERROR (J-SET-SCHEDULE-RUNS).
-    const unscheduled = onSchedulesChanged((told) => app.schedulesChanged(told));
+    const unscheduled = desktop && onSchedulesChanged((told) => app.schedulesChanged(told));
     // The shown Run's "Chat · {session}" follows its session: renamed, archived, or removed and
     // gone (J-RUN-ORIGIN).
-    const unsession = onSessionChanged((session) => {
+    const unsession = desktop && onSessionChanged((session) => {
       const run = browse.view?.run;
       if (run?.kind === "read" && run.origin?.kind === "chat" && run.origin.sessionId === session) browsing.request();
     });
@@ -80,7 +80,7 @@
     // The active review settled, was released or was replaced.
     const unactive = onActiveReviewChanged((request) => (app.active = request));
     // The pet overlay leads back to its review here.
-    const unpet = subscribe<string>((handler) => listen(PET_OPEN, handler), (id) => void app.showReview(id));
+    const unpet = desktop && subscribe<string>((handler) => desktop.listen(desktop.PET_OPEN, handler), (id) => void app.showReview(id));
     // Whether this window is in front: the pet overlay stands aside while the review is.
     const focus = () => (app.focused = true);
     const blur = () => (app.focused = false);
@@ -88,23 +88,23 @@
     window.addEventListener("blur", blur);
     // Closing the window asks about this session's review claims first, like `q`.
     let unlisten: (() => void) | undefined;
-    getCurrentWindow()
+    desktop?.getCurrentWindow()
       .onCloseRequested((event) => leaving.closeRequested(event))
       .then((stop) => (unlisten = stop), () => {});
     return () => {
       hideActivity();
       clearInterval(clock);
-      unwatched();
+      unwatched?.();
       unchanged();
-      unattended();
-      unscheduled();
-      unsession();
+      unattended?.();
+      unscheduled?.();
+      unsession?.();
       unlogged();
       unscanned();
       unfinished();
       undrafted();
       unactive();
-      unpet();
+      unpet?.();
       window.removeEventListener("focus", focus);
       window.removeEventListener("blur", blur);
       unlisten?.();
@@ -132,8 +132,12 @@
   /** The window's title follows what it names (J-PANE-TOGGLE). */
   const titling: Attachment = () => {
     const title = app.windowTitle;
+    if (!desktop) {
+      document.title = title;
+      return;
+    }
     try {
-      void getCurrentWindow().setTitle(title).catch(() => {});
+      void desktop.getCurrentWindow().setTitle(title).catch(() => {});
     } catch {
       // No window to title: a test host.
     }
@@ -143,7 +147,7 @@
     const opened = r.shown.kind === "review" ? r.shown.id : null;
     if (opened !== null) void app.registerReview(opened);
     const inFront = app.focused && app.mode === "review" && opened !== null && opened === app.active;
-    void app.pet(app.active && !inFront ? app.active : null);
+    if (desktop) void app.pet(app.active && !inFront ? app.active : null);
   };
 
   async function quit() {
@@ -227,23 +231,25 @@
 
   useCommands(() => [
     { id: "app.help", group: "App", label: "Keyboard shortcuts", keys: "?", run: () => (app.help = true) },
-    { id: "app.settings", group: "App", label: "Show Settings", keys: "Ctrl+,", run: () => app.openSettings() },
+    ...(desktop ? [{ id: "app.settings", group: "App", label: "Show Settings", keys: "Ctrl+,", run: () => app.openSettings() }] : []),
     ...MODES.map((item) => ({ id: `app.mode.${item.mode}`, group: "App", label: `Show ${item.label}`, keys: item.keys, run: () => show(item.mode) })),
     { id: "app.pane", group: "App", label: "Show or hide the Pane", keys: "Ctrl+B", run: () => void togglePane() },
-    { id: "chat.new", group: "App", label: "New chat", run: () => { show("chat"); app.newChat(); } },
-    { id: "chat.open-folder", group: "App", label: "Open folder…", run: () => { show("chat"); app.chat.openFolder(); } },
+    ...(desktop ? [
+      { id: "chat.new", group: "App", label: "New chat", run: () => { show("chat"); app.newChat(); } },
+      { id: "chat.open-folder", group: "App", label: "Open folder…", run: () => { show("chat"); app.chat.openFolder(); } },
+    ] : []),
     { id: "app.search", group: "App", label: "Search the branches", keys: "/ · Ctrl+F", run: () => void search() },
     { id: "app.filter", group: "App", label: "Filter the reviews", run: () => void filter() },
     { id: "app.open-id", group: "App", label: "Open a request by ID", keys: "Ctrl+O", run: () => (app.asking = true) },
     { id: "app.refresh", group: "App", label: "Refresh", keys: "Ctrl+R / F5", run: () => void refresh() },
-    { id: "app.quit", group: "App", label: "Quit", keys: "q", run: () => void quit() },
+    ...(desktop ? [{ id: "app.quit", group: "App", label: "Quit", keys: "q", run: () => void quit() }] : []),
   ]);
 
   /** No dialog is open: window keys belong to the screen. */
   const free = () => !app.palette && !app.help && !app.asking && !m.settings && !release.open && leaving.held === null;
 
   function keydown(event: KeyboardEvent) {
-    if (event.defaultPrevented || composing(event)) return;
+    if (event.defaultPrevented || composing(event) || app.local?.showing) return;
     const mode = MODES.find((item) => chord(event, item.keys.slice(-1)));
     if (chord(event, "k") || (event.key === "F1" && !event.ctrlKey)) {
       event.preventDefault();
@@ -251,7 +257,7 @@
     } else if (mode && free()) {
       event.preventDefault();
       show(mode.mode);
-    } else if ((event.ctrlKey || event.metaKey) && !event.altKey && (event.key === "," || event.code === "Comma")) {
+    } else if (desktop && (event.ctrlKey || event.metaKey) && !event.altKey && (event.key === "," || event.code === "Comma")) {
       event.preventDefault();
       settings();
     } else if (chord(event, "o")) {
@@ -278,7 +284,7 @@
     } else if (plain(event, "?")) {
       event.preventDefault();
       app.help = true;
-    } else if (plain(event, "q") && !m.settings) {
+    } else if (desktop && plain(event, "q") && !m.settings) {
       event.preventDefault();
       void quit();
     } else if (chord(event, "r") || event.key === "F5") {
@@ -310,7 +316,7 @@
     <!-- The three workspaces share one place; the hidden ones keep their size and their place,
          out of sight and out of reach. -->
     <div class="workspaces">
-      <main class="workspace" aria-label="Chat" hidden={app.mode !== "chat"} inert={app.mode !== "chat"} style:opacity={app.mode === "chat" ? null : "0"}><ChatMode /></main>
+      {#if desktop}<main class="workspace" aria-label="Chat" hidden={app.mode !== "chat"} inert={app.mode !== "chat"} style:opacity={app.mode === "chat" ? null : "0"}><desktop.ChatMode /></main>{/if}
       <main class="workspace" aria-label="Verify" hidden={app.mode !== "verify"} inert={app.mode !== "verify"} style:opacity={app.mode === "verify" ? null : "0"}><Monitor /></main>
       <main class="workspace" aria-label="Review" hidden={app.mode !== "review"} inert={app.mode !== "review"} style:opacity={app.mode === "review" ? null : "0"}><ReviewMode /></main>
     </div>
@@ -338,24 +344,29 @@
   </Dialog.Portal>
 </Dialog.Root>
 
+{#if desktop}
 <!-- Settings opens over the screen; closing it leaves the screen beneath as it was. The bar
      stays above it, so its Settings button closes it again. -->
 <Dialog.Root bind:open={m.settings}>
   <Dialog.Portal>
     <Dialog.Overlay class="overlay" />
     <Dialog.Content class="dialog settings-dialog" aria-labelledby="settings-title" onInteractOutside={keepToggle}>
-      <Settings active={m.settings} onclose={() => (m.settings = false)} />
+      <desktop.Settings active={m.settings} onclose={() => (m.settings = false)} />
     </Dialog.Content>
   </Dialog.Portal>
 </Dialog.Root>
+{/if}
+{#if app.local}<LocalTools tools={app.local} />{/if}
 <Palette bind:open={app.palette} />
 <Help bind:open={app.help} sections={keys.sections} marks={keys.marks} />
-<ReleaseDialog {release} />
-<LeaveDialog
+{#if desktop}
+<desktop.ReleaseDialog {release} />
+<desktop.LeaveDialog
   held={leaving.held}
   onstay={() => leaving.stay()}
   onleave={() => void leaving.close()}
 />
+{/if}
 
 <style>
   /* Nothing the screen shows widens the window's layout: the workspace above, the bar below. */

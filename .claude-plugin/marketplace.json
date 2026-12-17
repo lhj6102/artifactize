@@ -9,7 +9,7 @@
     {
       "name": "artifactize",
       "source": "./agent-plugin",
-      "description": "Hey Arti, artifactize's Forward Deployed Engineer, and focus-then-sweep, how to iterate with verify while fixing RED evals, as skills, and the artifactize MCP server for inspecting and verifying the project. Needs the artifactize program on PATH.",
+      "description": "Ask Hey Arti to shape and verify your project. Follow Runs and answer reviews in your browser. Includes focus-then-sweep and the artifactize MCP server. Downloads a checked runtime on first use if needed.",
       "category": "development"
     }
   ]

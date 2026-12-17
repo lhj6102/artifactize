@@ -1,5 +1,7 @@
 # Desktop App
 
+If you only need Verify and Review, you can [open them in your browser](../agent-plugin/plugin.md#browser) without installing the app. The desktop app adds Chat, desktop windows and the review overlay.
+
 The desktop app (`artifactize-desktop`) uses the same Verify and Review state as `artifactize` and its MCP server. Runs, review changes, and worktrees update without a reload. The bottom bar stays in place: the brand opens the command palette, **Chat**, **Verify**, and **Review** switch workspaces, and **Settings** opens settings. Switching modes preserves each workspace's selection, scroll position, open panes, and text. The number beside **Review** shows how many Human reviews are pending, regardless of the current filter. The number beside **Chat** shows how many sessions need you: a turn that waits for your answer to a permission or a question, or a turn that ended since you last opened its session. The session you have open in Chat is not counted. A mode you leave keeps up with changes, so Chat shows a turn that ended while you were in Review as soon as you return.
 
 ## Opening the app {#open-the-app}

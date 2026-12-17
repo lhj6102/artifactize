@@ -198,9 +198,9 @@ branch: string } |
 	sse: boolean,
 } | null, Failure>(__TAURI_INVOKE("chat_mcp_capabilities", { agent, refresh })),
 	/**  Navigate, read the state and return what to show. */
-	browse: (navigate: Navigate) => typedError<BrowseView, Failure>(__TAURI_INVOKE("browse", { navigate })),
+	browse: (navigate: Navigate) => typedError<BrowseView<RunOrigin>, Failure>(__TAURI_INVOKE("browse", { navigate })),
 	/**  Redraw ages and running times from the shown snapshot, without reading the state. */
-	redraw: () => __TAURI_INVOKE<BrowseView>("redraw"),
+	redraw: () => __TAURI_INVOKE<BrowseView<RunOrigin>>("redraw"),
 	/**  Completion candidates for the pane search's last term. */
 	paneComplete: (query: string) => __TAURI_INVOKE<Completion>("pane_complete", { query }),
 	/**
@@ -542,7 +542,6 @@ export type Acted_Serialize = {
 	view: HumanView | null,
 };
 
-/**  The last shown claimed review changed; open viewers read their context again. */
 export type ActiveReviewChanged = {
 	request: string | null,
 };
@@ -642,7 +641,7 @@ export type BranchView = {
 	historical: boolean,
 };
 
-export type BrowseView = {
+export type BrowseView<O> = {
 	query: QueryView,
 	/**  The branches the search keeps, in its order. */
 	branches: BranchView[],
@@ -651,7 +650,7 @@ export type BrowseView = {
 	/**  The branch of the folder the app was started for. */
 	launch: BranchKey | null,
 	/**  The Run shown in the Main area: none, read, or no longer there to read. */
-	run: ShownRun,
+	run: ShownRun<O>,
 	/**  What went wrong: a failed read, Run records that cannot be read. */
 	notice: string | null,
 	/**  False until the first snapshot was read. */
@@ -1498,7 +1497,6 @@ export type Count = {
 	count: number,
 };
 
-/**  The shown Current of `branch` changed: a scan published a step, or ended. */
 export type CurrentChanged = {
 	branch: BranchKey,
 };
@@ -1683,7 +1681,7 @@ export type Failure =
 { kind: "account"; message: string } | 
 /**  Reading or saving a machine-wide setting failed, with the CLI's own message. */
 { kind: "setting"; message: string } | { kind: "noModel"; message: string } | 
-/**  An active Chat turn must settle before the session can move. */
+/**  An active operation must settle before this action. */
 { kind: "busy"; message: string };
 
 export type Field = {
@@ -1739,15 +1737,10 @@ export type GraphNode = {
 	parts: string[],
 };
 
-/**
- *  A draft changed in this app, including in another window or through the viewer bridge.
- *  Treat this as invalidation: re-read instead of applying possibly out-of-order snapshots.
- */
 export type HumanDraftChanged = {
 	id: string,
 };
 
-/**  The Tool logs that changed, each whole. */
 export type HumanToolLog = {
 	logs: KeyedLog[],
 };
@@ -1957,12 +1950,14 @@ export type Notice_Deserialize = {
 	text: string,
 	error: boolean,
 	viewer: ViewerLaunch | null,
+	graph: BranchKey | null,
 };
 
 export type Notice_Serialize = {
 	text: string,
 	error: boolean,
 	viewer?: ViewerLaunch | null,
+	graph?: BranchKey | null,
 };
 
 export type OpenAgentChat = { kind: "opened"; data: string } | { kind: "trustRequired"; data: ChatTrustRequirement };
@@ -2225,13 +2220,13 @@ export type RunOutcome = {
  *  comment are its Detail's. Its rows come one at a time, as a Detail asks for them ([`row`]):
  *  a Run can hold tens of thousands.
  */
-export type RunPanel = {
+export type RunPanel<O> = {
 	id: string,
 	/**  The Run's timeline branch, including a historical branch pinned by its reference. */
 	branch: BranchKey | null,
-	/**  The branch for Open in Chat, even when it is no longer checked out. */
+	/**  The recorded branch, even when it is no longer checked out. */
 	chatBranch: BranchKey,
-	origin: RunOrigin | null,
+	origin: O | null,
 	/**  The Run comment's first line. The full comment belongs in Detail. */
 	headline: string | null,
 	/**  The Run's own row, whose Detail its headline opens. */
@@ -2389,13 +2384,13 @@ export type Share =
 "full";
 
 /**  The Run the Main area shows. */
-export type ShownRun = 
+export type ShownRun<O> = 
 /**  No Run is shown. */
 { kind: "none" } | 
 /**  The shown Run, read. */
 {
 	kind: "read",
-} & RunPanel | 
+} & RunPanel<O> | 
 /**  The shown Run no longer exists or cannot be read. */
 { kind: "missing" };
 

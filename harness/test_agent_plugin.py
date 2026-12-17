@@ -13,7 +13,6 @@ plugin = runpy.run_path(str(Path(__file__).with_name("agent_plugin.py")))
 WATCHDOG = 10
 
 
-@unittest.skipUnless(os.name == "posix", "The disposable host check supports Unix hosts only.")
 class HostOwnership(unittest.TestCase):
     def test_host_status_and_output_reach_the_caller(self):
         with tempfile.TemporaryDirectory() as directory:
