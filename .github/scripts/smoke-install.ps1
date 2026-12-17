@@ -28,6 +28,22 @@ try {
         try { Invoke-WebRequest -UseBasicParsing "$base/install.ps1" | Out-Null; break }
         catch { if ($i -ge 50) { throw }; Start-Sleep -Milliseconds 200 }
     }
+    # Exercise the second zip independently of the full installer's PATH and desktop.
+    $runtime = "artifactize-runtime-v$Version-x86_64-pc-windows-msvc"
+    $zip = Join-Path $release "$runtime.zip"
+    $sum = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ((Get-Content -LiteralPath "$zip.sha256") -cne "$sum  $runtime.zip") { throw 'bad runtime checksum' }
+    Expand-Archive -LiteralPath $zip -DestinationPath $root
+    $bin = Join-Path $root $runtime
+    $executables = @(Get-ChildItem -LiteralPath $bin -Filter '*.exe' -Recurse)
+    if ($executables.Count -ne 2) { throw "unexpected runtime executables: $executables" }
+    foreach ($command in @('artifactize', 'artifactize-tools')) {
+        $out = & (Join-Path $bin "$command.exe") --version
+        if ($LASTEXITCODE -ne 0 -or $out -ne "$command $Version") { throw "runtime $command --version printed: $out" }
+    }
+    & (Join-Path $bin 'artifactize.exe') --state-dir (Join-Path $root 'runtime-state') doctor
+    if ($LASTEXITCODE -ne 0) { throw 'runtime doctor failed' }
+
     $env:ARTIFACTIZE_DOWNLOAD_URL = $base
     $env:ARTIFACTIZE_VERSION = $Version
     $env:ARTIFACTIZE_INSTALL_DIR = Join-Path $root 'installed'

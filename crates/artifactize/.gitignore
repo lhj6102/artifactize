@@ -1,0 +1,2 @@
+# Staged only while Cargo packages the CLI for crates.io.
+/web-dist/

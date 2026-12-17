@@ -51,14 +51,16 @@
      * Review, that Artifact's viewer tool runs while the tools can (D-REV-13). */
     opener?: ((name: string) => (() => void) | null) | null;
   } = $props();
-  const opens = $derived(
-    opener ??
-      ((name: string) => {
-        const index = review.viewerOf(name);
-        return index === null ? null : () => void review.run(index);
-      }),
-  );
   const app = getAppState();
+  // D-REV-13: Detail's graph opener is independent of a claim. In Review, return no
+  // link at all (not even a focus stop) while the corresponding viewer cannot run.
+  function openViewer(name: string) {
+    if (!review.toolsEnabled) return null;
+    const index = review.view?.tools.findIndex((tool) => tool.kind === "viewer" && tool.artifact === name
+      && (!app.local || tool.error === null)) ?? -1;
+    return index < 0 ? null : () => app.runTool(review, index);
+  }
+  const opens = $derived(opener ?? openViewer);
   const { sections } = app;
   const h = new HumanDetailState();
   setHumanDetailState(h);

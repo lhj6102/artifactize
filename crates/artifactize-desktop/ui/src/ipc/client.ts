@@ -1,10 +1,15 @@
 // The frontend's only door to the backend: typed commands that throw a typed failure, and
 // event subscriptions that always clean up.
-import type { BranchKey, ChatAttention, Failure, KeyedLog, SchedulesChanged } from "./bindings";
+import type { BranchKey, ChatAttention, Failure, KeyedLog, RunOrigin, SchedulesChanged } from "./bindings";
 import { commands as bindings, events } from "./bindings";
 import { getActivity, observeCommands } from "./activity.svelte";
 
 export * from "./bindings";
+
+// Both hosts render the same snapshots. Desktop origins may additionally name a Chat session.
+export type BrowseView = import("./bindings").BrowseView<RunOrigin>;
+export type ShownRun = import("./bindings").ShownRun<RunOrigin>;
+export type RunPanel = import("./bindings").RunPanel<RunOrigin>;
 
 export const commands = bindings;
 export type Commands = typeof commands;

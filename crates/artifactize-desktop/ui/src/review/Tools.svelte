@@ -7,10 +7,12 @@
   import type { Attachment } from "svelte/attachments";
   import type { ToolView } from "../ipc/client";
   import type { Review } from "./review.svelte";
+  import { getAppState } from "../shell/app.svelte";
   import Icon from "../shell/Icon.svelte";
 
   let { review }: { review: Review } = $props();
 
+  const app = getAppState();
   const tools = $derived(review.view?.tools ?? []);
   /** Tools by Artifact, the reviewed eval's Artifact first, then by name. */
   const groups = $derived.by(() => {
@@ -20,10 +22,9 @@
     );
     return names.map((artifact) => ({ artifact, tools: tools.filter((tool) => tool.artifact === artifact) }));
   });
-  const usable = $derived(review.owned && !review.busy && !review.settled);
 
   function run(tool: ToolView) {
-    void review.run(tools.indexOf(tool));
+    app.runTool(review, tools.indexOf(tool));
   }
 
   /** A review opened with Tools focused gives them the keyboard once, as they appear; Tab
@@ -50,7 +51,7 @@
           {#each group.tools as tool (tool.name)}
             {@const claimant = review.view?.claim && !review.owned ? review.view.claim.reviewer : null}
             {@const hint = review.owned || review.settled ? tool.description : claimant ? `Taken by ${claimant}` : "Claim to run the tools"}
-            <button class="button small" title={hint} disabled={!usable} onclick={() => run(tool)}><Icon name="play" />{tool.operation}</button>
+            <button class="button small" title={hint} disabled={!review.toolsEnabled} onclick={() => run(tool)}><Icon name="play" />{tool.operation}</button>
           {/each}
         </div>
       </div>

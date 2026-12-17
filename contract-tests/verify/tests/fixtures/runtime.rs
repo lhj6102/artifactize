@@ -25,7 +25,10 @@ fn main() -> ExitCode {
     let action = env::args().nth(1).expect("fixture action");
     match action.as_str() {
         "pass" | "announce" | "gate" | "gate-cli" | "gate-mcp" | "gate-library" | "gate-first"
-        | "gate-first-red" | "gate-count" => {
+        | "gate-first-red" | "gate-count" | "gate-output" => {
+            if action == "gate-output" {
+                println!("review output before release");
+            }
             if action.starts_with("gate") {
                 let marker = action
                     .strip_prefix("gate")

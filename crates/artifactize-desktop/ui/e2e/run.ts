@@ -76,7 +76,7 @@ async function suite(ids: string[]): Promise<void> {
   const scenarios = selectedScenarios(ids);
   if (scenarios.some(({ id }) => id === "viewer-builtins-plugin")) {
     // WebDriver checks the outer sandbox in the app; a DOM test checks Point inside it.
-    const command = packageCommand(["-C", suitePath(".."), "test", "src/viewers/HtmlExample.test.ts"]);
+    const command = packageCommand(["-C", suitePath(".."), "exec", "vitest", "run", "src/viewers/HtmlExample.test.ts"]);
     if (await child(command.program, command.args, process.env) !== 0) throw new Error("the HTML viewer example test failed");
   }
   const groups = batches(scenarios, appsAtOnce);

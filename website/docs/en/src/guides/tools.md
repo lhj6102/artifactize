@@ -21,7 +21,7 @@ tool docs = {
   agent cli_help = builtin(op = "help", args = ["cargo", "build"])  // runs `cargo build --help`
 
   human open = builtin(op = "open", args = ["@{path self/notes.md}"])  // kind = "launch" (default app)
-  human viewer = builtin(op = "graph", kind = "launch", args = [])     // opens Current in desktop app
+  human viewer = builtin(op = "graph", kind = "launch", args = [])     // opens the project graph
   human notes = builtin(op = "read", args = ["notes.md"])              // kind = "output" (prints to Tool log)
 }
 ```
@@ -35,7 +35,7 @@ tool docs = {
 | `view_image` | `{path}` | — | — | Returns an embedded PNG, JPEG, or WebP image to the model. |
 | `section` | `{heading}` (when `args = [file]`) | `[file]` or `[file, heading]` (no model input when both are fixed) | `[file, heading]` | Prints one Markdown section from its heading to the next heading of same/higher level. |
 | `help` | — | `[program, subcommand...]` | `[program, subcommand...]` | Runs `program subcommand... --help` and returns cleaned UTF-8 output. |
-| `graph` | — | `[]` | `[]` (`launch`) | Agent: prints the current project's entity tree, criteria, and relations; Human: opens the project's Current view in `artifactize-desktop`. |
+| `graph` | — | `[]` | `[]` (`launch`) | Agent: prints the current project's entity tree, criteria, and relations; Human: shows the project's graph in the browser or opens Current in `artifactize-desktop`. |
 | `declarations` | — | `[]` | — | Prints the Artifacts, eval criteria, and relations declared inside an Artifact’s `.artifactize/` target. The `artifactize` toolset includes this tool. |
 | `open` | — | — | `[file, folder, or http(s) URL]` (`launch`) | Opens the target in the OS default application. |
 

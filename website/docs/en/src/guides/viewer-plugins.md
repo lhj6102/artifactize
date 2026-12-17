@@ -15,7 +15,7 @@ Two composed tools with one qualified name must be identical. Toolsets aren't pa
 
 ## Built-in plugins {#built-in-plugins}
 
-You don't have to install the built-ins. In the desktop app, run a viewer tool from the Artifact's **Tools** list or from a Human review that includes the Artifact. This opens a separate **Artifact Viewer** window in the app. Run the same viewer tool again for the same Artifact to bring that window to the front. Custom `launch` and `output` tools still launch their program or print to the **Tool log**.
+The built-ins need no installation. In [browser Review](../agent-plugin/plugin.md#browser), choose a viewer under **Tools** to open it in your browser. In the desktop app, the same tool opens a separate **Artifact Viewer** window from the review or the Artifact’s **Tools** list. Run the same viewer tool again for the same Artifact to bring that window to the front. Custom `launch` and `output` tools still launch their program or print to the **Tool log**.
 
 | Toolset | Agent Tools | Human Tool |
 |---|---|---|
@@ -58,11 +58,11 @@ tool html = {
 }
 ```
 
-`namespace` is the name of the toolset its `.artf` files declare, and every tool of it is `NAMESPACE.TOOL` (`html.view`). `title` is the plugin name shown in the viewer window. The package's `.artf` files are [`.artf` code](../reference/declarations.md#toolsets) like a project's: a `tool` named after the namespace, and any macros; commands and tool paths are resolved as tools of the composing Artifact, not of the plugin package. Omit `[viewer]` if you don't supply a viewer Human Tool. Otherwise, declare at least one `human NAME = viewer(…)` and point `viewer.entry` at a self-contained HTML file inside the package. The desktop app hosts that entry; it doesn't run a web server or open your browser for it.
+`namespace` is the name of the toolset its `.artf` files declare, and every tool of it is `NAMESPACE.TOOL` (`html.view`). `title` is the plugin name shown in the viewer window. The package's `.artf` files are [`.artf` code](../reference/declarations.md#toolsets) like a project's: a `tool` named after the namespace, and any macros; commands and tool paths are resolved as tools of the composing Artifact, not of the plugin package. Omit `[viewer]` if you don't supply a viewer Human Tool. Otherwise, declare at least one `human NAME = viewer(…)` and point `viewer.entry` at a self-contained HTML file inside the package. Artifactize hosts that entry in the browser or the desktop app. You don’t need to serve the file yourself.
 
 ## Viewer bridge {#viewer-bridge}
 
-The plugin page is sandboxed. It can reach only the `artifactize-viewer/v1` bridge, not the desktop app's commands. Ask for `context` when your page starts. The viewer's strip shows **Loading {plugin title}…** until it receives the first bridge request. If the page finishes loading without sending one, the strip says the plugin did not connect until a request arrives.
+The plugin page is sandboxed. It can reach only the `artifactize-viewer/v1` bridge, not other Artifactize commands. Ask for `context` when your page starts. The viewer's strip shows **Loading {plugin title}…** until it receives the first bridge request. If the page finishes loading without sending one, the strip says the plugin did not connect until a request arrives.
 
 Send calls to the host with `parent.postMessage`:
 

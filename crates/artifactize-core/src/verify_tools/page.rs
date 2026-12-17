@@ -164,6 +164,7 @@ impl Query {
         };
         let end = text.floor_char_boundary(offset.saturating_add(PAGE_BYTES));
         Ok(Page {
+            links: None,
             encoding: Encoding::Json,
             entries: [Entry {
                 offset,
@@ -180,6 +181,8 @@ impl Query {
 
 #[derive(Serialize)]
 pub struct Page {
+    #[serde(flatten)]
+    pub(super) links: Option<runs::links::Links>,
     encoding: Encoding,
     entries: [Entry; PAGE_ENTRIES],
     next_cursor: Option<Cursor>,

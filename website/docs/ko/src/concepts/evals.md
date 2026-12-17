@@ -20,7 +20,7 @@ eval tests : runtime(command = "cargo", args = ["test", "--locked"], timeout_ms 
 
 - 지정한 실행 기준 폴더([대상 종류](artifacts.md#target-kinds-path-and-select))에서 `command`를 직접 실행합니다. 셸 명령 문자열을 해석하는 대신 `args`의 각 항목을 개별 인자로 넘깁니다(Windows에서는 `.cmd`/`.bat` 배치 스크립트도 지원). 표준 입력(`stdin`)은 비워 둡니다. 호출한 프로세스의 환경 변수를 명령에 넘기되 기존 `ARTIFACTIZE_*` 변수는 제외하고, `ARTIFACTIZE_WORKSPACE_DIR`, `ARTIFACTIZE_OUTPUT_DIR`, `ARTIFACTIZE_TMP_DIR`을 새로 넣어 전달합니다. `TMPDIR`/`TMP`/`TEMP`는 전용 임시 디렉터리를 가리킵니다.
 - `args`에 적은 `@{path name}`이나 `@{path name/하위경로}`는 해당 Artifact의 절대 경로(또는 Live URI)로 바뀝니다(`@{path self}`는 평가 대상 자신). 여기서 다른 Artifact를 가리키면 그 Artifact가 eval의 입력이 됩니다. 명령이 읽지만 `args`에 적지 않는 Artifact는 `deps`에 나열합니다. runtime eval에는 `instruction`이 없습니다. 판정은 종료 코드가 정하므로, 설명은 `//` 주석으로 남깁니다.
-- Artifactize는 실행 중에 수집한 `stdout`과 `stderr`를 실행 시도의 로그에 저장합니다. 저장된 출력은 `artifactize request logs REQUEST_ID`나 데스크톱 앱 Detail 패널에서 볼 수 있고, `RED` 결과에는 마지막 출력이 issue로 남습니다. [실행 후 입력을 다시 확인할 때](reuse.md#the-reuse-key) fingerprint나 Live 스냅샷의 변경을 감지하면 판정 대신 `ERROR`(`INPUT_CHANGED`)를 기록합니다.
+- Artifactize는 실행 중에 수집한 `stdout`과 `stderr`를 실행 시도의 로그에 저장합니다. 저장된 출력은 `artifactize request logs REQUEST_ID`나 Verify의 **Detail** 패널에서 볼 수 있고, `RED` 결과에는 마지막 출력이 issue로 남습니다. [실행 후 입력을 다시 확인할 때](reuse.md#the-reuse-key) fingerprint나 Live 스냅샷의 변경을 감지하면 판정 대신 `ERROR`(`INPUT_CHANGED`)를 기록합니다.
 
 ## Agent eval {#agent-evals}
 
@@ -58,4 +58,4 @@ eval approved : human = {
 }
 ```
 
-Human eval에서는 리뷰어가 대기 중인 요청을 맡고 [Human 도구](../guides/tools.md#human-tools)로 대상을 확인한 뒤 `GREEN`으로 답하거나, 고쳐야 할 것마다 issue를 하나씩 적어 `RED`로 답합니다(`artifactize request` 명령, `artifactize review`, 또는 데스크톱 앱 사용). 승인은 고칠 것이 없다는 뜻이므로 `GREEN`에는 issue를 적을 수 없습니다. 승인을 요청하는 시점, 여러 Run이 기존 승인 요청의 결과를 공유하는 방식, 승인 결과를 재사용하는 조건은 [승인과 Run의 종료](runs.md#sign-offs-and-the-end-of-a-run)를 참고하세요.
+Human eval에서는 리뷰어가 대기 중인 요청을 맡고 [Human 도구](../guides/tools.md#human-tools)로 대상을 확인한 뒤 `GREEN`으로 답하거나, 고쳐야 할 것마다 issue를 하나씩 적어 `RED`로 답합니다([브라우저](../agent-plugin/plugin.md#browser), 데스크톱 앱 또는 `artifactize request` 명령 사용). 승인은 고칠 것이 없다는 뜻이므로 `GREEN`에는 issue를 적을 수 없습니다. 승인을 요청하는 시점, 여러 Run이 기존 승인 요청의 결과를 공유하는 방식, 승인 결과를 재사용하는 조건은 [승인과 Run의 종료](runs.md#sign-offs-and-the-end-of-a-run)를 참고하세요.

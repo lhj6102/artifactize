@@ -3,8 +3,8 @@
   "mcpServers": {
     "artifactize": {
       "type": "stdio",
-      "command": "artifactize",
-      "args": ["mcp"]
+      "command": "git",
+      "args": ["-c", "alias.artifactize=!sh \"$PLUGIN_ROOT/skills/hey-arti/scripts/artifactize.sh\"", "artifactize", "mcp"]
     }
   }
 }

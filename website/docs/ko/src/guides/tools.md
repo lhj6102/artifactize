@@ -21,7 +21,7 @@ tool docs = {
   agent cli_help = builtin(op = "help", args = ["cargo", "build"])  // `cargo build --help` 실행
 
   human open = builtin(op = "open", args = ["@{path self/notes.md}"])  // kind = "launch" (기본 앱 실행)
-  human viewer = builtin(op = "graph", kind = "launch", args = [])     // 데스크톱 앱에서 Current 열기
+  human viewer = builtin(op = "graph", kind = "launch", args = [])     // 프로젝트 그래프 열기
   human notes = builtin(op = "read", args = ["notes.md"])              // kind = "output" (Tool log에 출력)
 }
 ```
@@ -35,7 +35,7 @@ tool docs = {
 | `view_image` | `{path}` | — | — | PNG, JPEG, WebP 이미지를 모델에 전달합니다. |
 | `section` | `{heading}` (`args = [file]`일 때) | `[file]` 또는 `[file, heading]` (둘 다 고정이면 모델 입력 없음) | `[file, heading]` | 지정한 Markdown 제목부터 같은 단계나 상위 단계의 제목이 다시 나오기 전까지 한 섹션을 출력합니다. |
 | `help` | — | `[program, subcommand...]` | `[program, subcommand...]` | `program subcommand... --help`를 실행하고 출력을 정리해 UTF-8 텍스트로 반환합니다. |
-| `graph` | — | `[]` | `[]` (`launch`) | Agent: 현재 프로젝트의 Artifact/eval 트리와 기준·관계를 출력합니다. Human: `artifactize-desktop`에서 프로젝트의 Current 화면을 엽니다. |
+| `graph` | — | `[]` | `[]` (`launch`) | Agent: 현재 프로젝트의 Artifact/eval 트리와 기준·관계를 출력합니다. Human: 브라우저에서 프로젝트 그래프를 열거나 `artifactize-desktop`에서 Current 화면을 엽니다. |
 | `declarations` | — | `[]` | — | Artifact가 대상으로 삼은 `.artifactize/` 경로에 선언된 Artifact, eval 기준, 관계를 출력합니다. `artifactize` toolset에 포함된 도구입니다. |
 | `open` | — | — | `[파일, 폴더, 또는 http(s) URL]` (`launch`) | OS 기본 프로그램으로 대상을 엽니다. |
 

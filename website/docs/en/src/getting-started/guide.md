@@ -1,6 +1,6 @@
 # First Project in 5 Minutes
 
-This tour walks through creating a minimal project, running `artifactize verify`, and seeing how Artifactize reuses results when only part of a project changes. No AI account or API key is required.
+This tour walks through creating a minimal project, running `artifactize verify`, and seeing how Artifactize reuses results when only part of a project changes. Use a shell with `grep` and [install the CLI](install.md#1-install-the-app-or-cli) for this tour. No AI account or API key is required.
 
 ## 1. Create two Artifacts and a check
 

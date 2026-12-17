@@ -680,12 +680,21 @@ async fn watch_shared_run_reference_from_cli_mcp_and_library_at_the_same_time() 
         "LIB-ONE-RESULT / CLI-JSON: inspection returns the same Run JSON after settlement"
     );
     assert_eq!(
-        serde_json::to_value(query::run_output(&result, OffsetDateTime::UNIX_EPOCH)).unwrap(),
+        serde_json::to_value(
+            runs::links::audit(&context, &result, OffsetDateTime::UNIX_EPOCH).await
+        )
+        .unwrap(),
         cli,
         "LIB-ONE-RESULT: same library Run representation consumed by the surfaces"
     );
     first.close().await;
     second.close().await;
+}
+
+async fn stop_browser(project: &Project) {
+    artifactize_core::web::shutdown(&project.state, project.executable())
+        .await
+        .expect("stop the fixture's own browser server");
 }
 
 #[tokio::test]
@@ -791,6 +800,15 @@ async fn independent_cli_mcp_and_library_writers_share_one_verify_engine() {
     );
     let permitted: std::collections::BTreeSet<_> =
         engine_owners.iter().copied().chain([host.pid]).collect();
+    // Close only the independent browser service before counting Verify workers. The
+    // three gated Runs must still be owned by one engine after the browser is gone.
+    stop_browser(&project).await;
+    until(|| async {
+        platform::fixture_processes(fixture_tag)
+            .is_subset(&permitted)
+            .then_some(())
+    })
+    .await;
     let live_processes = platform::fixture_processes(fixture_tag);
     assert!(
         live_processes.contains(&host.pid),
@@ -821,6 +839,7 @@ async fn independent_cli_mcp_and_library_writers_share_one_verify_engine() {
             "LIB-ONE-RESULT: CLI reads the same settled result"
         );
     }
+    stop_browser(&project).await;
     until(|| async {
         platform::fixture_processes(fixture_tag)
             .is_empty()
@@ -947,6 +966,7 @@ async fn concurrent_overlapping_verifies_deduplicate_shared_evals_without_lock_e
         1,
         "VE-STATE-SHARED: shared eval across {CONCURRENT} concurrent overlapping verifies must execute exactly once, saw {invocations:?}"
     );
+    stop_browser(&project).await;
     until(|| async {
         platform::fixture_processes(fixture_tag)
             .is_empty()
@@ -1357,13 +1377,16 @@ async fn cancellation_of_a_live_run_agrees_across_cli_mcp_and_library() {
                 host.close().await;
                 ack
             }
-            Surface::Library => {
-                serde_json::to_value(runs::cancel(&context, &id).await.unwrap()).unwrap()
-            }
+            Surface::Library => serde_json::to_value(runs::links::Linked {
+                value: runs::cancel(&context, &id).await.unwrap(),
+                links: runs::links::Links::current(&context, &id).await,
+            })
+            .unwrap(),
         };
         assert_eq!(
             ack,
-            json!({"run":id,"state":"cancelling","cancellation_requested":true}),
+            json!({"run":id,"state":"cancelling","cancellation_requested":true,
+                "verify_url":started["verify_url"],"review_urls":{}}),
             "LIB-ONE-RESULT: {surface:?} acknowledges the same cancellation of its live target"
         );
         assert_eq!(

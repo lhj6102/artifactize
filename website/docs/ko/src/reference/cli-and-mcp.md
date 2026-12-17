@@ -54,6 +54,10 @@ Verify와 Review에는 `artifactize`를, Chat에는 [`artifactize-chat`](#chat-c
 | `monitor [PATH \| --repo PATH \| --all]` | `--json` | 데스크톱 앱의 **Verify**를 엽니다. `PATH`나 `--repo PATH`를 지정하면 처음에 해당 브랜치나 프로젝트 폴더를 선택합니다. 기본값인 `--all`은 아무 항목도 선택하지 않습니다. `--json`을 쓰면 앱을 열지 않고 현재 목록을 출력합니다. `branches`에는 브랜치별 Run 목록, `selected`에는 선택한 항목(없으면 `null`), `unreadable`에는 읽지 못한 항목이 담깁니다. | `0` |
 | `review [REQUEST_ID]` | `--repo PATH` \| `--all`, `--reviewer NAME` | **Review**에서 대기 중인 가장 최근 Human 리뷰를 엽니다. `REQUEST_ID`를 지정하면 필터에 해당하지 않아도 그 요청을 바로 엽니다. | `0` |
 
+`verify`와 `run` 결과에는 [브라우저에서 Verify와 Review를 여는 링크](../agent-plugin/plugin.md#browser)가 나옵니다. Artifactize를 실행한 컴퓨터에서 링크를 여세요. `verify_url`은 해당 Run의 Verify 링크입니다. `review_urls`에는 승인 대기 중인 요청(`WAITING_HUMAN` 또는 `DEFERRED`)의 ID별로 Review 링크가 나옵니다. 대기 중인 요청이 없으면 빈 객체입니다.
+
+JSON으로 출력하면 Run 접수 결과, 전체 기록, 취소 응답, 목록의 각 항목, 실시간 출력의 `update`와 `outcome`에서 두 필드를 확인할 수 있습니다. 일반 텍스트로 출력할 때 `--wait`나 `--watch` 없이 실행한 `verify`와 `run list`는 링크를 표준 오류로 출력합니다. 스크립트에서는 이전처럼 표준 출력에서 Run ID나 표를 읽으면 됩니다. 로컬 서버를 시작하지 못해도 Run 결과는 바뀌지 않습니다. 새 링크가 필요하면 `artifactize run show RUN_ID`를 실행하세요.
+
 `run show`와 `run_show`는 새 Run을 어디서 시작했는지 `origin`에 표시합니다. 값은 `{"kind":"cli"}` 또는 `{"kind":"mcp"}`입니다. Chat에서 MCP 플러그인으로 제출한 Run도 MCP에서 시작한 것으로 표시합니다.
 
 ## 팀 리뷰 저장소 인증과 공유 수준 {#remote-sharing}
@@ -161,6 +165,8 @@ Run을 제출할 때는 `verify`, 조회할 때는 `run_show`, 취소할 때는 
 호스트가 MCP Tasks 확장(2026-07-28)을 지원한다고 알리면 `verify`는 Task를 반환합니다. Run ID는 `_meta["dev.artifactize/run"]`에 들어 있습니다. Run이 끝나면 결과가 `GREEN`, `RED`, `YELLOW`, `INCOMPLETE`, `ERROR` 중 무엇이든 Task 상태는 `completed`가 됩니다. 완료 결과에는 `run`과 `outcome`이 담깁니다. Run을 직접 취소한 경우 `outcome`은 `CANCELLED`입니다. `failed`는 JSON-RPC 오류, `cancelled`는 Task 자체를 취소했다는 뜻입니다. Task를 취소해도 Run은 취소되지 않습니다.
 
 MCP에서는 Human 승인을 요청하지 않으며 Task도 `input_required` 상태가 되지 않습니다. `YELLOW`가 나오면 대기를 멈추고 사람이 Review에서 승인할 수 있도록 안내하세요. 완료된 `verify` Task의 `waiting_signoffs`에는 승인 요청 일부가 나옵니다. 아직 답하지 않은 승인 요청 전체는 `run_show`에 `summary: true`를 넘겨 확인하세요.
+
+대화에는 `verify_url`과 `review_urls`의 링크만 올리고 브라우저 연결 코드는 공유하지 마세요. 두 필드는 `verify`와 `run_cancel` 결과, `run_show`의 각 페이지, `run_list`의 각 항목에 나옵니다. Task를 받으면 처음에는 `_meta`에서, 나중에는 완료 결과에서 확인할 수 있습니다. 응답 하나에는 링크가 일부만 나올 수 있습니다. 대기 중인 요청의 Review 링크를 모두 보려면 `run_show`에 `summary: true`를 넘기세요. 전체 페이지를 이어 붙인 JSON에서 `review_urls`를 확인하세요.
 
 성공한 `verify`, `run_show`, `run_cancel` 결과에는 Run이 `artifactize:run/RUN_ID` 링크로 담기므로, 호스트는 결과를 파싱하지 않고도 Run을 보여 줄 수 있습니다. 같은 프로젝트의 어떤 호스트든 이 링크를 `resources/read`로 읽을 수 있으며, 기다리지 않고 바로 `run_show`의 전체 JSON을 돌려받습니다. 한 번의 응답에 담기지 않을 만큼 큰 Run은 `run_show`로 페이지를 나눠 읽으세요. 없는 Run이나 다른 URI는 invalid-params 오류가 됩니다.
 

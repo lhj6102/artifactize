@@ -172,8 +172,8 @@ Summary: executed 2 (runtime 1, agent 1, human 0), reused 1 (human 1)</code></pr
       <li data-locale="ko"><strong>세 가지 방식의 eval을 한 Artifact Graph에서 관리:</strong> 명령을 실행해 평가합니다. AI 에이전트에게는 읽기 권한만 주고 리뷰를 맡깁니다. 담당자의 승인을 받는 방법도 있습니다. 예를 들어 AI 에이전트에게 <code>api</code>와 <code>spec</code>이 일치하는지 확인해 달라고 요청할 수 있습니다. 자동으로 실행하는 eval이 모두 GREEN일 때만 담당자에게 승인을 요청합니다.</li>
       <li data-locale="en"><strong>Content fingerprints and the team review store:</strong> each check identifies its inputs with content fingerprints (<code>artifactsum</code>). Sign in with GitHub and <a href="/docs/guides/team-and-ci.html">create or join a team</a> to reuse matching results with teammates and CI, without running a server.</li>
       <li data-locale="ko"><strong>입력 내용으로 만든 fingerprint와 팀 리뷰 저장소:</strong> eval마다 입력 내용으로 fingerprint(<code>artifactsum</code>)를 만듭니다. GitHub로 로그인하고 <a href="/docs/ko/guides/team-and-ci.html">팀을 만들거나 가입</a>하면 팀원과 CI가 조건이 맞는 결과를 재사용할 수 있습니다. 별도 서버는 필요하지 않습니다.</li>
-      <li data-locale="en"><strong>Built for coding agents and people:</strong> the Claude Code and Codex plugin lets your coding agent shape declarations and run checks, while the desktop app lets people inspect Runs and sign off.</li>
-      <li data-locale="ko"><strong>코딩 에이전트와 사람을 위한 도구:</strong> 코딩 에이전트는 Claude Code·Codex 플러그인으로 Artifact를 선언하고 eval을 실행합니다. 담당자는 데스크톱 앱에서 Run을 확인하고 승인합니다.</li>
+      <li data-locale="en"><strong>Built for coding agents and people:</strong> your agent uses the Hey Arti skill to propose checks and run them. You follow links in the conversation to watch Runs and sign off in your browser.</li>
+      <li data-locale="ko"><strong>코딩 에이전트와 사람을 위한 도구:</strong> 코딩 에이전트는 Hey Arti 스킬로 평가 방법을 제안하고 eval을 실행합니다. 담당자는 대화에 나온 링크를 브라우저에서 열어 Run을 확인하고 판정을 제출합니다.</li>
     </ul>
   </section>
 
@@ -183,8 +183,10 @@ Summary: executed 2 (runtime 1, agent 1, human 0), reused 1 (human 1)</code></pr
       <p data-locale="ko" class="kicker">시작하기</p>
       <h2 data-locale="en" id="start-title">Try it in five minutes.</h2>
       <h2 data-locale="ko" id="start-title">5분 만에 써 보세요.</h2>
-      <p data-locale="en">Artifactize runs on Linux, macOS, and Windows and is open source under the Apache License 2.0. You can follow the 5-minute quick start without an AI account or API key.</p>
-      <p data-locale="ko">Artifactize는 Apache License 2.0으로 공개한 오픈 소스 프로젝트입니다. Linux, macOS, Windows를 지원합니다. 빠른 시작 안내대로 하면 5분 만에 써 볼 수 있습니다. AI 서비스 계정이나 API 키는 필요 없습니다.</p>
+      <p data-locale="en">Use Claude Code or Codex? <a href="/docs/getting-started/install.html#skill">Install just the Hey Arti skill</a> or <a href="/docs/agent-plugin/plugin.html#updates">add the plugin for MCP</a>. On first use, Arti sets up Artifactize without admin rights or a desktop download. Ask it to verify your project, then open <a href="/docs/agent-plugin/plugin.html#browser">Verify and Review in your browser</a>.</p>
+      <p data-locale="ko">Claude Code나 Codex를 쓴다면 <a href="/docs/ko/getting-started/install.html#skill">Hey Arti 스킬만 설치하세요</a>. MCP도 쓰려면 <a href="/docs/ko/agent-plugin/plugin.html#updates">대신 플러그인을 설치하세요</a>. 처음 사용할 때 Arti가 Artifactize를 설치합니다. 관리자 권한이나 데스크톱 앱은 필요 없습니다. Arti에게 프로젝트 검증을 맡긴 뒤 <a href="/docs/ko/agent-plugin/plugin.html#browser">브라우저에서 Verify와 Review를 여세요</a>.</p>
+      <p data-locale="en">Prefer the desktop app or CLI? Artifactize is open source under the Apache License 2.0 and runs on Linux, macOS, and Windows. The 5-minute CLI quick start needs no AI account or API key.</p>
+      <p data-locale="ko">데스크톱 앱이나 CLI로 시작해도 됩니다. Artifactize는 Apache License 2.0으로 공개한 오픈 소스 프로젝트입니다. Linux, macOS, Windows를 지원합니다. CLI로 따라 하는 5분 빠른 시작에는 AI 계정이나 API 키가 필요 없습니다.</p>
       <div class="install" data-install>
         <div class="downloads">
           <a class="btn btn-ghost download" data-os="macos" href="https://github.com/lhj6102/artifactize/releases/latest/download/Artifactize.dmg">

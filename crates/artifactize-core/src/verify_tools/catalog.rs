@@ -244,7 +244,7 @@ fn tool(
 /// page of JSON text: the schema bounds the page and the library owns the text.
 fn output(id: ToolId) -> Map<String, Value> {
     let string = json!({"type":"string"});
-    match id {
+    let mut schema = match id {
         ToolId::Read(_) => object!({
             "type":"object",
             "properties":{
@@ -306,7 +306,19 @@ fn output(id: ToolId) -> Map<String, Value> {
             "required":["action","namespace"],
             "additionalProperties":false
         }),
+    };
+    if matches!(id, ToolId::Verify(_) | ToolId::Read(ReadTool::Run)) {
+        let properties = schema
+            .get_mut("properties")
+            .expect("every result schema declares properties");
+        properties["verify_url"] =
+            json!({"type":"string", "description":"Open this Run in the local browser."});
+        properties["review_urls"] = json!({
+            "type":"object", "additionalProperties": {"type":"string"},
+            "description":"Review links by request ID. The paged Run document includes every waiting sign-off."
+        });
     }
+    schema
 }
 
 enum Effect {

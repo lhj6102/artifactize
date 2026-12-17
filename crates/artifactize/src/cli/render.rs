@@ -16,13 +16,28 @@ const INCOMPLETE_EXIT: u8 = 4;
 /// Distinct terminal outcome: all machine work passed, but real sign-offs remain.
 const YELLOW_EXIT: u8 = 5;
 
+pub(super) fn browser(
+    mut out: impl Write,
+    links: &artifactize_core::runs::links::Links,
+) -> Result<(), String> {
+    writeln!(out, "Verify: {}", links.verify_url).map_err(|e| e.to_string())?;
+    for (id, url) in &links.review_urls {
+        writeln!(out, "Review {id}: {url}").map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 pub(super) fn verify(
     view: &artifactize_core::store::RunView,
     json_output: bool,
     observed_at: time::OffsetDateTime,
+    links: Option<artifactize_core::runs::links::Links>,
 ) -> Result<(), String> {
     if json_output {
-        print_json(&artifactize_core::query::run_output(view, observed_at))?;
+        print_json(&artifactize_core::runs::links::Linked {
+            value: artifactize_core::query::run_output(view, observed_at),
+            links,
+        })?;
     } else {
         let (summary, saved) = artifactize_core::query::run_summary(view, observed_at);
         let stopped = stopped_backend_lines(view);
@@ -35,6 +50,9 @@ pub(super) fn verify(
             artifactize_core::platform::path_text(&view.run.state_dir)
         )
         .map_err(|e| e.to_string())?;
+        if let Some(links) = links {
+            browser(&mut stdout, &links)?;
+        }
         if let Some(comment) = &view.run.comment {
             writeln!(stdout, "Comment: {comment}").map_err(|e| e.to_string())?;
         }

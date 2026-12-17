@@ -31,14 +31,18 @@
 
 <main id="main" class="wrap privacy">
   <h1>Privacy policy</h1>
-  <p class="effective">Effective date: <time datetime="2026-12-08">2026-12-08</time></p>
+  <p class="effective">Effective date: <time datetime="2026-12-17">2026-12-17</time></p>
   <p>Artifactize is an open-source command-line tool, licensed under <a href="https://github.com/lhj6102/artifactize/blob/main/LICENSE">Apache-2.0</a> and published by Hyukjin LIM (<a href="https://github.com/lhj6102">lhj6102</a>). For privacy questions, <a href="https://github.com/lhj6102/artifactize/issues">contact the publisher through GitHub issues</a>. Do not post secrets in public issues.</p>
 
   <h2>No telemetry</h2>
   <p>Artifactize has no telemetry, analytics, or automatic crash reporting. Verification can run without a team account. The optional team review store receives sign-in and review data as described below; the tool also checks for a newer release and contacts the providers you configure for reviews.</p>
 
   <h2>Newer-release check</h2>
-  <p>The desktop app and <code>artifactize doctor</code> ask GitHub's public API (<code>api.github.com</code>) for the latest Artifactize release at most once a day, to tell you when a newer one is out and how to update it. The request carries no project or account data; GitHub receives your IP address and a user agent naming the Artifactize version, under <a href="https://docs.github.com/site-policy/privacy-policies/github-general-privacy-statement">GitHub's privacy statement</a>. The answer is kept as <code>release-check.json</code> in the state directory. Artifactize never downloads or installs an update itself. Microsoft Store installs make no such request, since the Store updates them, and setting <code>ARTIFACTIZE_NO_UPDATE_CHECK=1</code> turns the check off.</p>
+  <p>The desktop app and <code>artifactize doctor</code> ask GitHub's public API (<code>api.github.com</code>) for the latest Artifactize release at most once a day, to tell you when a newer one is out and how to update it. The request carries no project or account data; GitHub receives your IP address and a user agent naming the Artifactize version, under <a href="https://docs.github.com/site-policy/privacy-policies/github-general-privacy-statement">GitHub's privacy statement</a>. The answer is kept as <code>release-check.json</code> in the state directory. This check never downloads or installs an update. Microsoft Store installs make no such request, since the Store updates them, and setting <code>ARTIFACTIZE_NO_UPDATE_CHECK=1</code> turns the check off.</p>
+
+  <h2>Skill setup and browser access</h2>
+  <p>If the <a href="/docs/getting-started/install.html#skill">skill or plugin</a> needs a runtime, it downloads the release for your operating system and CPU and its checksum from GitHub and caches the runtime locally. GitHub receives the download requests and your IP address. No project files are needed for the download.</p>
+  <p>The <a href="/docs/agent-plugin/plugin.html#browser">Verify and Review links</a> in your agent conversation point to a server on your computer, not to artifactize.dev. The local server authenticates your browser with a one-time code from a private file on that computer. Enter it only on the local page, not in the conversation. Your browser stores a session cookie and a separate credential for that local origin in local storage, not the code. Pair again after the server restarts or your browser session ends. Human tools you choose to run from the page run on your computer.</p>
 
   <h2>Local data</h2>
   <p>Run history, review results, reuse caches, captured output and saved Agent conversations stay in your local state directory unless you choose to share them. The API keys you save in the desktop Settings, the custom providers you add with <code>artifactize provider</code> or the desktop Settings, and your team store session credential are stored locally too, readable by your account only. Artifactize keeps no sign-in of its own for an agent: each agent's command-line tool, such as Claude Code or the Codex CLI, keeps its own.</p>

@@ -4,6 +4,7 @@ artf desktop-backend-review-context : files = {
   path = "./"
   select = [
     "crates/artifactize-desktop/src", "crates/artifactize-desktop/Cargo.toml",
+    "crates/artifactize-core/src/surface.rs", "crates/artifactize-core/src/surface",
     "crates/artifactize-desktop/build.rs", "crates/artifactize-desktop/capabilities",
     "crates/artifactize-desktop/capabilities-e2e", "crates/artifactize-desktop/tauri.conf.json",
     "crates/artifactize-desktop/tauri.bundle.json", "crates/artifactize-core/tests/support/os/observation.rs",

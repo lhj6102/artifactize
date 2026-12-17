@@ -6,7 +6,7 @@ channels are independent, best-effort jobs. Archives and non-Store installers co
 with tools exposed through `artifactize tools`. The desktop app ships beside those
 commands, because it shows Runs that the `artifactize` command starts, so every
 install of the app carries that command too:
-in the Windows zip and the MSIX (its own Start entry beside the CLI's),
+in the full Windows zip and the MSIX (its own Start entry beside the CLI's),
 and as one universal macOS dmg for both Mac CPUs and the Linux AppImage and deb
 (`desktop-<target>` artifacts). The release also attaches the dmg as `Artifactize.dmg`
 and the deb as `Artifactize-amd64.deb`, the stable names the landing page's download
@@ -21,6 +21,13 @@ Actions warning annotation and a job-summary line, so a green skipped job cannot
 be mistaken for a publication. Successful publications write their outcome to the
 summary too (Store submission ID, or Homebrew formula and cask). These scripts never sign or
 submit a Windows zip.
+
+The standalone skill and plugin use the Linux and macOS command tarballs and a second
+Windows archive, `artifactize-runtime-v<version>-x86_64-pc-windows-msvc.zip`. All three
+contain just `artifactize` and `artifactize-tools` plus the license and README, with a
+separate `.sha256` file. Both Windows zips and both checksums travel in the same
+`binaries-x86_64-pc-windows-msvc` artifact and are attached together. The full
+`artifactize-v<version>-x86_64-pc-windows-msvc.zip` still feeds `install.ps1` and the MSIX.
 
 The Microsoft Store listing is published and is the Windows install; a stable
 release submits an update when the Store policy and credentials below allow it. `winget install 9PB6W4LL165D --source msstore`
@@ -178,7 +185,8 @@ smoke installs the app with `install.sh` and with a local-tap cask (`brew style`
 run from Homebrew's PATH) and opens each installed copy; an Intel runner then opens the
 same dmg. The Linux desktop job installs with `install.sh` from its AppImage
 and opens the app through the installed launcher. The informational Windows
-build parses all PowerShell scripts, installs with `install.ps1` and opens the app
+build verifies and extracts the command-only zip, runs both commands and `doctor`,
+installs the full zip with `install.ps1` and opens the app
 from its Start shortcut, then runs the MSIX seam.
 
 The MSIX seam takes the retained `.msix` (packed with SDK schema validation), checks that

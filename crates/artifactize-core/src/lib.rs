@@ -34,10 +34,12 @@ pub mod runtime;
 pub mod scope;
 mod secret;
 pub mod store;
+pub mod surface;
 pub mod task;
 pub mod tools;
 pub mod types;
 pub mod viewer;
+pub mod web;
 pub mod workspace;
 
 pub use store::state_dir;

@@ -14,18 +14,14 @@ mod definitions;
 mod detail;
 #[cfg(feature = "e2e")]
 mod e2e_input;
-mod failure;
-mod generation;
 mod graph;
 mod human;
-mod ids;
 mod launch;
 mod release;
 mod request;
 mod runtimes;
 mod schedule;
 mod settings;
-mod status;
 mod tools;
 mod transcript;
 mod watch;
@@ -33,7 +29,27 @@ mod watch;
 mod viewer;
 mod windows;
 
+use artifactize_core::surface::{self, failure, ids, status};
 pub use failure::Failure;
+
+/// The calling window comes from IPC, not the command payload.
+pub(crate) struct Caller(surface::human::Caller);
+impl<'a, R: tauri::Runtime> tauri::ipc::CommandArg<'a, R> for Caller {
+    fn from_command(
+        command: tauri::ipc::CommandItem<'a, R>,
+    ) -> Result<Self, tauri::ipc::InvokeError> {
+        Ok(Self(surface::human::Caller::new(
+            command.message.webview_ref().label(),
+        )))
+    }
+}
+
+impl specta::function::FunctionArg for Caller {
+    fn to_datatype(_: &mut specta::Types) -> Option<specta::datatype::DataType> {
+        None
+    }
+}
+
 pub use ids::{JobId, SignInId, TranscriptHandle};
 pub use launch::{Launch, Mode};
 
@@ -206,13 +222,13 @@ pub fn bindings<R: tauri::Runtime>() -> Builder<R> {
         .events(collect_events![
             watch::StateChanged,
             watch::RunFinished,
-            viewer::ActiveReviewChanged,
+            watch::ActiveReviewChanged,
             watch::SessionChanged,
             chat::ChatAttention,
             schedule::SchedulesChanged,
-            human::log::HumanToolLog,
-            human::draft::HumanDraftChanged,
-            graph::current::CurrentChanged
+            watch::HumanToolLog,
+            watch::HumanDraftChanged,
+            watch::CurrentChanged
         ])
         .constant("PRECEDENCE", graph::precedence())
         .constant(
@@ -234,29 +250,56 @@ pub fn export(path: &Path) -> Result<(), String> {
 /// The shared state behind every command, one per app.
 pub struct App {
     pub launch: Launch,
-    chat: chat::Chat,
+    chat: Arc<chat::Chat>,
+    surface: Arc<surface::App>,
     chat_worktrees: watch::ChatWorktrees,
     mentions: Arc<chat::mention::Mentions>,
-    browse: browse::Browse,
-    code: code::Saved,
-    human: human::Reviews,
-    currents: Arc<graph::current::Currents>,
-    sites: tools::Sites,
-    transcripts: transcript::Transcripts,
     settings: settings::Settings,
-    generation: generation::Generation,
-    viewers: viewer::Sessions,
     windows: windows::Windows,
     notices: chat::notice::Notices,
     schedules: schedule::Schedules,
 }
 
+impl std::ops::Deref for App {
+    type Target = surface::App;
+    fn deref(&self) -> &Self::Target {
+        &self.surface
+    }
+}
+
 impl App {
     pub fn new(launch: Launch) -> Self {
+        let chat = Arc::new(chat::Chat::new(&launch.state, launch.chat_state.as_deref()));
+        let lookup = chat.clone();
+        let surface = surface::App::desktop(
+            launch.state.clone(),
+            launch.reviewer.clone(),
+            launch.repo.clone(),
+            move |branch, listed_error| {
+                let chat = lookup.clone();
+                async move {
+                    let request = artifactize_chat_client::Request::Workspace {
+                        branch: crate::chat::chat_place(&branch),
+                    };
+                    // A checkout only Chat knows of: asked for once this app uses Chat.
+                    if !chat.in_use() {
+                        return Err(listed_error);
+                    }
+                    match chat.call(request).await {
+                        Ok(artifactize_chat_client::Reply::Workspace(Some(workspace))) => {
+                            Ok(workspace)
+                        }
+                        Ok(_) => Err(listed_error),
+                        Err(error) => Err(Failure::Read(format!(
+                            "Chat cannot be reached, so the checkouts only Chat knows are not shown: {error}"
+                        ))),
+                    }
+                }
+            },
+        );
         Self {
-            browse: browse::Browse::new(launch.repo.clone()),
-            code: code::Saved::default(),
-            chat: chat::Chat::new(&launch.state, launch.chat_state.as_deref()),
+            surface: Arc::new(surface),
+            chat,
             chat_worktrees: watch::ChatWorktrees::default(),
             schedules: schedule::Schedules::new(
                 &launch.state,
@@ -264,60 +307,10 @@ impl App {
             ),
             mentions: Arc::default(),
             launch,
-            human: human::Reviews::default(),
-            currents: Arc::default(),
-            sites: tools::Sites::default(),
-            transcripts: transcript::Transcripts::default(),
             settings: settings::Settings::default(),
-            generation: generation::Generation::default(),
-            viewers: viewer::Sessions::default(),
             windows: windows::Windows::default(),
             notices: chat::notice::Notices::default(),
         }
-    }
-
-    /// Current belongs to a live checkout, not to the presence of a Run in Browse.
-    async fn current_workspace(
-        &self,
-        branch: &browse::BranchKey,
-    ) -> Result<std::path::PathBuf, Failure> {
-        let place = branch.to_place();
-        let listed_error = match self.browse.branch(&place) {
-            Ok(listed) => match place.checked_workspace(listed.workspace).await {
-                Ok(workspace) => return Ok(workspace),
-                Err(error) => Failure::Missing(error),
-            },
-            Err(error) => error,
-        };
-        let request = artifactize_chat_client::Request::Workspace {
-            branch: crate::chat::chat_place(branch),
-        };
-        // A checkout only Chat knows of: asked for once this app uses Chat.
-        if !self.chat.in_use() {
-            return Err(listed_error);
-        }
-        match self.chat.call(request).await {
-            Ok(artifactize_chat_client::Reply::Workspace(Some(workspace))) => Ok(workspace),
-            Ok(_) => Err(listed_error),
-            Err(error) => Err(Failure::Read(format!(
-                "Chat cannot be reached, so the checkouts only Chat knows are not shown: {error}"
-            ))),
-        }
-    }
-
-    /// Note the state origin a read found and return the state's generation. A replaced state
-    /// (the monitor's [`Origin::replaces`]) drops the Human caches, claims taken here, running
-    /// jobs and Current scans of the old one.
-    ///
-    /// [`Origin::replaces`]: artifactize_core::monitor::Origin::replaces
-    fn observe(&self, origin: artifactize_core::monitor::Origin) -> u32 {
-        self.generation.observe(origin, || {
-            self.human.reset();
-            self.currents.reset();
-            self.viewers.reset();
-            self.windows.close_viewers(self);
-            self.windows.hide_pet_if_inactive(self);
-        })
     }
 
     /// A closing window cancels running Human tools, Current scans and Settings sign-ins, and
@@ -352,7 +345,23 @@ pub fn app<R: tauri::Runtime>(builder: tauri::Builder<R>, launch: Launch) -> tau
         })
         .setup(move |app| {
             specta.mount_events(app);
-            app.state::<App>().viewers.forward(app.handle().clone());
+            let handle = app.handle().clone();
+            app.state::<App>().on_window(move |event| {
+                let app = handle.state::<App>();
+                if matches!(event, surface::WindowEvent::Replaced) {
+                    app.windows.close_viewers(&app);
+                }
+                app.windows.hide_pet_if_inactive(&app);
+            });
+            let handle = app.handle().clone();
+            app.state::<App>().viewers.forward(move |event| {
+                let _ = tauri_specta::Event::emit(
+                    &watch::ActiveReviewChanged {
+                        request: event.request,
+                    },
+                    &handle,
+                );
+            });
             app.state::<App>().windows.attach(app.handle().clone());
             let changed = app.handle().clone();
             app.state::<App>().chat.on_change(move |session| {
@@ -375,10 +384,33 @@ pub fn app<R: tauri::Runtime>(builder: tauri::Builder<R>, launch: Launch) -> tau
             });
             watch::spawn(app.handle().clone(), state);
             if let Some(events) = app.state::<App>().human.take_events() {
-                human::log::forward(app.handle().clone(), events);
+                let handle = app.handle().clone();
+                let surface = app.state::<App>().surface.clone();
+                tauri::async_runtime::spawn(async move {
+                    surface::human::log::forward(&surface, events, |event| {
+                        tauri_specta::Event::emit(
+                            &watch::HumanToolLog { logs: event.logs },
+                            &handle,
+                        )
+                        .is_ok()
+                    })
+                    .await;
+                });
             }
             if let Some(changes) = app.state::<App>().currents.take_changes() {
-                graph::current::forward(app.handle().clone(), changes);
+                let handle = app.handle().clone();
+                tauri::async_runtime::spawn(surface::graph::current::forward(
+                    changes,
+                    move |event| {
+                        tauri_specta::Event::emit(
+                            &watch::CurrentChanged {
+                                branch: event.branch,
+                            },
+                            &handle,
+                        )
+                        .is_ok()
+                    },
+                ));
             }
             Ok(())
         })

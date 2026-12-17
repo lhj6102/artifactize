@@ -4,11 +4,10 @@ configuration and compare what the host loaded with the plugin folder.
     python3 -I agent_plugin.py claude PLUGIN_DIR .claude-plugin/marketplace.json
     python3 -I agent_plugin.py codex PLUGIN_DIR .agents/plugins/marketplace.json
 
-The host is the installed `claude` or `codex` program found on PATH. Only the
-host's own commands and answers are observed: its validator, install, plugin and
-MCP listings, and Codex's skill inventory. No MCP server is started. It runs on
-Linux uses a subreaper to own the command's descendants. macOS keeps the
-command's process group anchored until teardown.
+Requires the installed host and Git (Git for Windows), plus the native skill's
+shell, extraction and SHA-256 tools. Exercise the standalone skill against an
+offline release, then connect the real host to the fixture over MCP.
+Linux runs a subreaper, macOS anchors each process group and Windows uses a Job.
 """
 from contextlib import contextmanager
 import json
@@ -26,25 +25,25 @@ sys.dont_write_bytecode = True
 OWNERS = Path(__file__).resolve().parent / "hey-arti"
 sys.path.insert(0, str(OWNERS))
 import driver as ownership
+sys.path.insert(0, str(OWNERS.parent))
+import plugin_fixture as fixture
+if os.name == "nt":
+    import windows_host
 
 # Where each host documents its marketplace file, relative to the marketplace root.
 CATALOGS = {"claude": Path(".claude-plugin", "marketplace.json"), "codex": Path(".agents", "plugins", "marketplace.json")}
-# The MCP server must run `artifactize mcp` for the session's project: Claude Code
-# substitutes its project root into the arguments; Codex starts the server in the
-# installed plugin's folder, where each call names the project or the client's roots do.
 SERVER = "artifactize"
-LAUNCH = {
-    "claude": {"command": "artifactize", "args": ["--repo", "${CLAUDE_PROJECT_DIR}", "mcp"]},
-    "codex": {"command": "artifactize", "args": ["mcp"]},
-}
 # Host commands only read and copy local files; the bound stops a hung host, it does not order anything.
 COMMAND_SECONDS = 120
 # Bound for one Codex app-server answer, for the same reason.
 ANSWER_SECONDS = 60
 # Bound for a killed host command's processes to exit; it stops a hang, it orders nothing.
 EXIT_SECONDS = 30
-# A parent Claude Code session exports these; a host started under them acts as its child.
-SESSION_VARIABLES = ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_SESSION_ID")
+# Exclude the parent's sessions, credentials and configuration. Windows needs
+# system locations for installed programs, their DLLs and the system shell.
+SYSTEM_ENV = {"PATH", "LANG", "LC_ALL", "TERM", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "OS",
+              "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMW6432", "COMMONPROGRAMFILES", "PATHEXT",
+              "PROCESSOR_ARCHITECTURE", "PROCESSOR_IDENTIFIER"}
 
 
 class MacHost(subprocess.Popen):
@@ -130,8 +129,11 @@ def host_command(argv, env, cwd, **pipes):
     if program is None:
         sys.exit(f"{argv[0]} is not on PATH; install the host to check its plugin")
     argv = [program, *argv[1:]]
-    options = {"cwd": cwd, "env": env, "text": True, **pipes}
-    if sys.platform == "linux":
+    options = {"cwd": cwd, "env": env, "text": True, "encoding": "utf-8", "errors": "replace", **pipes}
+    if os.name == "nt":
+        with windows_host.command(argv, options, ownership) as process:
+            yield process
+    elif sys.platform == "linux":
         with ownership.owned_child(argv, **options) as process:
             yield process
     else:
@@ -146,10 +148,14 @@ def host_command(argv, env, cwd, **pipes):
                     process.close()
 
 
-def run(argv, env, cwd):
+def run(argv, env, cwd, *, reject_checksum=False):
     with host_command(argv, env, cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
         stdout, stderr = process.communicate(timeout=COMMAND_SECONDS)
         code = process.wait(timeout=0)
+    if reject_checksum:
+        if not code or stdout or "SHA-256 mismatch" not in stderr:
+            sys.exit(f"Expected a checksum rejection, got {code}: {stdout}{stderr}")
+        return
     if code:
         sys.exit(f"{' '.join(argv)} exited {code}:\n{stdout}{stderr}")
     return stdout
@@ -176,7 +182,16 @@ def claude(market, project, env, plugin_id):
     record = next((item for item in installed if item["id"] == plugin_id), None)
     if record is None:
         sys.exit(f"claude plugin list does not report {plugin_id} after installing it")
-    return skills, record["enabled"], record.get("mcpServers", {}).get(SERVER)
+    # Health checks start stdio servers only in trusted folders. Trust exactly
+    # our empty scratch project inside the disposable host profile.
+    config = Path(env["CLAUDE_CONFIG_DIR"]) / ".claude.json"
+    settings = json.loads(config.read_text(encoding="utf-8"))
+    settings["projects"] = {project.as_posix(): {"hasTrustDialogAccepted": True}}
+    config.write_text(json.dumps(settings), encoding="utf-8")
+    health = run(["claude", "mcp", "list"], env, project)
+    if not any(f"plugin:artifactize:{SERVER}:" in line and line.endswith("Connected") for line in health.splitlines()):
+        sys.exit(f"Claude Code did not connect to the runtime: {health}")
+    return skills, record["enabled"]
 
 
 def codex(market, project, env, plugin_id):
@@ -187,7 +202,7 @@ def codex(market, project, env, plugin_id):
     prefix = plugin_id.split("@")[0] + ":"
     skills = {skill["name"].removeprefix(prefix) for group in codex_skills(project, env)
               for skill in group["skills"] if skill.get("pluginId") == plugin_id and skill["enabled"]}
-    return skills, server is not None and server["enabled"], server and server["transport"]
+    return skills, server is not None and server["enabled"]
 
 
 class AppServer:
@@ -202,32 +217,79 @@ class AppServer:
     def ask(self, identifier, method, params):
         self.send({"id": identifier, "method": method, "params": params})
         deadline = time.monotonic() + ANSWER_SECONDS
+        while True:
+            while (newline := self.buffer.find(b"\n")) >= 0:
+                message = json.loads(self.buffer[:newline])
+                del self.buffer[:newline + 1]
+                if message.get("id") == identifier:
+                    if "error" in message:
+                        sys.exit(f"codex app-server {method}: {message['error']}")
+                    return message["result"]
+            data = self.read(deadline)
+            if data is None:
+                sys.exit(f"codex app-server did not answer {method}")
+            if not data:
+                sys.exit("codex app-server closed before answering")
+            self.buffer.extend(data)
+
+    def read(self, deadline):
+        if os.name == "nt":
+            return windows_host.read_pipe(self.process.stdout, deadline)
         with selectors.DefaultSelector() as ready:
             ready.register(self.process.stdout, selectors.EVENT_READ)
-            while True:
-                while (newline := self.buffer.find(b"\n")) >= 0:
-                    message = json.loads(self.buffer[:newline])
-                    del self.buffer[:newline + 1]
-                    if message.get("id") == identifier:
-                        if "error" in message:
-                            sys.exit(f"codex app-server {method}: {message['error']}")
-                        return message["result"]
-                remaining = deadline - time.monotonic()
-                if remaining <= 0 or not ready.select(remaining):
-                    sys.exit(f"codex app-server did not answer {method}")
-                if not (data := os.read(self.process.stdout.fileno(), 32768)):
-                    sys.exit("codex app-server closed before answering")
-                self.buffer.extend(data)
+            remaining = deadline - time.monotonic()
+            if remaining > 0 and ready.select(remaining):
+                return os.read(self.process.stdout.fileno(), 32768)
 
 
 def codex_skills(project, env):
-    """Codex's skill inventory for the project, from its app-server; it starts no MCP server."""
+    """Ask Codex for the tools and skills it actually discovered."""
     with host_command(["codex", "app-server", "--stdio"], env, project, stdin=subprocess.PIPE,
                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
         server = AppServer(process)
         server.ask(1, "initialize", {"clientInfo": {"name": "artifactize-plugin-check", "version": "1"}})
         server.send({"method": "initialized"})
-        return server.ask(2, "skills/list", {"cwds": [str(project)]})["data"]
+        skills = server.ask(2, "skills/list", {"cwds": [str(project)]})["data"]
+        status = server.ask(3, "mcpServerStatus/list", {"serverName": SERVER})["data"]
+        if not any(item["name"] == SERVER and "verify" in item["tools"] for item in status):
+            sys.exit(f"Codex did not connect to the runtime: {status}")
+        return skills
+
+
+def standalone(scratch, skill, project, env, host):
+    """The skill alone starts from a cold cache. A second call runs offline."""
+    installed = scratch / "standalone" / "hey-arti"
+    shutil.copytree(skill, installed)
+    launcher = installed / "scripts/artifactize.sh"
+    release = scratch / "offline release"
+    archive = fixture.release(release, project, host)
+    env["PATH"] = str(release / "bin") + os.pathsep + env["PATH"]
+    profile = env.copy()
+    if os.name == "nt":
+        # Git prepends its own curl. Put our offline transport ahead of it
+        # *inside* Git's shell so the check never contacts GitHub.
+        command = ["git", "-c", "alias.artifactize=!sh", "artifactize", "-c",
+                   'PATH="$(cygpath -u "$1"):$PATH"; shift; exec sh "$@"', "--", str(release / "bin")]
+    else:
+        # Give the host a separate cold cache so MCP itself bootstraps. On
+        # Windows only the standalone call can override Git's bundled curl;
+        # the real host must connect to the cached fixture without a download.
+        profile["HOME"] = str(installed.parent)
+        command = ["sh"]
+    command += [str(launcher), "--repo", project.as_posix(), "verify", "--all", "--json"]
+    fixture.checksum(archive, False)
+    run(command, profile, project, reject_checksum=True)
+    fixture.checksum(archive, True)
+    offline = archive.with_suffix(".offline")
+    for cold in (True, False):
+        if not cold:
+            archive.rename(offline)
+        if json.loads(run(command, profile, project)) != {"run": "fixture"}:
+            sys.exit("Standalone skill did not run the verified CLI with the requested arguments")
+    if os.name != "nt":
+        offline.rename(archive)
+    shutil.rmtree(installed.parent)
+    print("Standalone skill: rejected bad checksum, forwarded CLI arguments and reused the runtime offline")
 
 
 def main(host, plugin, catalog_path):
@@ -237,7 +299,7 @@ def main(host, plugin, catalog_path):
     plugin_id = listed_plugin(host, json.loads(catalog_path.read_text(encoding="utf-8")), root, plugin)
     # Agent Plugins finds skills only in skills/<name>/SKILL.md, one level down.
     expected = {path.parent.name for path in plugin.glob("skills/*/SKILL.md")}
-    scratch = Path(tempfile.mkdtemp(prefix="agent-plugin-"))
+    scratch = Path(tempfile.mkdtemp(prefix="agent plugin ")).resolve()
     cleanup = True
     try:
         # Copy only the catalog and the plugin folder: like a host's plugin cache,
@@ -250,35 +312,37 @@ def main(host, plugin, catalog_path):
         project.mkdir()
         config = scratch / "config"
         config.mkdir()
-        env = {key: value for key, value in os.environ.items() if key not in SESSION_VARIABLES}
+        env = {key: value for key, value in os.environ.items() if key.upper() in SYSTEM_ENV}
+        env.update(HOME=str(scratch), USERPROFILE=str(scratch), LOCALAPPDATA=str(scratch / "local"),
+                   APPDATA=str(scratch / "roaming"), TEMP=str(scratch), TMP=str(scratch), TMPDIR=str(scratch),
+                   CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1", DISABLE_AUTOUPDATER="1")
         env["CLAUDE_CONFIG_DIR" if host == "claude" else "CODEX_HOME"] = str(config)
-        skills, enabled, server = (claude if host == "claude" else codex)(market, project, env, plugin_id)
+        standalone(scratch, plugin / "skills/hey-arti", project, env, host)
+        skills, enabled = (claude if host == "claude" else codex)(market, project, env, plugin_id)
     except ownership.ProcessExitError as error:
         cleanup = False
         raise RuntimeError(f"Host could still be using its scratch configuration at {scratch}") from error
     finally:
         if cleanup:
-            shutil.rmtree(scratch)
-    launch = {key: (server or {}).get(key) for key in LAUNCH[host]}
+            if os.name == "nt":
+                windows_host.cleanup(scratch, EXIT_SECONDS)
+            else:
+                shutil.rmtree(scratch)
     problems = [message for failed, message in (
         (skills != expected, f"skills: loaded {sorted(skills)}, the plugin folder has {sorted(expected)}"),
         (not enabled, f"{plugin_id} or its {SERVER} MCP server is not enabled"),
-        (launch != LAUNCH[host], f"MCP server {SERVER}: launched as {launch}, expected {LAUNCH[host]}"),
     ) if failed]
     if problems:
         sys.exit(f"{host}: " + "; ".join(problems))
-    print(f"{host}: {plugin_id} loads skills {sorted(skills)} and MCP server {SERVER} as {launch}")
+    print(f"{host}: {plugin_id} loads skills {sorted(skills)} and connects to MCP server {SERVER}")
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(errors="backslashreplace")
     if len(sys.argv) > 3 and sys.argv[1] == "--keep-group":
         keep_group(int(sys.argv[2]), sys.argv[3:])
     if len(sys.argv) != 4 or sys.argv[1] not in CATALOGS:
         sys.exit(__doc__)
-    # A host command's descendants are owned through its process group, which Windows lacks:
-    # there they could outlive the check and keep its scratch configuration in use.
-    if os.name != "posix":
-        sys.exit("The agent plugin check runs on Linux and macOS only.")
     try:
         with ownership.term_as_interrupt():
             main(sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3]))

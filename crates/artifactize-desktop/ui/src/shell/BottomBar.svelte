@@ -5,7 +5,7 @@
   // the count of Human reviews waiting for a person, both drawn alike; Settings at its right.
   // Showing a mode changes only the workspace above it.
   import brandMark from "@brand/artifactize-icon-mark.svg";
-  import { getAppState, MODES, type WindowMode } from "./app.svelte";
+  import { getAppState, MODES, web, type WindowMode } from "./app.svelte";
   import Icon from "./Icon.svelte";
 
   let { onsettings }: { onsettings: () => void } = $props();
@@ -43,9 +43,11 @@
     {/each}
   </nav>
   <div class="side end">
+    {#if !web}
     <button class="mode settings" aria-pressed={m.settings} aria-label="Settings" title="Settings" aria-keyshortcuts="Control+," data-settings-toggle onclick={onsettings}>
       <Icon name="settings" />
     </button>
+    {/if}
   </div>
 </footer>
 

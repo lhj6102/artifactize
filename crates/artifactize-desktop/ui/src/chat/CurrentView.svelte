@@ -21,7 +21,7 @@
     floating,
   }: {
     branch: BranchKey;
-    worktree: string;
+    worktree?: string;
     workspace: GraphWorkspace;
     /** The band the floating chat covers at the graph's bottom, kept free by the camera. */
     bottom?: number;
@@ -29,7 +29,7 @@
     floating?: Snippet;
   } = $props();
   const app = getAppState();
-  const { current, chat } = app;
+  const { current } = app;
   const key = $derived(keyOf(branchKey));
   const branch = $derived.by(() => {
     void key;
@@ -38,12 +38,12 @@
   const view = $derived(current.of(branch) ? current.view : null);
   const source: Source = $derived({ kind: "current", branch });
   const opened = $derived(workspace.opened && keyOf(workspace.opened.source) === keyOf(source) ? workspace.opened : null);
-  const active = $derived(app.mode === "chat" && !app.monitor.settings);
+  const active = $derived((app.local?.graph?.workspace === workspace || app.mode === "chat") && !app.monitor.settings);
 
   /** Draw declarations when this Graph view is shown, without asking for status. */
   const loading: Attachment = () => {
     void key;
-    if (app.mode !== "chat") return;
+    if (app.mode !== "chat" && app.local?.graph?.workspace !== workspace) return;
     const place = untrack(() => branch);
     untrack(() => void current.open(place));
     return () => current.close(place);
@@ -73,7 +73,7 @@
     workspace.opened = null;
     if (inside) {
       await tick();
-      chat.panes.main?.focus();
+      (app.local ? workspace : app.chat).panes.main?.focus();
     }
   }
 

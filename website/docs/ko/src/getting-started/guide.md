@@ -1,6 +1,6 @@
 # 5분 만에 첫 프로젝트 만들어 보기 {#first-project-in-5-minutes}
 
-이 가이드에서는 작은 프로젝트를 직접 만들고 `artifactize verify`를 실행한 뒤, 일부 파일만 바꿨을 때 이전 eval 결과를 어떻게 재사용하는지 확인합니다. AI 계정이나 API 키는 필요하지 않습니다.
+이 가이드에서는 작은 프로젝트를 직접 만들고 `artifactize verify`를 실행한 뒤, 일부 파일만 바꿨을 때 이전 eval 결과를 어떻게 재사용하는지 확인합니다. `grep`을 쓸 수 있는 셸에서 [CLI를 설치](install.md#1-install-the-app-or-cli)하고 따라 해 보세요. AI 계정이나 API 키는 필요하지 않습니다.
 
 ## 1. 두 Artifact와 eval 선언하기 {#1-create-two-artifacts-and-a-check}
 

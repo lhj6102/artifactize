@@ -30,6 +30,10 @@ test("each dry run verifies the current sources at the same package version", as
     }
     const cwd = join(root, "crates", "artifactize");
     await copyFile(helper, join(cwd, "publish.mjs"));
+    // The disposable crate packages the real UI without staging anything in
+    // the developer's checkout. Compilation below reads the archived files.
+    const builder = new URL("./build-web.mjs", import.meta.url);
+    await writeFile(join(cwd, "build-web.mjs"), `export * from ${JSON.stringify(builder.href)};\n`);
     const options = {
       cwd,
       env: { ...callerEnv(), RUNNER_TEMP: scratch, CARGO_TARGET_DIR: join(root, "target"), CARGO_BUILD_BUILD_DIR: join(root, "shared-build") },
@@ -37,12 +41,14 @@ test("each dry run verifies the current sources at the same package version", as
     for (const api of ["first_candidate", "second_candidate"]) {
       for (const [index, name] of crates.entries()) {
         const body = index === 0 ? "42" : `${crates[index - 1].replaceAll("-", "_")}::${api}()`;
-        await writeFile(join(root, "crates", name, "src", "lib.rs"), `pub fn ${api}() -> u32 { ${body} }\n`);
+        const page = name === "artifactize" ? 'pub const PAGE: &str = include_str!("../web-dist/index.html");\n' : "";
+        await writeFile(join(root, "crates", name, "src", "lib.rs"), `pub fn ${api}() -> u32 { ${body} }\n${page}`);
       }
       await exec("cargo", ["generate-lockfile", "--offline"], options);
       const { stderr } = await exec(process.execPath, ["publish.mjs"], options);
       for (const name of crates) assert.match(stripVTControlCharacters(stderr), new RegExp(`Verifying ${name} v0\\.0\\.0-dev`));
       assert.deepEqual(await readdir(scratch), []);
+      assert.ok(!(await readdir(cwd)).includes("web-dist"));
     }
     await writeFile(join(cwd, "src", "lib.rs"), "compile_error!(\"publication fixture fails\");\n");
     await assert.rejects(exec(process.execPath, ["publish.mjs"], options), (error) => {
@@ -51,6 +57,7 @@ test("each dry run verifies the current sources at the same package version", as
       return true;
     });
     assert.deepEqual(await readdir(scratch), []);
+    assert.ok(!(await readdir(cwd)).includes("web-dist"));
   } finally {
     await rm(root, { recursive: true, force: true });
   }

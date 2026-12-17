@@ -53,6 +53,29 @@ The mode journeys live beside this overview:
 - [verify.md](verify.md): Verify mode, live branches, Run graphs, and the shared Graphs and Detail journeys.
 - [review.md](review.md): Review mode, Human review, Artifact Viewers, Point, and the pet overlay.
 
+## The same screens in the local browser
+
+The journeys below describe the desktop window. The local browser shares Verify, Review and
+the Artifact Viewers, with these differences from the window:
+
+- A Run or review link first asks an unpaired browser to connect. Open the local file named
+  on the page and paste its code into **Pairing code**, then choose **Connect**. An accepted
+  code opens the linked Run in Verify or the exact request in Review. A refusal says why.
+  Opening a link never claims, runs a tool, chooses a verdict or submits. Reconnecting never
+  retries an action. A disconnected page says it is waiting to reconnect.
+- The bar, palette and Help offer Verify and Review, not Chat or Settings. There are no
+  references into Chat, desktop updates, pet overlay or Quit action. Close the tab to leave;
+  a claim remains until released or settled. The saved draft follows the same review.
+- Only a review's admitted tools are available, not an Artifact's unrestricted Tools in the
+  Detail. A tool button or a viewer reference first shows the complete operation, including
+  the resolved command, arguments and working directory for a program. **Cancel** runs
+  nothing. **Run locally** starts the shown operation on this computer; an unresolved or
+  changed operation cannot be confirmed. The same Tool log follows the run.
+- A viewer opens in its own browser tab; if blocked, **Open viewer** gives the link. Point and
+  the sandboxed plugin viewer work as in an Artifact Viewer window. A graph tool shows the
+  branch's Current over the page, without Chat: inspect its graph and Detail, **Refresh**,
+  **Check all** or **Cancel check**, then **Close** to return to the review.
+
 ## Window
 
 - **J-LAUNCH**: the app opens on one window titled "Artifactize": the shown mode's workspace above the bottom bar (J-BAR). Started without arguments it shows Verify. Started with `--repo PATH` it shows Verify with that branch selected; with `review ID` it shows Review with that review open (J-REVIEW-REF), and with `review` alone Review with the newest waiting Human review open; with `graph --repo PATH` (also the declared Human `graph` tool) it shows that branch's Current in Chat as Open in Chat does (J-OPEN-CHAT): the branch's newest session whose checkout can be worked on, in its Graph view (J-CHAT-GRAPH); if none can, the newest saved session, which shows why it can't be worked on and keeps its conversation readable; if the branch has no session, New chat on that branch (J-CHAT-NEW), whose Create works with no agent or API provider set up.

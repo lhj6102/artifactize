@@ -1,7 +1,8 @@
 // Cargo stages a local registry under build-dir/package. Reusing that path at
 // the same development version can reuse yesterday's extracted dependencies.
 import { spawn } from "node:child_process";
-import { mkdtemp, realpath, rm } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { join } from "node:path";
 
 // This private entry point needs a caller that owns tree termination and temporary
@@ -13,7 +14,18 @@ if (!owner) {
 }
 const staging = await mkdtemp(join(await realpath(owner), "artifactize-publish-"));
 let status;
+let web;
 try {
+  // A caller can start in the workspace or the crate. Only the CLI in a
+  // checkout has a web builder; stage its files alongside that manifest.
+  const builder = new URL("./build-web.mjs", import.meta.url);
+  if (existsSync("Cargo.toml") && existsSync(builder)) {
+    const { buildWeb } = await import(builder);
+    const dist = join(import.meta.dirname, "web-dist");
+    await mkdir(dist);
+    web = dist;
+    await buildWeb(staging, web);
+  }
   status = await new Promise((resolve, reject) => {
     // Inherit the invoking runtime's process group/job and private TMP directory.
     // Its shared platform layer owns cancellation, tree reaping and scratch cleanup;
@@ -33,6 +45,7 @@ try {
   console.error(error);
   process.exitCode = 1;
 } finally {
+  if (web) await rm(web, { recursive: true, force: true });
   // Ordinary Cargo exits have finished their builds. Abnormal termination leaves
   // cleanup to the invoking runtime/CI runner after its process tree is reaped.
   if (!status?.signal) await rm(staging, { recursive: true, force: true });

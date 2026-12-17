@@ -21,7 +21,8 @@ artf desktop-backend : files = {
       @{artf chat-contract-tests} for concrete behaviour.
       Trace @{artf desktop-backend-verify} and @{artf desktop-backend-entry}
       for navigation, live Runs and Review updates, claims and drafts, graphs and Details. Follow
-      the Verify commands, events and view model through the registered surface.
+      the Verify commands, events and view model through the registered surface and
+      their shared implementations in @{artf engine-core-ui}.
       Judge only the commands, types, events, windows and mapping at these seams; check that
       the backend calls the declared flows instead of reimplementing them or reading private
       state. Do not judge stack internals or frontend layout, controls or shortcuts. Report
@@ -57,7 +58,8 @@ artf desktop-backend : files = {
       @{artf chat-contract-tests} for concrete behaviour.
       Trace @{artf desktop-backend-shell} and @{artf desktop-backend-entry}
       for launch modes, shell navigation, viewer scope, Point and Settings. Follow the entry,
-      windows and settings commands through to the advertised flow.
+      windows and settings commands through to the advertised flow, including shared viewer
+      commands in @{artf engine-core-ui}.
       Judge only the commands, types, events, windows and mapping at these seams; check that
       the backend calls the declared flows instead of reimplementing them or reading private
       state. Do not judge stack internals or frontend layout, controls or shortcuts. Report

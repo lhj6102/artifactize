@@ -563,16 +563,20 @@ async fn library_inspection(
         }
         "config_symbols" => value!(config::expand::symbols(repo).unwrap()),
         "run_list" => value!(
-            artifactize_core::store::read_runs(state, Some(repo), 50, 0)
+            runs::links::list(state, Some(repo), project.executable(), 50, 0)
                 .await
                 .unwrap()
         ),
-        "run_show" => value!(artifactize_core::query::run_output(
-            &runs::view(&project.context(), &run.parse().unwrap())
-                .await
-                .unwrap(),
-            at
-        )),
+        "run_show" => value!(
+            runs::links::audit(
+                &project.context(),
+                &runs::view(&project.context(), &run.parse().unwrap())
+                    .await
+                    .unwrap(),
+                at
+            )
+            .await
+        ),
         "request_list" => value!(
             inspect::request_list(state, Some(&run.parse().unwrap()), Some(repo), at)
                 .await

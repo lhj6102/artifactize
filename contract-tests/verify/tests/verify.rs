@@ -1,4 +1,5 @@
 mod agent;
+mod browser;
 mod cli;
 mod cli_json;
 mod cli_policies;

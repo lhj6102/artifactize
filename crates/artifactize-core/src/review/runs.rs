@@ -25,6 +25,8 @@ pub enum Runs {
     Command(String),
     /// Open the type's Artifact Viewer window.
     Viewer,
+    /// Open the workspace's current Artifact Graph, not a command named `graph`.
+    Graph,
     /// Open a file or folder in the desktop's default application.
     Open(PathBuf),
     /// Open an HTTP(S) URL in the browser.
@@ -107,6 +109,7 @@ impl Runs {
     ) -> Self {
         let target = |arg| logical(place, owner, arg);
         match (builtin, args) {
+            (Some(Builtin::Graph), []) => Self::Graph,
             (Some(Builtin::Open), [url]) if artifactize_tools::builtin::is_url(url) => {
                 Self::OpenUrl((*url).to_owned())
             }
@@ -155,6 +158,7 @@ impl Runs {
     pub fn line(&self) -> String {
         match self {
             Self::Viewer => "Open Artifact Viewer".into(),
+            Self::Graph => "$ graph".into(),
             Self::Command(command) => format!("$ {command}"),
             Self::Open(path) => format!(
                 "opens {} in its default app",

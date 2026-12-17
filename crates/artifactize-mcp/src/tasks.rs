@@ -2,7 +2,10 @@
 use crate::response::{self, encode};
 use artifactize_core::{
     auth::{self, ManagedSecrets},
-    runs,
+    runs::{
+        self,
+        links::{Linked, Links},
+    },
     types::RunId,
     verify_tools::ActionWait,
 };
@@ -56,7 +59,8 @@ impl Tasks {
         run: RunId,
         secrets: &ManagedSecrets,
     ) -> CreateTaskResult {
-        self.insert(run, Observation::Settlement(context), secrets)
+        let links = Links::current(&context, &run).await;
+        self.insert(run, Observation::Settlement(context), secrets, links)
             .await
             .0
     }
@@ -71,7 +75,12 @@ impl Tasks {
         let run = wait.run.clone();
         let cancel = self.shutdown.child_token();
         let (handle, entry) = self
-            .insert(run.clone(), Observation::Action(cancel.clone()), secrets)
+            .insert(
+                run.clone(),
+                Observation::Action(cancel.clone()),
+                secrets,
+                Links::current(&context, &run).await,
+            )
             .await;
         self.observers.spawn(async move {
             let result = wait
@@ -114,6 +123,7 @@ impl Tasks {
         run: RunId,
         observation: Observation,
         secrets: &ManagedSecrets,
+        links: Option<Links>,
     ) -> (CreateTaskResult, Entry) {
         let now = timestamp();
         let task = Task::new(
@@ -123,8 +133,10 @@ impl Tasks {
             &now,
         )
         .with_poll_interval_ms(POLL_INTERVAL_MS);
-        let mut run_reference =
-            serde_json::json!({RUN_REFERENCE: run, "links": [response::run_link(&run)]});
+        let mut run_reference = serde_json::json!(Linked {
+            value: serde_json::json!({RUN_REFERENCE: run, "links": [response::run_link(&run)]}),
+            links: links.map(Links::preview),
+        });
         secrets.scrub_json(&mut run_reference);
         let serde_json::Value::Object(meta) = run_reference else {
             unreachable!("Task metadata is an object")
@@ -204,7 +216,12 @@ impl Binding {
         let Some(completion) = runs::completion(context, &self.run).await.transpose() else {
             return;
         };
-        self.finish(complete(context, &self.run, completion));
+        let links = Links::current(context, &self.run).await.map(Links::preview);
+        self.finish(complete(
+            context,
+            &self.run,
+            completion.map(|value| Linked { value, links }),
+        ));
     }
 
     fn detail(&self) -> DetailedTask {

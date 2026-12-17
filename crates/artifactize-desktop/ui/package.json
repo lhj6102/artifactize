@@ -6,8 +6,9 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
+    "build:web": "vite build --mode web",
     "check": "svelte-check --tsconfig ./tsconfig.json --fail-on-warnings",
-    "test": "vitest run",
+    "test": "vitest run && vitest run --mode web",
     "e2e": "node e2e/run.ts",
     "test:automation": "node e2e/run.ts unit",
     "lint": "eslint --no-inline-config src vite.config.ts && svelte-check --tsconfig ./tsconfig.json --fail-on-warnings"

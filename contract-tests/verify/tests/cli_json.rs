@@ -416,7 +416,8 @@ async fn run_and_request_reports(project: &Project, reports: &mut Reports) -> St
     );
     assert_eq!(
         reports.json(project, &["run", "cancel", held]),
-        json!({"run":held,"state":"cancelling","cancellation_requested":true})
+        json!({"run":held,"state":"cancelling","cancellation_requested":true,
+            "verify_url":accepted["verify_url"],"review_urls":{}})
     );
     reports.output(
         &mut project.command(),

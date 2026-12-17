@@ -58,7 +58,20 @@ Summary: executed 2 (runtime 1, agent 1, human 0), reused 1 (human 1)
 
 ### 1. 설치
 
-**데스크톱 앱 다운로드** (`artifactize` CLI가 함께 설치됩니다):
+**[Hey Arti 스킬](https://artifactize.dev/docs/ko/getting-started/install.html#skill)로 시작하세요.** Arti는 프로젝트에 Artifactize를 적용하는 방법을 안내합니다. 다음 문장을 Claude Code나 Codex에 붙여 넣으세요.
+
+```text
+Install the hey-arti skill from https://github.com/lhj6102/artifactize/tree/main/agent-plugin/skills/hey-arti, including its scripts.
+```
+
+처음 사용할 때 스킬이 Artifactize를 설치합니다. 관리자 권한이나 데스크톱 앱은 필요 없습니다. MCP 도구와 Focus then sweep 스킬도 쓰려면 **스킬 대신 플러그인을 설치하세요.**
+
+```sh
+claude plugin marketplace add lhj6102/artifactize && claude plugin install artifactize@artifactize   # Claude Code
+codex plugin marketplace add lhj6102/artifactize && codex plugin add artifactize@artifactize         # Codex
+```
+
+**데스크톱 앱 다운로드(선택 사항)**: `artifactize` CLI가 함께 설치됩니다.
 - **macOS** (Apple 실리콘 및 Intel): [Artifactize.dmg](https://github.com/lhj6102/artifactize/releases/latest/download/Artifactize.dmg)를 응용 프로그램 폴더로 옮긴 뒤 한 번 실행하세요.
 - **Windows** (x64): [Microsoft Store의 Artifactize](https://apps.microsoft.com/detail/9PB6W4LL165D)를 설치한 뒤 새 터미널을 여세요.
 - **Linux** (x86_64 Ubuntu 22.04 / Debian 12 이상): [Artifactize-amd64.deb](https://github.com/lhj6102/artifactize/releases/latest/download/Artifactize-amd64.deb)를 다운로드해 `sudo apt install ./Artifactize-amd64.deb`로 설치하세요.
@@ -74,28 +87,15 @@ Summary: executed 2 (runtime 1, agent 1, human 0), reused 1 (human 1)
 
 PowerShell 스크립트(`irm https://artifactize.dev/install.ps1 | iex`), AppImage, Cargo로 설치하는 방법과 소스 코드를 직접 빌드하는 방법은 [설치 가이드](https://artifactize.dev/docs/ko/getting-started/install.html)에서 확인할 수 있습니다.
 
-**Claude Code나 Codex에 플러그인 추가하기** — 플러그인을 추가하면 조회·검증 도구와 **Arti** 스킬을 쓸 수 있습니다. Arti는 프로젝트에 Artifactize를 적용하는 방법을 안내합니다.
-
-```sh
-claude plugin marketplace add lhj6102/artifactize && claude plugin install artifactize@artifactize   # Claude Code
-codex plugin marketplace add lhj6102/artifactize && codex plugin add artifactize@artifactize         # Codex
-```
-
-또는 아래 문장을 Claude Code나 Codex에 붙여 넣어 CLI와 플러그인 설치를 에이전트에게 바로 맡길 수 있습니다.
-
-```text
-Install Artifactize on this machine following https://artifactize.dev/docs/ko/getting-started/install.html, then add its plugin to yourself following https://artifactize.dev/docs/ko/agent-plugin/plugin.html.
-```
-
 ### 2. 첫 작업 해 보기
 
-프로젝트 폴더에서 Arti에게 다음과 같이 요청하세요(Codex에서는 아래 예시의 명령만 `$artifactize:hey-arti`로 바꿔 입력하세요).
+프로젝트 폴더에서 새 세션을 여세요. 스킬만 설치했다면 Claude Code에서는 `/hey-arti`, Codex에서는 `$hey-arti`로 요청을 시작하세요. 플러그인을 설치했다면 Codex에서는 `$artifactize:hey-arti`를 쓰고, Claude Code에서는 다음과 같이 요청하세요.
 
 ```text
 /artifactize:hey-arti Artifactize를 설명하고 이 프로젝트에 어떻게 적용할 수 있을지 알려 줘
 ```
 
-Arti는 저장소를 살펴보고 팀에서 중요하게 여기는 기준을 물은 뒤, 프로젝트에 맞는 Artifact와 평가를 제안합니다. 제안에 동의하면 Arti가 `.artifactize/` 아래에 `.artf` 선언을 작성하고 `verify`로 첫 검증을 실행합니다. AI 서비스에 가입하지 않고 먼저 체험해 보려면 [5분 빠른 시작](https://artifactize.dev/docs/ko/getting-started/guide.html)을 따라 해 보세요.
+Arti는 프로젝트를 살펴보고 평가 방법을 제안합니다. 동의하면 Arti가 `.artf` 선언을 작성하고 `verify`를 실행합니다. 대화에 나온 [로컬 링크를 브라우저에서 열어](https://artifactize.dev/docs/ko/agent-plugin/plugin.html#browser) **Verify**에서 Run을 확인하고 **Review**에서 판정을 제출하세요. AI 계정 없이 써 보려면 [5분 빠른 시작](https://artifactize.dev/docs/ko/getting-started/guide.html)을 따라 해 보세요.
 
 ## 동작 방식
 

@@ -74,6 +74,10 @@ pub enum ToolResult {
         content: artifactize_tools::result::ContentBlocks<Content>,
         pending: Option<(Box<crate::viewer::Session>, Run)>,
     },
+    Graph {
+        content: artifactize_tools::result::ContentBlocks<Content>,
+        pending: Option<(crate::monitor::live::Place, Run)>,
+    },
 }
 
 impl PartialEq for ToolResult {
@@ -106,10 +110,19 @@ impl ToolResult {
         Self::Error(ErrorText::new(content).expect("Human failures contain nonblank text"))
     }
 
-    /// Transfer the unfinished Viewer log to the desktop that performs the actual launch.
+    /// Transfer the unfinished Viewer log to the host that opens the viewer.
     pub fn take_viewer_launch(&mut self) -> Option<(Box<crate::viewer::Session>, Run)> {
         match self {
             Self::Viewer { pending, .. } => pending.take(),
+            _ => None,
+        }
+    }
+
+    /// Take the admitted workspace's current branch and unfinished graph log once. Only a
+    /// browser host receives this handoff; other callers launch the desktop as usual.
+    pub fn take_graph_launch(&mut self) -> Option<(crate::monitor::live::Place, Run)> {
+        match self {
+            Self::Graph { pending, .. } => pending.take(),
             _ => None,
         }
     }
@@ -120,7 +133,9 @@ impl ToolResult {
 
     pub fn content(&self) -> &[Content] {
         match self {
-            Self::Success(content) | Self::Viewer { content, .. } => content.as_slice(),
+            Self::Success(content) | Self::Viewer { content, .. } | Self::Graph { content, .. } => {
+                content.as_slice()
+            }
             Self::Error(content) => content.0.as_slice(),
         }
     }
@@ -431,6 +446,25 @@ impl<'a> Registry<'a> {
             }
         }
         if declaration.builtin == crate::config::Builtin::Graph {
+            if run.waits_for_graph() {
+                let place = match crate::graph_structure::browser_place(&self.config.root).await {
+                    Ok(place) => place,
+                    Err(error) => return failed(run, error),
+                };
+                if cancellation.is_cancelled() {
+                    run.end(End::Cancelled);
+                    return ToolResult::error("Human tool call was cancelled.");
+                }
+                let content =
+                    artifactize_tools::result::ContentBlocks::new(vec![Content::Launch {
+                        launched: true,
+                    }])
+                    .expect("a graph launch always has one block");
+                return ToolResult::Graph {
+                    content,
+                    pending: Some((place, run)),
+                };
+            }
             // The graph viewer's own output is logged until it exits.
             return match crate::graph_structure::launch(&self.config.root, run) {
                 Ok(()) => ToolResult::success(Content::Launch { launched: true }),

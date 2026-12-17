@@ -181,3 +181,15 @@ artf engine-cli-internal-tests-fixtures = rust-private-test-part!(
     "tests/support",
   ],
 )
+
+// The shared Verify, Review and viewer commands are a single implementation, whether
+// the host delivers them over IPC or the browser transport.
+artf engine-core-ui = rust-production-part!(
+  package = "artifactize-core", paths = ["src/surface.rs", "src/surface"],
+)
+artf engine-core-browser = rust-production-part!(
+  package = "artifactize-core", paths = ["src/web.rs", "src/web"],
+)
+artf engine-core-internal-tests-ui = rust-private-test-part!(
+  package = "artifactize-core", paths = ["src/surface", "src/web"],
+)

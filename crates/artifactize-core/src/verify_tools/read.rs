@@ -50,9 +50,10 @@ pub(super) async fn inspect(
         )?,
         Read::Symbols => to_string(&config::expand::symbols(repo).map_err(Error::Config)?)?,
         Read::Runs(args) => to_string(
-            &runs::list(
+            &runs::links::list(
                 context.state(),
                 Some(repo),
+                &context.executable,
                 args.limit(),
                 args.offset.unwrap_or_default(),
             )
@@ -65,10 +66,12 @@ pub(super) async fn inspect(
                 page = page.refreshed();
             }
             if show.is_summary() {
-                to_string(&runs::summary(context, &show.run).await?)?
-            } else {
-                run_text(context, &show.run, page.as_of()).await?
+                let summary = runs::summary(context, &show.run).await?;
+                return run_page(context, page, runs::links::summary(context, summary).await);
             }
+            let view = runs::view(context, &show.run).await?;
+            let audit = runs::links::audit(context, &view, page.as_of()).await;
+            return run_page(context, page, audit);
         }
         Read::Requests(args) => {
             if let Some(run) = &args.run {
@@ -117,7 +120,7 @@ pub(super) async fn inspect(
     project_page(context, page, text)
 }
 
-pub(super) fn project_page(
+fn project_page(
     context: &runs::Context,
     page: super::page::Query,
     text: String,
@@ -125,23 +128,23 @@ pub(super) fn project_page(
     page.project(context, &scrubbed(context, text)?)
 }
 
-/// The Run as `run_show` reads it without waiting, whole and scrubbed.
-pub(super) async fn run(context: &runs::Context, run: &RunId) -> Result<String, Error> {
-    scrubbed(
-        context,
-        run_text(context, run, OffsetDateTime::now_utc()).await?,
-    )
+/// Repeat a bounded preview on every page, so agents can relay a link without
+/// reassembling an audit. The document itself includes all sign-offs.
+pub(super) fn run_page<T: serde::Serialize>(
+    context: &runs::Context,
+    page: super::page::Query,
+    linked: runs::links::Linked<T>,
+) -> Result<Page, Error> {
+    let mut result = project_page(context, page, to_string(&linked)?)?;
+    result.links = linked.links.map(runs::links::Links::preview);
+    Ok(result)
 }
 
-async fn run_text(
-    context: &runs::Context,
-    run: &RunId,
-    as_of: OffsetDateTime,
-) -> Result<String, Error> {
-    Ok(to_string(&query::run_output(
-        &runs::view(context, run).await?,
-        as_of,
-    ))?)
+/// The Run as `run_show` reads it without waiting, whole and scrubbed.
+pub(super) async fn run(context: &runs::Context, run: &RunId) -> Result<String, Error> {
+    let view = runs::view(context, run).await?;
+    let audit = runs::links::audit(context, &view, OffsetDateTime::now_utc()).await;
+    scrubbed(context, to_string(&audit)?)
 }
 
 fn scrubbed(context: &runs::Context, text: String) -> Result<String, Error> {

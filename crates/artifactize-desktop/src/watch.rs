@@ -13,14 +13,11 @@ use std::{
     collections::BTreeMap,
     path::PathBuf,
     sync::{Arc, Mutex},
-    time::Duration,
 };
 use tauri::Manager;
 use tauri_specta::Event;
 
-/// How often Git is asked which worktrees exist: a worktree added or removed in another
-/// process reaches the Pane within this.
-const RESCAN: Duration = Duration::from_secs(2);
+use artifactize_core::surface::RESCAN;
 
 /// The state changed, or (`resync`) hints may have been missed: read it afresh.
 #[derive(Debug, Clone, Serialize, Deserialize, Type, Event)]
@@ -115,25 +112,13 @@ pub fn spawn<R: tauri::Runtime>(app: tauri::AppHandle<R>, state: PathBuf) {
                 }
             }
             let Some(change) = change else { continue };
-            state.browse.invalidate(&change);
-            if !matches!(change, Change::SessionInvalidated(_)) {
-                crate::viewer::refresh_active(&state).await;
-            }
-            if matches!(
-                change,
-                Change::RunInvalidated(_) | Change::StateInvalidated | Change::Resync
-            ) {
-                state.human.review_status_changed();
-                state.human.invalidate_searches();
-            }
+            state.invalidate(&change).await;
             let sent = match change {
                 Change::StateInvalidated | Change::RunInvalidated(_) => {
                     StateChanged { resync: false }.emit(&hub)
                 }
                 Change::Resync => StateChanged { resync: true }.emit(&hub),
-                Change::DraftInvalidated(id) => {
-                    crate::human::draft::HumanDraftChanged { id: id.into() }.emit(&hub)
-                }
+                Change::DraftInvalidated(id) => HumanDraftChanged { id: id.into() }.emit(&hub),
                 Change::SessionInvalidated(id) => SessionChanged { session: id.into() }.emit(&hub),
             };
             // The app is closing; nobody listens any more.
@@ -154,19 +139,13 @@ pub fn spawn<R: tauri::Runtime>(app: tauri::AppHandle<R>, state: PathBuf) {
                     return;
                 }
             }
-            let branches_changed = crate::browse::rescan(&app_state).await;
-            let review_worktrees_changed = app_state.human.review_worktrees_changed();
+            let branches_changed = app_state.rescan().await;
             let observed = app_state.chat_worktrees.clone();
             let chat_worktrees_changed = crate::failure::joined(
                 tokio::task::spawn_blocking(move || observed.rescan()).await,
             )
             .unwrap_or(false);
-            if review_worktrees_changed {
-                app_state.human.invalidate_searches();
-            }
-            if (branches_changed.unwrap_or(false)
-                || review_worktrees_changed
-                || chat_worktrees_changed)
+            if (branches_changed || chat_worktrees_changed)
                 && (StateChanged { resync: false }).emit(&app).is_err()
             {
                 return;
@@ -195,4 +174,28 @@ mod tests {
         assert!(watched.rescan());
         assert!(!watched.rescan());
     }
+}
+
+#[derive(Debug, Clone, Serialize, Type, Event)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveReviewChanged {
+    pub request: Option<crate::ids::RequestKey>,
+}
+
+#[derive(Debug, Clone, Serialize, Type, Event)]
+#[serde(rename_all = "camelCase")]
+pub struct HumanToolLog {
+    pub logs: Vec<artifactize_core::surface::human::log::KeyedLog>,
+}
+
+#[derive(Debug, Clone, Serialize, Type, Event)]
+#[serde(rename_all = "camelCase")]
+pub struct CurrentChanged {
+    pub branch: crate::browse::BranchKey,
+}
+
+#[derive(Debug, Clone, Serialize, Type, Event)]
+#[serde(rename_all = "camelCase")]
+pub struct HumanDraftChanged {
+    pub id: crate::ids::RequestKey,
 }

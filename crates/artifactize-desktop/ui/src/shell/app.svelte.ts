@@ -18,6 +18,7 @@ import { Review } from "../review/review.svelte";
 import { ReviewModeState } from "../review/review-mode-state.svelte";
 import { ChatModeState } from "../chat/chat-state.svelte";
 import { ChatUsage } from "../chat/usage.svelte";
+import { LocalTools } from "./local-tools.svelte";
 import { Leaving } from "./leaving.svelte";
 import { Notices } from "./notices.svelte";
 import { Release } from "./release.svelte";
@@ -27,13 +28,25 @@ import { ScheduleState } from "../settings/schedules-state.svelte";
 /** The three modes the bottom bar switches between, each a workspace of its own. */
 export type WindowMode = "chat" | "verify" | "review";
 
+export const web = import.meta.env.MODE === "web";
+
 export const MODES: { mode: WindowMode; label: string; keys: string }[] = [
-  { mode: "chat", label: "Chat", keys: "Ctrl+1" },
+  ...(web ? [] : [{ mode: "chat" as const, label: "Chat", keys: "Ctrl+1" }]),
   { mode: "verify", label: "Verify", keys: "Ctrl+2" },
   { mode: "review", label: "Review", keys: "Ctrl+3" },
 ];
 
 export class AppState {
+  constructor(readonly linkedRun: string | null = null) {}
+
+  readonly local = web ? new LocalTools() : null;
+
+  runTool(review: Review, index: number) {
+    if (!this.local) return void review.run(index);
+    const tool = review.view?.tools[index];
+    if (tool && review.owned && !review.busy) this.local.preview = { review, tool };
+  }
+
   readonly activity = new Activity();
   readonly ipc = observeCommands(bindings, this.activity);
   readonly artifactStars = new ArtifactStarState(this.ipc);
@@ -56,9 +69,17 @@ export class AppState {
   /** Review's chosen review and what its main area shows. */
   readonly reviewMode = new ReviewModeState();
   /** Chat's sessions and the one shown. */
-  readonly chat: ChatModeState = new ChatModeState(this.ipc, () => this.mode === "chat", (told) => this.chatAttention(told));
+  readonly #chat: ChatModeState | null = web ? null : new ChatModeState(this.ipc, () => this.mode === "chat", (told) => this.chatAttention(told));
   /** What each Chat session, today and the session's project cost, for the usage popover. */
-  readonly chatUsage = new ChatUsage(this.ipc);
+  readonly #chatUsage = web ? null : new ChatUsage(this.ipc);
+  get chat(): ChatModeState {
+    if (!this.#chat) throw new Error("Chat needs a desktop window.");
+    return this.#chat;
+  }
+  get chatUsage(): ChatUsage {
+    if (!this.#chatUsage) throw new Error("Chat needs a desktop window.");
+    return this.#chatUsage;
+  }
   settingsTab = $state<SettingsTab>("agents");
 
   openSettings(tab?: SettingsTab) {
@@ -280,7 +301,7 @@ export class AppState {
   }
 
   /** The persisted Graph view of the shown, usable session, while Chat is in front. */
-  readonly liveGraph = $derived(this.mode === "chat" && this.chat.view?.session.view === "graph" && this.chat.view.session.unavailable === null ? this.chat.view.session : null);
+  readonly liveGraph = $derived(web ? this.local?.graph ?? null : this.mode === "chat" && this.chat.view?.session.view === "graph" && this.chat.view.session.unavailable === null ? this.chat.view.session : null);
 
   /** The window's title (J-PANE-TOGGLE): while the Pane is hidden it names what Chat or Verify
    * shows, which the Pane's selected row named; else, and in Review, the app's name. */

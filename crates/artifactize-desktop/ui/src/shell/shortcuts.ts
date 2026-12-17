@@ -9,19 +9,20 @@ export type Section = { title: string; keys: [string, string][] };
 /** What has focus, as Help lists its keys. */
 export type Focused = "pane" | "review-pane" | "chat" | "graph" | "current" | "review" | "settings";
 
+const web = import.meta.env.MODE === "web";
 const WINDOW: Section = {
   title: "Window",
   keys: [
     ["Ctrl+K / F1", "Command palette"],
-    ["Ctrl+1 / 2 / 3", "Show Chat, Verify or Review"],
+    web ? ["Ctrl+2 / 3", "Show Verify or Review"] : ["Ctrl+1 / 2 / 3", "Show Chat, Verify or Review"],
     ["Ctrl+B", "Show or hide the Pane"],
-    ["Ctrl+,", "Settings, and back"],
+    ...(web ? [] : [["Ctrl+,", "Settings, and back"] as [string, string]]),
     ["Ctrl+O", "Open a request by ID"],
     ["/", "Search the branches"],
     ["Ctrl+F", "Search the branches outside a graph or a conversation"],
     ["Ctrl+R / F5", "Refresh"],
     ["?", "These shortcuts"],
-    ["q", "Quit"],
+    ...(web ? [] : [["q", "Quit"] as [string, string]]),
   ],
 };
 
