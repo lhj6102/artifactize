@@ -2,7 +2,7 @@
   import { onMount } from "svelte";
   import App from "../App.svelte";
   import ViewerWindow from "../viewers/ViewerWindow.svelte";
-  import { Browser, setBrowser } from "./browser.svelte";
+  import { Browser, setBrowser } from "./browser-session.svelte";
   import { viewerSession } from "./transport";
 
   const browser = new Browser();
