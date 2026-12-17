@@ -217,6 +217,7 @@ describe("HumanDetail", () => {
 
   it("in Review opens an Artifact its instruction names in that Artifact's viewer once the tools can run, and links nothing without a viewer tool", async () => {
     let stage: "claim" | "review" = "claim";
+    let finish!: () => void;
     const shown = () => humanView(stage, {
       instruction: [
         { kind: "text", text: "Read " }, { kind: "artifact", name: "release", path: "release/" },
@@ -234,7 +235,9 @@ describe("HumanDetail", () => {
         stage = "review";
         return { notice: { text: "Claimed.", error: false }, view: shown() };
       }
-      if (cmd === "human_run") return { text: "■ launched", error: false };
+      if (cmd === "human_run") return new Promise((resolve) => {
+        finish = () => resolve({ text: "■ launched", error: false });
+      });
       return undefined;
     });
     renderHosted(HumanDetail, { review: new Review("run-a-2", new Jobs()), onback: () => {} });
@@ -243,11 +246,32 @@ describe("HumanDetail", () => {
     expect(screen.getByRole("region", { name: "Instruction" }).querySelector(".text")?.textContent).toBe("Read release against docs.");
     expect(screen.queryByRole("link", { name: "release" })).toBeNull();
     expect(screen.getByTitle("release/").textContent).toBe("release");
+    expect(screen.getByTitle("release/").tabIndex).toBe(-1);
     await fireEvent.click(screen.getByRole("button", { name: "Claim to review (c)" }));
     const link = await screen.findByRole("link", { name: "release" });
     expect(screen.queryByRole("link", { name: "docs" })).toBeNull();
     await fireEvent.click(link);
     await waitFor(() => expect(calls.filter((call) => call.cmd === "human_run").map((call) => call.args.tool)).toEqual(["files_view_release"]));
+    expect(screen.queryByRole("link", { name: "release" })).toBeNull();
+    expect(screen.getByTitle("release/").tabIndex).toBe(-1);
+    finish();
+    await screen.findByRole("link", { name: "release" });
+  });
+
+  it.each(["taken", "submitted"])("a %s review keeps the Artifact name but not a viewer link or focus stop", async (state) => {
+    const view = humanView(state === "taken" ? "claim" : "completed", {
+      claim: { reviewer: "another reviewer", mine: false },
+      instruction: [{ kind: "artifact", name: "release", path: "release/" }],
+      tools: [{ name: "view", artifact: "release", operation: "files.view", kind: "viewer", description: "View the files.", action: "opens the File Explorer", error: null }],
+    });
+    const calls = backend("claim", undefined, draftLibrary(), (cmd) => cmd === "human_open" ? view : undefined);
+    renderHosted(HumanDetail, { review: new Review("run-a-2", new Jobs()), onback: () => {} });
+    const reference = await screen.findByTitle("release/");
+    expect(reference.textContent).toBe("release");
+    expect(reference.tabIndex).toBe(-1);
+    expect(screen.queryByRole("link", { name: "release" })).toBeNull();
+    await fireEvent.click(reference);
+    expect(calls.some(({ cmd }) => cmd === "human_run")).toBe(false);
   });
 
   it("Esc leaves the issues field first, then cancels running work, then leaves the review", async () => {

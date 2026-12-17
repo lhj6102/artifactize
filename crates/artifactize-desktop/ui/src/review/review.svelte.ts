@@ -346,14 +346,9 @@ export class Review {
   }
 
 
-  /** The first viewer tool of Artifact `artifact` among the request's tools, by its index,
-   * while a tool can run now: the way an Artifact reference in its instruction opens that
-   * Artifact (D-REV-13); `null` when none can. */
-  viewerOf(artifact: string): number | null {
-    if (!this.owned || this.busy || this.settled) return null;
-    const index = this.view?.tools.findIndex((tool) => tool.kind === "viewer" && tool.artifact === artifact) ?? -1;
-    return index < 0 ? null : index;
-  }
+  /** Only the review stage means this reviewer holds the claim. Tool buttons and instruction
+   * references become unavailable together during any job, not only another tool run. */
+  readonly toolsEnabled = $derived(this.owned && this.busy === null);
 
   /** Run a tool at once; the backend checks the claim when it starts. What the tool prints
    * reaches the Tool log as it runs ([`logged`](#logged)); a launch tool returns at once. */

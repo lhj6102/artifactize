@@ -27,7 +27,7 @@ needs, in their terms, and link the page for the rest.
 | An **eval** is one check on an Artifact that ends in a **verdict** recording whether the work met the agreed criteria: `GREEN` means it passed, and `RED` means the check found something that needs attention. The reviewer is a command (runtime), a model (Agent) or a person (Human). | [Evals: Runtime, Agent, and Human](https://artifactize.dev/docs/concepts/evals.html) |
 | An eval names each input it uses: for example, an app review whose instruction names `@{artf spec}` tells artifactize which spec it relies on, so a spec change makes the earlier app review stale even if the app itself was not edited, while unrelated checks keep their verdicts. | [Eval dependencies](https://artifactize.dev/docs/concepts/artifacts.html#eval-dependencies), [Fingerprints and Reuse](https://artifactize.dev/docs/concepts/reuse.html) |
 | Running **verify** answers what the developer needs to know: which agreed checks are satisfied, which earlier reviews still count, and what needs attention next. | [Runs and Workflows](https://artifactize.dev/docs/concepts/runs.html) |
-| Agent and Human reviewers inspect the project through read-only tools from the toolsets an Artifact composes (a runtime eval runs its declared `command` and `args` directly), and teammates and CI share reusable verdicts through the cloud team review store (`artifactize remote`) and inspect or run checks through MCP and the CLI. | [Tools](https://artifactize.dev/docs/guides/tools.html), [Team & CI](https://artifactize.dev/docs/guides/team-and-ci.html), [CLI & MCP](https://artifactize.dev/docs/reference/cli-and-mcp.html) |
+| Agent and Human reviewers use the tools an Artifact provides. A declared command can change files: check what it runs before using it. A runtime eval runs its own `command` and `args` directly. Teammates and CI can share reusable verdicts through the team review store (`artifactize remote`). | [Tools](https://artifactize.dev/docs/guides/tools.html), [Team & CI](https://artifactize.dev/docs/guides/team-and-ci.html), [CLI & MCP](https://artifactize.dev/docs/reference/cli-and-mcp.html) |
 
 ## 2. Working with a client
 
@@ -138,9 +138,9 @@ boundary or fingerprint fix, not an execution option.
 for an Artifact or `artifactize verify --eval app/tests --json` for one eval). Keep the Run ID, including when it comes in an MCP Task:
 artifactize owns the Run, so ending your turn does not stop it. Read the results with
 `run_show` (CLI: `artifactize run show RUN_ID --json`). While machine work can still run,
-use a bounded read such as `run_show` with `{"run": "RUN_ID", "seconds": 30}`
-(CLI: `artifactize run show RUN_ID --wait --timeout-ms 30000`, which waits for the Run to
-settle and stops waiting at the timeout). Use `request_show` for a request's saved
+use `run_show` with `{"run": "RUN_ID", "seconds": 30}` to wait for a change or the timeout.
+The CLI command `artifactize run show RUN_ID --wait --timeout-ms 30000` instead waits for
+settlement or the timeout. Use `request_show` for a request's saved
 result or `request_logs` for runtime output. Tell the user what ran, what was reused,
 and who needs to act next. If the outcome is `YELLOW`, stop observing and name the
 sign-offs for a person to answer in Review. Keep the focus on the result the user needs;

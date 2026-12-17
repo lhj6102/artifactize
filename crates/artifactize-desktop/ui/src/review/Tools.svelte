@@ -22,7 +22,6 @@
     );
     return names.map((artifact) => ({ artifact, tools: tools.filter((tool) => tool.artifact === artifact) }));
   });
-  const usable = $derived(review.owned && !review.busy && !review.settled);
 
   function run(tool: ToolView) {
     app.runTool(review, tools.indexOf(tool));
@@ -52,7 +51,7 @@
           {#each group.tools as tool (tool.name)}
             {@const claimant = review.view?.claim && !review.owned ? review.view.claim.reviewer : null}
             {@const hint = review.owned || review.settled ? tool.description : claimant ? `Taken by ${claimant}` : "Claim to run the tools"}
-            <button class="button small" title={hint} disabled={!usable} onclick={() => run(tool)}><Icon name="play" />{tool.operation}</button>
+            <button class="button small" title={hint} disabled={!review.toolsEnabled} onclick={() => run(tool)}><Icon name="play" />{tool.operation}</button>
           {/each}
         </div>
       </div>

@@ -1,5 +1,5 @@
 artf agent-hey-arti : files = {
-  path = "agent-plugin/skills/hey-arti/SKILL.md"
+  path = "agent-plugin/skills/hey-arti/"
   tags = ["type:skill"]
 
   eval consultant : human = {

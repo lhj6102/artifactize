@@ -149,6 +149,22 @@ it("treats a review URL as read-only and sends just the admitted name and job af
   expect(requests("human_draft_submit")).toHaveLength(0);
 });
 
+it("leaves an unresolved viewer reference as text, without hiding the reason in the tool preview", async () => {
+  const view = humanView("review", { instruction: [{ kind: "artifact", name: "release", path: "release/" }] });
+  view.tools[0].kind = "viewer";
+  view.tools[0].error = "No viewer available";
+  const { requests } = page("request=run-a-2", view);
+  const reference = await screen.findByTitle("release/");
+  expect(reference.tabIndex).toBe(-1);
+  expect(screen.queryByRole("link", { name: "release" })).toBeNull();
+  await fireEvent.click(reference);
+  expect(screen.queryByRole("dialog")).toBeNull();
+  await fireEvent.click(screen.getByRole("button", { name: "notes" }));
+  await screen.findByText("No viewer available");
+  expect((screen.getByRole("button", { name: "Run locally" }) as HTMLButtonElement).disabled).toBe(true);
+  expect(requests("human_run")).toHaveLength(0);
+});
+
 it("does not authorize unresolved commands", async () => {
   const view = humanView("review");
   view.tools[0].error = "No program found";
