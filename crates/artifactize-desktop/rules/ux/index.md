@@ -58,11 +58,11 @@ The mode journeys live beside this overview:
 The journeys below describe the desktop window. The local browser shares Verify, Review and
 the Artifact Viewers, with these differences from the window:
 
-- A Run or review link first asks an unpaired browser to connect. Open the local file named
-  on the page and paste its code into **Pairing code**, then choose **Connect**. An accepted
-  code opens the linked Run in Verify or the exact request in Review. A refusal says why.
-  Opening a link never claims, runs a tool, chooses a verdict or submits. Reconnecting never
-  retries an action. A disconnected page says it is waiting to reconnect.
+- A Run or review link opens the linked Run in Verify or the exact request in Review at once,
+  in any browser on this computer, with no code, sign-in or prompt first. Opening a link
+  never claims, runs a tool, chooses a verdict or submits. A refused action says why and is
+  never retried, not even after reconnecting. A disconnected page says it is waiting to
+  reconnect.
 - The bar, palette and Help offer Verify and Review, not Chat or Settings. There are no
   references into Chat, desktop updates, pet overlay or Quit action. Close the tab to leave;
   a claim remains until released or settled. The saved draft follows the same review.
