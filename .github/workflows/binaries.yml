@@ -237,7 +237,8 @@ jobs:
     name: Build desktop universal-apple-darwin
     if: inputs.platform != 'linux' && inputs.platform != 'windows' && inputs.platform != 'linux-desktop'
     runs-on: macos-15
-    timeout-minutes: 60
+    # Cold universal builds have taken 60 minutes including cache save, before any stapler retries.
+    timeout-minutes: 90
     continue-on-error: true
     env:
       TARGET: universal-apple-darwin
@@ -269,11 +270,11 @@ jobs:
         run: |
           pnpm install --frozen-lockfile
           pnpm build
-      - name: Build both commands for both CPUs
+      # One feature resolution per target: the commands and Chat share expensive dependencies.
+      - name: Build the desktop sidecars for both CPUs
         run: |
-          for cpu in aarch64 x86_64; do
-            cargo build --release --locked -p artifactize -p artifactize-tools --target "$cpu-apple-darwin"
-          done
+          cargo build --release --locked -p artifactize -p artifactize-tools -p artifactize-chat --bins \
+            --target aarch64-apple-darwin --target x86_64-apple-darwin
       - name: Bundle the universal app (signed and notarized when the secrets exist)
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
@@ -376,8 +377,8 @@ jobs:
         run: |
           pnpm install --frozen-lockfile
           pnpm build
-      - name: Build both commands
-        run: cargo build --release --locked -p artifactize -p artifactize-tools --target "$TARGET"
+      - name: Build the desktop sidecars
+        run: cargo build --release --locked -p artifactize -p artifactize-tools -p artifactize-chat --bins --target "$TARGET"
       # linuxdeploy is itself an AppImage; runners have no FUSE to mount it.
       - name: Bundle the AppImage and deb
         run: APPIMAGE_EXTRACT_AND_RUN=1 sh .github/scripts/build-desktop.sh "$TARGET" "$VERSION"
@@ -387,7 +388,7 @@ jobs:
         run: |
           docker run --rm -v "$PWD:/src:ro" -w /src -e DEBIAN_FRONTEND=noninteractive ubuntu:22.04 sh -euc '
             apt-get update -qq
-            apt-get install -y -qq --no-install-recommends xvfb xdotool >/dev/null
+            apt-get install -y -qq --no-install-recommends xvfb xdotool python3 >/dev/null
             sh .github/scripts/smoke-desktop.sh deb "$1" "dist/artifactize-desktop-v$1-$2.deb"' sh "$VERSION" "$TARGET"
       - name: Install the app with install.sh and open it from its launcher
         run: |
