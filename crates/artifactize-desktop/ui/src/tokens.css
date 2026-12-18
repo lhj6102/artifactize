@@ -1,71 +1,73 @@
 /* The desktop app's design tokens, named by role. This file is the reference the UI mirrors
    (ui/src/tokens.css is a copy, and an eval keeps the two equal).
 
-   Black Liquid Glass in two layers. A neutral near-black window carries the frameless Main
-   area and solid bottom bar. Glass catches light at its edges. The left Pane sits over the
-   quiet backdrop; the denser right inspector obscures text and lines moving behind it.
-   Both keep the same hairline, short sheen and soft shadow. Menus and dialogs sit above them.
+   A shell and its containers, in cool near-blacks with a trace of blue. The shell is the
+   window: one flat surface that is also the bottom bar. Inside it, two darker containers with
+   rounded corners and a hairline hold the work: the Pane at the left, the Main area at the
+   right. The Detail floats inside the Main area's container as a raised pane of glass that
+   obscures what moves behind it. Menus and dialogs sit above everything.
 
-   Selection is a darker face with brighter text, never heavier type. Silver marks active
-   settings and the shown mode. Only statuses and the small warm mark for the current or
-   edited item carry hue. The app is dark only, whatever the system's appearance. */
+   Selection is a lighter face with brighter text, never heavier type. Silver marks active
+   settings and the shown mode. Only statuses and the sky-blue mark for the current or edited
+   item carry hue. The app is dark only, whatever the system's appearance. */
 :root {
-  /* Backdrop and glass */
-  --backdrop: #0d0d0d;
-  --ambient: rgb(255 255 255 / 2%);
+  /* Shell, containers and glass */
+  --backdrop: #18181c;
   --glass-highlight: rgb(255 255 255 / 8%);
   --glass-blur: 24px;
   --inspector-blur: 40px;
+  --shell-gap: 6px;
   --editor-gap: 8px;
 
   /* Surfaces */
-  --surface-bar: #161616;
-  --surface-app: rgb(0 0 0 / 12%);
-  --surface-panel: rgb(37 37 37 / 76%);
-  --surface-inspector: #222222;
-  --surface-group: rgb(255 255 255 / 8%);
-  --surface-input: rgb(0 0 0 / 39%);
-  --surface-raised: rgb(43 43 43 / 94%);
-  --surface-dialog: rgb(43 43 43 / 97%);
+  --surface-bar: #18181c;
+  --surface-app: #101014;
+  --surface-panel: rgb(36 36 40 / 76%);
+  --surface-inspector: #242428;
+  --surface-group: rgb(255 255 255 / 6%);
+  --surface-input: rgb(255 255 255 / 5%);
+  --surface-raised: rgb(41 41 45 / 94%);
+  --surface-dialog: rgb(41 41 45 / 97%);
 
   /* Lines, strongest first */
   --line-panel: rgb(255 255 255 / 16%);
+  --line-container: rgb(255 255 255 / 17%);
   --line-node: rgb(255 255 255 / 17%);
   --line-group: rgb(255 255 255 / 8%);
   --line-section: rgb(0 0 0 / 31%);
   --line-input: rgb(255 255 255 / 13%);
-  --edge: #969696;
+  --edge: #96969a;
 
   /* Ink */
-  --ink: #efefef;
-  --ink-2: #b7b7b7;
-  --label: #d0d0d0;
+  --ink: #f0f0f1;
+  --ink-2: #b7b7ba;
+  --label: #cfcfd1;
   --ink-bright: #ffffff;
-  --ink-off: #a8a8a8;
-  --ink-3: #858585;
-  --ink-on-accent: #0c0c0c;
+  --ink-off: #a7a7a9;
+  --ink-3: #858588;
+  --ink-on-accent: #101014;
 
   /* Interaction */
-  --accent: #dcdcdc;
+  --accent: #dcdcdf;
   --accent-soft: rgb(255 255 255 / 11%);
-  --selection: rgb(0 0 0 / 55%);
-  --selection-edge: rgb(255 255 255 / 26%);
-  --active: #d4d4d4;
-  --focus: #e8e8e8;
-  --current-mark: #ffa541;
-  --line-primary: #d8d8d8;
+  --selection: rgb(255 255 255 / 14%);
+  --selection-edge: rgb(255 255 255 / 20%);
+  --active: #d4d4d7;
+  --focus: #e8e8ea;
+  --current-mark: #33bfff;
+  --line-primary: #d8d8db;
   --handle: #ffffff;
-  --handle-edge: #141414;
-  --outline-selected: #dedede;
+  --handle-edge: #101014;
+  --outline-selected: #dedee1;
   --scrim: rgb(0 0 0 / 50%);
 
   /* The bottom bar: a flat cell and a silver mark distinguish the shown mode. */
-  --bar-ink: #a8a8a8;
+  --bar-ink: #a7a7a9;
   --bar-ink-on: #ffffff;
   --bar-active: rgb(255 255 255 / 8%);
   --bar-mark: var(--active);
   --bar-count-fill: rgb(255 255 255 / 14%);
-  --bar-count-ink: #efefef;
+  --bar-count-ink: #f0f0f1;
 
   /* Statuses, one colour each wherever they show (a list, a chip, a graph's node), read with
      their glyph or word; the last two are what verify would do, on a Current */
@@ -82,6 +84,7 @@
 
   /* Shape and rhythm */
   --radius-panel: 12px;
+  --radius-container: 8px;
   --radius-control: 6px;
   --radius-chip: 8px;
   --row: 24px;

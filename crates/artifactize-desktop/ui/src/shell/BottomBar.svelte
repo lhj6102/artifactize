@@ -52,14 +52,13 @@
 </footer>
 
 <style>
-  /* The darkest surface, opened above by a panel line; the modes centred on the window. */
+  /* The shell's own strip, with no line of its own; the modes centred on the window. */
   .bar {
     display: grid;
     grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
     align-items: stretch;
     gap: var(--gap);
     height: var(--bar-height);
-    border-top: 1px solid var(--line-panel);
     background: var(--surface-bar);
   }
   /* Above the Settings overlay and dialog, so its Settings button closes it again. */

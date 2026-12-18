@@ -89,8 +89,8 @@
 </section>
 
 <style>
-  /* The Main area lies on the base (D-SYS-2): no frame, fill or corner of its own; its working
-   * area (a graph's canvas, a conversation, the code) brings its own --surface-app tint. */
+  /* The Main area fills its container (D-SYS-2), which brings the frame, the fill and the corners;
+   * its working area (a graph's canvas, a conversation, the code) is on the same --surface-app. */
   .stage-area {
     height: 100%;
     display: grid;
@@ -104,7 +104,7 @@
     outline-offset: -2px;
   }
   /* One 32px row, the same in Chat and Verify: the way back, the tabs after it (never moved by
-   * the tools), the tools at the right; on the base, closed below by a group line. */
+   * the tools), the tools at the right; on the container, closed below by a group line. */
   .stage-head {
     position: relative;
     z-index: 30;

@@ -297,7 +297,7 @@
   <PaneGroup direction="horizontal" autoSaveId="review-layout" class="columns">
     {#if app.paneShown}
       <Split id="review-pane" order={1} defaultSize={24} minSize={12}>
-        <section class="pane floating-pane" class:focused={r.focus === "pane"} aria-label="Reviews" onfocusin={() => (r.focus = "pane")}>
+        <section class="pane shell-container" class:focused={r.focus === "pane"} aria-label="Reviews" onfocusin={() => (r.focus = "pane")}>
           <SearchField
             bind:value={() => query, setQuery}
             bind:input={r.panes.filter}
@@ -338,7 +338,7 @@
       </Split>
       <PaneResizer class="resizer" />
     {/if}
-    <Split id="review-main" order={2} defaultSize={app.paneShown ? 76 : 100} minSize={30}>
+    <Split id="review-main" class="shell-container" order={2} defaultSize={app.paneShown ? 76 : 100} minSize={30}>
       <div class="main" style:--detail-width={app.detailWidth === null ? null : `${app.detailWidth}px`}>
         <!-- The header row holds controls only (D-REV-8): the way back, and Close; the Pane's
              selected row names the review's eval, the column's head its title. -->
@@ -505,7 +505,7 @@
     cursor: pointer;
   }
   /* Each review is a pill of the Pane (D-SYS-13): lit under the pointer, the open one the
-   * smoked glass pill (.pill-chosen). */
+   * lighter pill (.pill-chosen). */
   .list li[role="option"]:not(.selected):hover {
     --pill: var(--surface-group);
   }
