@@ -31,31 +31,30 @@ afterEach(() => {
 });
 
 class Stream {
+  static readonly CLOSED = 2;
   constructor(readonly url: string) {}
+  readyState = 0;
   onopen?: () => void;
+  onerror?: () => void;
   onmessage?: (event: { data: string }) => void;
   send(event: string, payload: unknown) { this.onmessage?.({ data: JSON.stringify({ event, payload }) }); }
   close = vi.fn();
 }
 
-function page(query: string, view: HumanView = humanView("review"), paired = true) {
+const REPLACED = "This page's state directory was replaced. Ask your agent for a fresh link.";
+
+function page(query: string, view: HumanView = humanView("review")) {
   history.replaceState(null, "", `/?${query}`);
   const draft = draftLibrary();
-  const fixture = { paired, view, waiting: 0, notice: {} as object, stream: null as Stream | null };
+  const fixture = { gone: false, view, waiting: 0, notice: {} as object, stream: null as Stream | null, streams: 0 };
   const calls: { url: string; args: Record<string, unknown>; headers: Headers }[] = [];
   const requests = (command: string) => calls.filter(({ url }) => url === `/api/${command}`);
   vi.stubGlobal("EventSource", class extends Stream {
-    constructor(url: string) { super(url); fixture.stream = this; }
+    constructor(url: string) { super(url); fixture.stream = this; fixture.streams += 1; }
   });
   let snapshot = browseView(1);
   function respond(url: string, args: Record<string, unknown>) {
-    if (url === "/session") return fixture.paired ? { paired: true } : { paired: false, codeFile: "/local/pair-code" };
-    if (url === "/pair") {
-      if (args.code !== "123456") return Response.json({ kind: "invalid", message: "Incorrect code" }, { status: 403 });
-      fixture.paired = true;
-      return { proof: "origin-proof" };
-    }
-    if (!fixture.paired) return Response.json({ kind: "invalid", message: "Pair again" }, { status: 401 });
+    if (fixture.gone) return Response.json({ kind: "invalid", message: REPLACED }, { status: 410 });
     const command = url.slice("/api/".length);
     const saved = draft.answer(command, args);
     if (saved) return saved;
@@ -97,29 +96,20 @@ function page(query: string, view: HumanView = humanView("review"), paired = tru
   return { fixture, calls, requests, rendered };
 }
 
-it("pairs before reading a Run, sends the origin proof and tab ID, and follows the live count without Chat or Settings", async () => {
-  const { calls, requests, fixture, rendered } = page("run=run-a&pet=ignored", undefined, false);
-  await screen.findByText("/local/pair-code");
-  expect(calls.map(({ url }) => url)).toEqual(["/session"]);
-  expect(fixture.stream).toBeNull();
-  const field = screen.getByLabelText("Pairing code") as HTMLInputElement;
-  field.value = "wrong";
-  await fireEvent.submit(field.form!);
-  await screen.findByText("Incorrect code");
-  expect(field.value).toBe("");
-  field.value = "123456";
-  await fireEvent.submit(field.form!);
+it("opens a linked Run in a fresh browser with no sign-in, sends the tab ID, and follows the live count without Chat or Settings", async () => {
+  const { calls, requests, fixture, rendered } = page("run=run-a&pet=ignored");
   await screen.findByRole("button", { name: "Run details" });
   expect(requests("browse").some(({ args }) => (args.navigate as Navigate).run.kind === "reference")).toBe(true);
+  expect(calls.every(({ url }) => url.startsWith("/api/"))).toBe(true);
   const tab = calls[0].headers.get("X-Artifactize-Tab");
   expect(tab).toBeTruthy();
   expect(fixture.stream?.url).toBe(`/events?tab=${tab}`);
-  for (const { url, headers } of calls) {
+  for (const { headers } of calls) {
     expect(headers.get("X-Artifactize")).toBe("1");
     expect(headers.get("X-Artifactize-Tab")).toBe(tab);
-    if (url.startsWith("/api/")) expect(headers.get("X-Artifactize-Proof")).toBe("origin-proof");
+    expect(headers.get("Content-Type")).toBe("application/json");
   }
-  expect(Object.values(localStorage)).not.toContain("123456");
+  expect(localStorage).toHaveLength(0);
   expect(screen.queryByRole("button", { name: /Chat|Settings/ })).toBeNull();
   expect(calls.some(({ url }) => /chat_|agent|pet_|release_|schedule/.test(url))).toBe(false);
   fixture.waiting = 4;
@@ -175,17 +165,29 @@ it("does not authorize unresolved commands", async () => {
   expect(requests("human_run")).toHaveLength(0);
 });
 
-it("pairs again after a 401 without replaying the interrupted verdict", async () => {
+it("reopens a refused event stream without replaying the refused verdict", async () => {
   const { fixture, requests } = page("request=run-a-2");
   await fireEvent.click(await screen.findByRole("radio", { name: /^GREEN/ }));
   const submit = await screen.findByRole("button", { name: /Submit GREEN/ });
   await waitFor(() => expect((submit as HTMLButtonElement).disabled).toBe(false));
   expect(requests("human_draft_submit")).toHaveLength(0);
-  fixture.paired = false;
+  fixture.gone = true;
   await fireEvent.click(submit);
-  const field = await screen.findByLabelText("Pairing code") as HTMLInputElement;
-  field.value = "123456";
-  await fireEvent.submit(field.form!);
+  await screen.findByText(REPLACED);
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    fixture.stream!.readyState = Stream.CLOSED;
+    fixture.stream!.onerror?.();
+    await screen.findByText("Disconnected from Artifactize. Waiting to reconnect…");
+    expect(fixture.streams).toBe(1);
+    await vi.advanceTimersByTimeAsync(3000);
+  } finally {
+    vi.useRealTimers();
+  }
+  expect(fixture.streams).toBe(2);
+  fixture.gone = false;
+  fixture.stream!.onopen?.();
+  await waitFor(() => expect(screen.queryByText("Disconnected from Artifactize. Waiting to reconnect…")).toBeNull());
   await screen.findByRole("button", { name: /Submit GREEN/ });
   expect(requests("human_draft_submit").map(({ args }) => args)).toEqual([{ id: "run-a-2", job: 1 }]);
 });
@@ -222,7 +224,7 @@ it("scopes plugin frames to the viewer session, isolated from the application or
   const before = requests("viewer_context").length;
   fixture.stream?.onopen?.();
   await waitFor(() => expect(requests("viewer_context")).toHaveLength(before + 1));
-  expect(frame.getAttribute("src")).toBe(`/plugin/17?${fixture.stream?.url.split("?")[1]}`);
+  expect(frame.getAttribute("src")).toBe("/plugin/17");
   for (const call of calls.filter(({ url }) => url.startsWith("/api/"))) {
     expect(call.headers.get("X-Artifactize-Viewer")).toBe("17");
     expect(call.args).toEqual({ session: 17 });

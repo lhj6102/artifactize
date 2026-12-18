@@ -2041,6 +2041,30 @@ async fn a_read_only_server_serves_only_tools_that_start_nothing_in_the_project(
         plugins,
         "MCP-READ-ONLY: no call added or removed a plugin"
     );
+    // An open Run that exists is no more cancellable than one that never did.
+    let ordinary = Host::start(project.command(), false, None).await;
+    let submitted = ordinary
+        .tool(
+            "MCP-VERIFY-TOOLS",
+            "verify",
+            json!({"scope":{"kind":"all"}}),
+        )
+        .await;
+    let run = submitted["run"].as_str().unwrap();
+    project.ready().await;
+    let refused = host.result("run_cancel", json!({"run":run})).await;
+    assert_eq!(
+        refused.is_error,
+        Some(true),
+        "MCP-READ-ONLY: run_cancel is not accepted for an open Run"
+    );
+    project.release();
+    let audit = settled(&ordinary, run).await;
+    assert_eq!(
+        audit["status"], "GREEN",
+        "MCP-READ-ONLY: the open Run went on to finish uncancelled"
+    );
+    ordinary.close().await;
     host.close().await;
 }
 

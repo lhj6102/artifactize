@@ -1,4 +1,4 @@
-//! Authenticated browser edge. Tabs navigate independently, but changes, claims, active
+//! The local browser edge. Tabs navigate independently, but changes, claims, active
 //! reviews and admitted viewers belong to the host, not to a page's navigation lifetime.
 use super::{
     App, Failure, Launch, RESCAN, browse, code, definitions, detail, graph, human, request,

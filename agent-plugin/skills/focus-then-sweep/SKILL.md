@@ -26,8 +26,7 @@ For CLI commands in this plugin, use the `hey-arti` skill's launcher in place of
 the actual `verify_url` in the conversation and link each waiting request to its own
 `review_urls` entry by request ID. Use `verify` or `run_show` (including Task metadata),
 or CLI `verify … --json` and `run show RUN_ID --json`. Read the Run again for fresh links
-if needed; never invent one. Leave browser pairing to the person: never read, request or
-relay the pairing code.
+if needed; never invent one.
 
 ## Observe a Run without waiting on a person
 

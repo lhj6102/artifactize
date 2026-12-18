@@ -166,7 +166,7 @@ Run을 제출할 때는 `verify`, 조회할 때는 `run_show`, 취소할 때는 
 
 MCP에서는 Human 승인을 요청하지 않으며 Task도 `input_required` 상태가 되지 않습니다. `YELLOW`가 나오면 대기를 멈추고 사람이 Review에서 승인할 수 있도록 안내하세요. 완료된 `verify` Task의 `waiting_signoffs`에는 승인 요청 일부가 나옵니다. 아직 답하지 않은 승인 요청 전체는 `run_show`에 `summary: true`를 넘겨 확인하세요.
 
-대화에는 `verify_url`과 `review_urls`의 링크만 올리고 브라우저 연결 코드는 공유하지 마세요. 두 필드는 `verify`와 `run_cancel` 결과, `run_show`의 각 페이지, `run_list`의 각 항목에 나옵니다. Task를 받으면 처음에는 `_meta`에서, 나중에는 완료 결과에서 확인할 수 있습니다. 응답 하나에는 링크가 일부만 나올 수 있습니다. 대기 중인 요청의 Review 링크를 모두 보려면 `run_show`에 `summary: true`를 넘기세요. 전체 페이지를 이어 붙인 JSON에서 `review_urls`를 확인하세요.
+대화에는 `verify_url`과 `review_urls`의 링크를 올리세요. 두 필드는 `verify`와 `run_cancel` 결과, `run_show`의 각 페이지, `run_list`의 각 항목에 나옵니다. Task를 받으면 처음에는 `_meta`에서, 나중에는 완료 결과에서 확인할 수 있습니다. 응답 하나에는 링크가 일부만 나올 수 있습니다. 대기 중인 요청의 Review 링크를 모두 보려면 `run_show`에 `summary: true`를 넘기세요. 전체 페이지를 이어 붙인 JSON에서 `review_urls`를 확인하세요.
 
 성공한 `verify`, `run_show`, `run_cancel` 결과에는 Run이 `artifactize:run/RUN_ID` 링크로 담기므로, 호스트는 결과를 파싱하지 않고도 Run을 보여 줄 수 있습니다. 같은 프로젝트의 어떤 호스트든 이 링크를 `resources/read`로 읽을 수 있으며, 기다리지 않고 바로 `run_show`의 전체 JSON을 돌려받습니다. 한 번의 응답에 담기지 않을 만큼 큰 Run은 `run_show`로 페이지를 나눠 읽으세요. 없는 Run이나 다른 URI는 invalid-params 오류가 됩니다.
 

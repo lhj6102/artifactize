@@ -1,6 +1,10 @@
 //! The built-in browser transport. Discovery goes through authenticated local IPC, never
-//! an HTTP probe. HTTP exposes only bundled assets, pairing, and the shared browser surface.
-mod auth;
+//! an HTTP probe. HTTP exposes only bundled assets and the shared browser surface.
+//!
+//! Every local client that reaches the loopback port is trusted alike: a pairing secret on
+//! disk proves only file access, which a local agent has as well. The edge instead refuses
+//! what a web page from another site can send: a foreign Host (DNS rebinding), a foreign
+//! Origin or fetch site, and any command that is not a same-origin JSON POST.
 mod discovery;
 mod http;
 #[cfg(test)]
@@ -18,12 +22,10 @@ use axum::{Router, http::HeaderMap};
 use tokio::{net::TcpListener, time::Instant};
 
 use crate::{platform, surface::Browser};
-use auth::Auth;
 use discovery::Service;
 pub use discovery::ensure;
 #[cfg(any(test, feature = "test-support"))]
 pub use discovery::shutdown;
-use http::Rejected;
 
 /// Look up a bundled, relative name (including `index.html`) and return its MIME type and bytes.
 pub type Assets = fn(&str) -> Option<(&'static str, &'static [u8])>;
@@ -50,7 +52,7 @@ impl Activity {
     }
 }
 
-/// Only authenticated requests hold a lease. Start the idle period at the last disconnect.
+/// Only commands and event streams hold a lease. Start the idle period at the last disconnect.
 struct Active(Activity);
 
 impl Drop for Active {
@@ -65,7 +67,6 @@ struct Server {
     origin: String,
     assets: Assets,
     browser: Browser,
-    auth: Mutex<Auth>,
     activity: Activity,
 }
 
@@ -90,7 +91,6 @@ pub async fn serve(state: &Path, browser: Browser, assets: Assets) -> io::Result
         host,
         assets,
         browser,
-        auth: Mutex::new(Auth::new(service.state.clone(), &service.endpoint.identity)),
         service,
         activity: Activity(Arc::new(Mutex::new(Instant::now()))),
     });
