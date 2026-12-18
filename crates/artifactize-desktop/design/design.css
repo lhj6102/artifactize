@@ -1,11 +1,11 @@
 /* The design pages' own chrome: the page around a screen's figure, its callouts, notes and
    rules. It uses the same tokens as the screens, so the pages read in the app's one dark scheme:
-   the page is the window's softly lit backdrop, its rule lists and screen cards glass. */
+   the page is the window's shell, its rule lists and screen cards glass. */
 :root {
   --page-max: 1240px;
 }
 html {
-  background: var(--window-light), var(--backdrop);
+  background: var(--backdrop);
   background-attachment: fixed;
 }
 body {
