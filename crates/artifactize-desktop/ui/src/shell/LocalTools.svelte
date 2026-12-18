@@ -67,6 +67,8 @@
         <Stage label="Current graph" bind:element={workspace.panes.main} onkeydown={graphKey}>
           {#snippet status()}<ScanState {branch} />{/snippet}
           {#snippet tools()}
+            <!-- The Current's own tools, after the graph's Fit and a separator (D-CUR-3). -->
+            <span class="tool-sep"></span>
             <button class="tool" onclick={() => void current.open(branch, true)}>Refresh</button>
             {#if current.scanning}
               <button class="tool" onclick={() => void current.cancel(branch)}>Cancel check</button>

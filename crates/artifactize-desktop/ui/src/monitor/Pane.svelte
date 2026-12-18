@@ -74,7 +74,7 @@
   }
 </script>
 
-<section class="pane floating-pane" class:focused={m.focus === "pane"} aria-label="Pane" onfocusin={() => (m.focus = "pane")}>
+<section class="pane shell-container" class:focused={m.focus === "pane"} aria-label="Pane" onfocusin={() => (m.focus = "pane")}>
   <SearchField
     bind:value={query}
     bind:input={m.panes.search}

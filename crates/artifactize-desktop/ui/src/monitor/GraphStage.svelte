@@ -98,7 +98,7 @@
   }
   /* The inspector pops out over the graph's right (D-INS-1): a pane of glass --editor-gap in
    * from the graph's top (--graph-top, the stage header's bottom), the area's right edge and
-   * its bottom (the bar), blurring what lies under it (D-SYS-2). It sets its own width, by
+   * its bottom (the container's), blurring what lies under it (D-SYS-2). It sets its own width, by
    * default or by a drag, within the graph's area (as detail-width.ts fits a drag); its content
    * never sizes it, and wraps or scrolls in its own boxes. Under the header row alone until a
    * graph is drawn. No accent line marks focus in it (D-MAIN-1). */

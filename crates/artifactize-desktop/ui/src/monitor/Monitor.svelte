@@ -333,7 +333,7 @@
       </Split>
       <PaneResizer class="resizer" />
     {/if}
-    <Split id="main" order={2} defaultSize={app.paneShown ? 76 : 100} minSize={mainMin}>
+    <Split id="main" class="shell-container" order={2} defaultSize={app.paneShown ? 76 : 100} minSize={mainMin}>
       <GraphStage detail={m.opened && source && keyOf(m.opened.source) === keyOf(source) ? detail : undefined}>
         <Stage
           label="Main area"

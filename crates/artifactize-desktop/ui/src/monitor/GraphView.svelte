@@ -575,7 +575,9 @@
 <svelte:window onkeydown={(event) => void minimizeKey(event)} />
 
 <div class="graph">
-  <!-- What acts on the graph: its tools, among the stage header's (D-GRAPH-4). -->
+  <!-- What acts on the graph: its tools, among the stage header's (D-GRAPH-4). On a Current the
+       stage that owns its check (Chat's main area, the Current graph window) adds a separator,
+       Refresh and Check all or Cancel check after them in the same header row (D-CUR-3). -->
   {#snippet finder()}
     <GraphFind {source} {branch} onchoose={(found) => void choose(found)} onclose={() => (m.finding = false)} />
   {/snippet}

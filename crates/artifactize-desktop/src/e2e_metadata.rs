@@ -19,12 +19,15 @@ pub fn check_build(context: &mut tauri::Context<tauri::Wry>) -> std::process::Ex
                 .windows(plugin_path.len())
                 .any(|part| part == plugin_path)
         });
-    // The runner's frame actions (callWindow): focus, orderly close and native title reads.
+    // The runner's frame actions (callWindow): focus, hiding and showing, orderly close and
+    // native title reads.
     // Query the resolved permissions for each window that the suite addresses, including a
     // representative label for the Artifact Viewer's generated viewer-* labels.
     let authority = context.runtime_authority_mut();
     let missing_window_access: Vec<_> = [
         ("main", "set_focus"),
+        ("main", "hide"),
+        ("main", "show"),
         ("main", "close"),
         ("main", "title"),
         ("viewer-1", "title"),

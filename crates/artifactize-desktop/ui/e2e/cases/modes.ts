@@ -7,12 +7,15 @@ import { claudeCode } from "../fixtures/claude.ts";
 import { CHAT_ANSWER, CHAT_GATE, CHAT_MODEL, DECLARE_ANSWER, DEFAULT_MODEL, GRAPH_ANSWER, GRAPH_GATE, GRAPH_PROMPT, NEXT_DELTA, CONTINUE_ANSWER, CONTINUE_PROMPT, installChatProvider, PARTIAL_ANSWER, QUIT_PROMPT, STOP_PROMPT, STOP_STREAM_CLOSED, WORK_PROMPT } from "../fixtures/chat.ts";
 import { runtimeProfile } from "../fixtures/declarations.ts";
 import { addRepository, artifactize, cli, createEmpty, createRelease, declareRelease, environment, git, initRepo, request, requests, savedRuns, signOff, verifyWaiting } from "../fixtures/repo.ts";
-import { exists, makeDirectory, nativePath, readText, readTextIfExists, writeText, type NativePath } from "../portable.ts";
+import { exists, makeDirectory, nativePath, readText, readTextIfExists, removeTree, writeText, type NativePath } from "../portable.ts";
 import { portablePath } from "../platform.ts";
 import { scenario, type Scenario } from "../scenario.ts";
 import type { App } from "../views/app.ts";
 import { ACP_START_TIMEOUT } from "../views/chat.ts";
 import { windows } from "../views/viewers.ts";
+
+/** The file the test build writes the system's notifications to, one JSON object a line. */
+const NOTICES = "notices.jsonl";
 
 /** The name a person gives the session that started a Run (J-CHAT-SESSIONS). */
 const RENAMED = "Release notes check";
@@ -287,14 +290,15 @@ export const scenarios: Scenario[] = [
   }),
   scenario({
     id: "chat-signals",
-    title: "A turn that ends while Review is shown is counted on the bar's Chat and shows ended the moment Chat is shown again; a question waiting in a session not looked at is counted until it is opened; the notification choice starts off and is kept in the next launch",
+    title: "A turn that ends while Review is shown is counted on the bar's Chat and shows ended the moment Chat is shown again; a question waiting in a session not looked at is counted until it is opened; the notification choice starts off, once on a turn that ends while the window is behind shows one notification naming the session and its branch, and the choice is kept in the next launch",
     journeys: ["J-CHAT-ATTENTION", "J-MODES", "J-BAR", "J-SET-NOTIFY"],
     prepare: async (owned) => {
       const fixture = await createRelease(owned);
       await installChatProvider(owned, fixture);
       const env = claudeCode(fixture, environment(fixture));
       writeText(nativePath(fixture.root, "claude-signed-in"), "signed in");
-      return { fixture, args: ["--repo", fixture.repo], data: null, env: { ...env, DESKTOP_TEST_CLAUDE_QUESTIONS: "1" } };
+      // The test build writes the system's notifications to this file (J-SET-NOTIFY).
+      return { fixture, args: ["--repo", fixture.repo], data: null, env: { ...env, DESKTOP_TEST_CLAUDE_QUESTIONS: "1", ARTIFACTIZE_E2E_NOTICES: nativePath(fixture.root, NOTICES) } };
     },
     run: async (app, { fixture }) => {
       await app.mode("Chat");
@@ -341,6 +345,22 @@ export const scenarios: Scenario[] = [
       await app.settings.tab("Notifications");
       assert.equal(await app.settings.notifies(), true, "the choice holds while the app runs");
       await app.settings.close("Close");
+      // With the choice on, a turn that ends while the window is behind shows one notification:
+      // what happened in which session, and its project and branch. Nothing was shown before.
+      const notices = nativePath(fixture.root, NOTICES);
+      assert.equal(exists(notices), false, "no notification while the choice was off");
+      removeTree(nativePath(fixture.root, GRAPH_GATE));
+      await app.chat.create();
+      await app.chat.model(CHAT_MODEL);
+      await app.chat.send(GRAPH_PROMPT);
+      await app.chat.working();
+      await app.background();
+      writeText(nativePath(fixture.root, GRAPH_GATE), "answer");
+      await app.eventually(() => exists(notices), "the turn that ended behind the window showed a notification");
+      await app.front();
+      await app.chat.finished();
+      const shown = readText(notices).trim().split("\n").map((line) => JSON.parse(line) as unknown);
+      assert.deepEqual(shown, [{ title: `Agent finished · ${await app.chat.shownTitle()}`, body: "repo · master" }], "one notification names the session, its project and branch");
     },
     restarted: async (app) => {
       await app.settings.open();

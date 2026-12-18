@@ -382,6 +382,8 @@
     display: grid;
     grid-template: minmax(0, 1fr) / minmax(0, 1fr);
     min-height: 0;
+    /* The shell's margin round the containers, from the window's edges down to the bar (D-SYS-3). */
+    padding: var(--shell-gap) var(--shell-gap) 0;
   }
   .workspace {
     grid-area: 1 / 1;

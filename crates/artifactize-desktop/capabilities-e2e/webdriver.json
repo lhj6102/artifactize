@@ -1,6 +1,6 @@
 {
   "identifier": "webdriver",
-  "description": "WebDriver integration, native window focus and genuine window-close requests for the E2E test build only.",
+  "description": "WebDriver integration, native window focus, hiding and showing, and genuine window-close requests for the E2E test build only.",
   "windows": [
     "main",
     "viewer-*",
@@ -10,6 +10,8 @@
     "wdio:default",
     "wdio-webdriver:default",
     "core:window:allow-set-focus",
+    "core:window:allow-hide",
+    "core:window:allow-show",
     "core:window:allow-close"
   ]
 }

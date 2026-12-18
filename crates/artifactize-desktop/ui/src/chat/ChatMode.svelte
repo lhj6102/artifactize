@@ -966,7 +966,7 @@
   <PaneGroup direction="horizontal" autoSaveId="chat-layout" class="columns">
     {#if app.paneShown}
       <Split id="chat-pane" order={1} defaultSize={20} minSize={PANE_MIN}>
-        <section class="pane floating-pane" aria-label="Chats" bind:this={c.panes.pane}>
+        <section class="pane shell-container" aria-label="Chats" bind:this={c.panes.pane}>
           <div class="top">
             {#if c.searching || c.query !== ""}
               <label class="search">
@@ -1065,7 +1065,7 @@
       </Split>
       <PaneResizer class="resizer" />
     {/if}
-    <Split id="chat-main" order={2} defaultSize={app.paneShown ? 80 : 100} minSize={mainMin}>
+    <Split id="chat-main" class="shell-container" order={2} defaultSize={app.paneShown ? 80 : 100} minSize={mainMin}>
       <Stage label="Chat's main area" notice={mainNotice} bind:noticeOpen={c.noticeOpen} bind:element={c.panes.main} status={live ? scan : undefined}>
         {#snippet tabs()}
           {#if session}
@@ -1101,6 +1101,8 @@
             <button class="tool" aria-label="Side chat" title={sideOff ?? "Side chat"} aria-expanded={sideShown} disabled={sideOff !== null && !sideShown} onclick={() => (sideShown ? c.side.close() : void c.openSide())}><Icon name="chat" /></button>
           {/if}
           {#if session && live}
+            <!-- The Current's own tools, after the graph's Fit and a separator (D-CUR-3). -->
+            <span class="tool-sep"></span>
             <button class="tool" aria-label="Refresh (Ctrl+R)" title="Reload graph declarations" aria-keyshortcuts="Control+R F5" onclick={() => void current.open(session.branchKey, true)}>Refresh</button>
             {#if current.scanning}
               <button class="tool" onclick={() => void current.cancel(session.branchKey)}>Cancel check</button>

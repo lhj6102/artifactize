@@ -94,6 +94,23 @@ export class App {
     return this.browser.execute(() => document.body.innerText);
   }
 
+  /** Put the window behind, as when the person turns to another application: it takes the
+   * system's focus first, then hides, and the page says it has lost the focus. */
+  async background(): Promise<void> {
+    const focused = () => this.browser.execute(() => document.hasFocus());
+    await callWindow(this.browser, "setFocus");
+    await until(this.browser, focused, (now) => now, "the window has the system's focus");
+    await callWindow(this.browser, "hide");
+    await until(this.browser, focused, (now) => !now, "the hidden window lost the system's focus");
+  }
+
+  /** Bring the window in front again, with the system's focus. */
+  async front(): Promise<void> {
+    await callWindow(this.browser, "show");
+    await callWindow(this.browser, "setFocus");
+    await until(this.browser, () => this.browser.execute(() => document.hasFocus()), (now) => now, "the window is in front again");
+  }
+
   /** The native window's own title, as Tauri's window API says it. */
   async windowTitle(): Promise<string> {
     return String(await callWindow(this.browser, "title"));
