@@ -24,40 +24,24 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/artifactize-desktop-smoke.XXXXXXXX")
 app_pid=
 registered_mac=false
 
-linux_app_running() {
-    for stat in /proc/[0-9]*/stat; do
-        IFS= read -r process 2>/dev/null <"$stat" || continue
-        # After the parenthesized command: state, parent PID, process group ID.
-        fields=${process##*) }
-        case $fields in Z\ * | X\ *) continue ;; esac
-        fields=${fields#* }
-        fields=${fields#* }
-        [ "${fields%% *}" != "$app_pid" ] || return 0
-    done
-    return 1
-}
-
 cleanup() {
+    stopped=true
     if [ -n "$app_pid" ]; then
-        if [ "$group" = setsid ]; then
-            # Stop AppRun, the app and WebKit before removing their writable home and state.
-            kill -TERM "-$app_pid" 2>/dev/null || kill "$app_pid" 2>/dev/null || true
-            # wait reaps only the direct child; the rest can still be shutting down.
-            i=0
-            while linux_app_running; do
-                i=$((i + 1))
-                if [ "$i" -eq 10 ]; then kill -KILL "-$app_pid" 2>/dev/null || true; fi
-                [ "$i" -lt 100 ] || fail "$format: app processes did not stop during cleanup"
-                sleep 0.1
-            done
+        kill "$app_pid" 2>/dev/null || true
+        if [ -n "${xvfb_pid:-}" ]; then
+            # The Linux supervisor waits for detached descendants as well as the app.
+            wait "$app_pid" || stopped=false
         else
-            kill "$app_pid" 2>/dev/null || true
+            wait "$app_pid" 2>/dev/null || true
         fi
-        wait "$app_pid" 2>/dev/null || true
     fi
     if [ -n "${xvfb_pid:-}" ]; then
         kill "$xvfb_pid" 2>/dev/null || true
         wait "$xvfb_pid" 2>/dev/null || true
+    fi
+    if [ "$stopped" = false ]; then
+        cat "$work/app.log"
+        fail "$format: Linux app supervision failed; keeping $work"
     fi
     if [ -n "${mount:-}" ]; then hdiutil detach -quiet "$mount" || true; fi
     if [ "$registered_mac" = true ]; then sudo -n rm -f /etc/paths.d/artifactize; fi
@@ -91,8 +75,11 @@ launch() {
     terminal_path=$PATH
     if [ "$format" = installed-mac ]; then terminal_path="$HOME/.local/bin:$PATH"; fi
     if [ -d "$work/probe" ]; then terminal_path="$work/probe:$terminal_path"; fi
+    if [ -n "${xvfb_pid:-}" ]; then
+        set -- python3 -I "$(dirname "$0")/smoke-linux.py" "$@"
+    fi
     HOME="$work/home" XDG_DATA_HOME="$work/home/.local/share" PATH="$terminal_path" ZDOTDIR="$work/home" \
-        $group "$@" --state-dir "$work/state" --reviewer smoke >"$work/app.log" 2>&1 &
+        "$@" --state-dir "$work/state" --reviewer smoke >"$work/app.log" 2>&1 &
     app_pid=$!
     i=0
     until has_window; do
@@ -170,7 +157,6 @@ case $format in
         Xvfb :99 -screen 0 1440x900x24 >/dev/null 2>&1 &
         xvfb_pid=$!
         export DISPLAY=:99 GDK_BACKEND=x11
-        group=setsid
         unset WAYLAND_DISPLAY
         # AppRun runs the app as a child process; this display holds only that app.
         has_window() { xdotool search --onlyvisible --name '^Artifactize$' >/dev/null 2>&1; }
@@ -185,7 +171,6 @@ let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID)
 exit(windows.contains { ($0[kCGWindowOwnerPID as String] as? Int32) == pid && ($0[kCGWindowLayer as String] as? Int) == 0 } ? 0 : 1)
 EOF
         xcrun swiftc -O -o "$work/window" "$work/window.swift" || fail "dmg: cannot build the window probe"
-        group=
         has_window() { "$work/window" "$app_pid"; }
         ;;
     *) fail "smoke-desktop.sh: unknown format $format" ;;

@@ -22,6 +22,39 @@ channels = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(channels)
 
 
+@unittest.skipUnless(sys.platform == "linux", "Linux desktop smoke supervision")
+class DesktopSmokeTest(unittest.TestCase):
+    supervisor = [sys.executable, "-I", str(SCRIPT.with_name("smoke-linux.py")), sys.executable, "-I", "-c"]
+
+    def test_cleanup_waits_for_a_detached_writer_that_ignores_term(self):
+        app = """
+import os, signal, sys, time
+if os.fork() == 0:
+    os.setsid()
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    print(os.getpid(), flush=True)
+    for i in range(300):
+        with open(sys.argv[1], "w") as f:
+            f.write(str(i))
+        time.sleep(0.05)
+else:
+    time.sleep(15)
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            command = [*self.supervisor, app, str(Path(tmp) / "record")]
+            with subprocess.Popen(command, text=True, stdout=subprocess.PIPE) as smoke:
+                writer = int(smoke.stdout.readline())
+                smoke.terminate()
+                self.assertEqual(smoke.wait(timeout=12), 0)
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(writer, 0)
+
+    def test_an_early_app_exit_fails_the_smoke(self):
+        result = subprocess.run([*self.supervisor, "pass"], capture_output=True, text=True, timeout=12)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("exited before smoke cleanup", result.stderr)
+
+
 class ChannelsTest(unittest.TestCase):
     def test_store_manifest_lists_the_desktop_app_and_keeps_the_cli_alias(self):
         manifest = ET.parse(SCRIPT.parent.parent / "packaging/AppxManifest.xml")
