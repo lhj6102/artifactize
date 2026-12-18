@@ -166,7 +166,7 @@ Hosts that declare the MCP Tasks extension (2026-07-28) get a Task from `verify`
 
 MCP never prompts for a Human sign-off; the Task never becomes `input_required`. On `YELLOW`, stop waiting and direct a person to Review. A completed `verify` Task previews sign-offs in `waiting_signoffs`; use `run_show` with `summary: true` for all sign-offs still pending.
 
-Post `verify_url` and the `review_urls` in the conversation, never a browser pairing code. Look for these fields in `verify` and `run_cancel` results, on each `run_show` page, and in each `run_list` row. Tasks return them in the initial `_meta` and again in the completed result. A single reply can show only a preview. For every waiting review link, read all pages of `run_show` with `summary: true` and use `review_urls` in the assembled JSON.
+Post `verify_url` and the `review_urls` in the conversation. Look for these fields in `verify` and `run_cancel` results, on each `run_show` page, and in each `run_list` row. Tasks return them in the initial `_meta` and again in the completed result. A single reply can show only a preview. For every waiting review link, read all pages of `run_show` with `summary: true` and use `review_urls` in the assembled JSON.
 
 Successful `verify`, `run_show`, and `run_cancel` results carry their Run as a link, `artifactize:run/RUN_ID`, so a host can show the Run without parsing the result. Any host of the same project reads it with `resources/read`, which returns the full `run_show` JSON at once, without waiting; a Run too large for one response is read in pages with `run_show`. An unknown Run or any other URI is an invalid-params error.
 
