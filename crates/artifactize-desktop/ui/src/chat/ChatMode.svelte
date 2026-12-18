@@ -1101,6 +1101,8 @@
             <button class="tool" aria-label="Side chat" title={sideOff ?? "Side chat"} aria-expanded={sideShown} disabled={sideOff !== null && !sideShown} onclick={() => (sideShown ? c.side.close() : void c.openSide())}><Icon name="chat" /></button>
           {/if}
           {#if session && live}
+            <!-- The Current's own tools, after the graph's Fit and a separator (D-CUR-3). -->
+            <span class="tool-sep"></span>
             <button class="tool" aria-label="Refresh (Ctrl+R)" title="Reload graph declarations" aria-keyshortcuts="Control+R F5" onclick={() => void current.open(session.branchKey, true)}>Refresh</button>
             {#if current.scanning}
               <button class="tool" onclick={() => void current.cancel(session.branchKey)}>Cancel check</button>

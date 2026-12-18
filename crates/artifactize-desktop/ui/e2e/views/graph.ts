@@ -194,6 +194,16 @@ export class Graph {
     return this.browser.execute((main) => Math.round(document.querySelector(main)?.getBoundingClientRect().width ?? 0), MAIN);
   }
 
+  /** How far the main area's container stands in from the window's left and right edges, and
+   * the shell's margin it keeps there, as the window's style resolves the token. */
+  inset(): Promise<{ left: number; right: number; gap: number }> {
+    return this.browser.execute((main) => {
+      const box = document.querySelector(main)?.closest(".shell-container")?.getBoundingClientRect();
+      const gap = Number.parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--shell-gap"));
+      return { left: Math.round(box?.left ?? Number.NaN), right: Math.round(document.documentElement.clientWidth - (box?.right ?? Number.NaN)), gap };
+    }, MAIN);
+  }
+
   // -------------------------------------------------------------------------------
   // Nodes
 

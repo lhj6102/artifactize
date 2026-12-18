@@ -12,7 +12,7 @@ const PAGING_REVIEWS = 105;
 export const scenarios: Scenario[] = [
   scenario({
     id: "pane-toggle-resize",
-    title: "the Pane switch hides the pane and its divider, the main area taking the window's width with its view, and shows it again as it was; dragging the divider and the Detail's edge resizes them, kept when shown again",
+    title: "the Pane switch hides the pane and its divider, the main area's container taking the window's width with its view, and shows it again as it was; dragging the divider and the Detail's edge resizes them, kept when shown again",
     journeys: ["J-PANE-TOGGLE", "J-RESIZE", "J-PANE-ROWS"],
     prepare: async (own) => {
       const fixture = await createRelease(own);
@@ -36,7 +36,8 @@ export const scenarios: Scenario[] = [
       const hidden = await app.pane.layout();
       assert.equal(hidden.divider, false, "its divider goes with it");
       assert.equal((await app.pane.shown()).visible, false);
-      assert.ok(Math.abs(await app.graph.width() - await app.windowWidth()) <= 1, "the main area takes the window's width");
+      const inset = await app.graph.inset();
+      assert.ok(inset.gap > 0 && inset.left === inset.gap && inset.right === inset.gap, `the main area's container takes the window's width inside the shell's margin: ${JSON.stringify(inset)}`);
       // With its view as it was, the window's title naming what the Pane's row named.
       await app.until(async () => await app.windowTitle() === `${run} · repo / master — Artifactize`, "the window's title names the shown Run");
       await app.mode("Chat");
