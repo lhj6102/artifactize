@@ -142,11 +142,101 @@ async fn denied(request: RequestBuilder) {
     );
 }
 
+/// One request deviating from the page's own command in a single header.
+const FORGERIES: [(&str, Forgery); 10] = [
+    ("host", Forgery::Rebound),
+    ("host", Forgery::Localhost),
+    ("origin", Forgery::Remove),
+    ("origin", Forgery::Set("https://other.invalid")),
+    ("origin", Forgery::Set("http://127.0.0.1:1")),
+    ("origin", Forgery::Set("null")),
+    ("sec-fetch-site", Forgery::Set("cross-site")),
+    ("sec-fetch-site", Forgery::Set("same-site")),
+    ("x-artifactize", Forgery::Remove),
+    ("content-type", Forgery::Set("text/plain")),
+];
+
+#[derive(Clone, Copy)]
+enum Forgery {
+    Rebound,
+    Localhost,
+    Remove,
+    Set(&'static str),
+}
+
+impl Site {
+    /// Every forgery of a command, and the command as a GET with its arguments in the query,
+    /// is refused before it can act.
+    async fn refuses_other_sites(&self, command: &str, args: &Value) {
+        for (name, forgery) in FORGERIES {
+            let mut request = self.api(command, args.clone()).build().unwrap();
+            let headers = request.headers_mut();
+            match forgery {
+                Forgery::Rebound => headers.insert(name, self.rebound().parse().unwrap()),
+                Forgery::Localhost => headers.insert(
+                    name,
+                    self.rebound()
+                        .replace("rebound.invalid", "localhost")
+                        .parse()
+                        .unwrap(),
+                ),
+                Forgery::Remove => headers.remove(name),
+                Forgery::Set(value) => headers.insert(name, value.parse().unwrap()),
+            };
+            // Forbidden at the edge, not a command's own refusal: a submit of an unclaimed
+            // review would fail as a client error even if the request were admitted.
+            let status = self.client.execute(request).await.unwrap().status();
+            assert_eq!(
+                status,
+                StatusCode::FORBIDDEN,
+                "LIB-WEB-ACCESS: {command} with invalid {name}"
+            );
+        }
+        let query: Vec<(String, String)> = args
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(key, value)| {
+                (
+                    key.clone(),
+                    value.as_str().map_or(value.to_string(), str::to_owned),
+                )
+            })
+            .collect();
+        let mut get = self.api(command, args.clone()).build().unwrap();
+        *get.method_mut() = reqwest::Method::GET;
+        *get.body_mut() = None;
+        get.url_mut()
+            .query_pairs_mut()
+            .extend_pairs(query.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+        let status = self.client.execute(get).await.unwrap().status();
+        assert!(
+            status.is_client_error(),
+            "LIB-WEB-ACCESS: a GET of {command} is refused, got {status}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_fresh_browser_opens_the_review_but_other_sites_cannot_read_or_act() {
-    let (waiting, site) = Waiting::new(REVIEW).await;
+    let program = json!(platform::path_text(Path::new(env!(
+        "CARGO_BIN_EXE_verify-contract-fixture"
+    ))));
+    let (waiting, site) = Waiting::new(&format!(
+        r#"
+        tool contract = {{
+            human write = command(command = {program}, args = ["mark", "written"], kind = "output", description = "Record this invocation.")
+        }}
+        artf app : files & contract = {{
+            path = "content.txt"
+            eval sign : human = {{ title = "Check the text"
+                instruction = "Read the contract input." }}
+        }}
+    "#
+    ))
+    .await;
     let id = &waiting.id;
-    let open = json!({"id":id, "reload":true});
+    let repo = &waiting.project.repo;
     // A link clicked in a conversation on another site is a cross-site top-level navigation.
     let navigate = |path: &str| {
         site.get(path)
@@ -170,6 +260,7 @@ async fn a_fresh_browser_opens_the_review_but_other_sites_cannot_read_or_act() {
         );
         denied(navigate(&path).header(header::HOST, site.rebound())).await;
     }
+    let open = json!({"id":id, "reload":true});
     let view = site.call("human_open", open.clone()).await;
     assert_eq!(view["id"], id.as_str());
     assert_eq!(
@@ -182,51 +273,18 @@ async fn a_fresh_browser_opens_the_review_but_other_sites_cannot_read_or_act() {
             .contains("Read the contract input."),
         "LIB-WEB-ACCESS: a fresh browser reads the review without pairing"
     );
-    let mut get = site.api("human_open", open.clone()).build().unwrap();
-    *get.method_mut() = reqwest::Method::GET;
-    assert!(
-        site.client
-            .execute(get)
-            .await
-            .unwrap()
-            .status()
-            .is_client_error()
-    );
-    let rebound = site.rebound();
-    let localhost = rebound.replace("rebound.invalid", "localhost");
-    let actions = [
-        ("human_open", open.clone()),
-        ("human_claim", json!({"id":id,"job":1})),
-        ("human_draft_submit", json!({"id":id,"job":2})),
-    ];
-    for (command, args) in &actions {
-        for (name, replacement) in [
-            ("host", Some(rebound.as_str())),
-            ("host", Some(localhost.as_str())),
-            ("origin", None),
-            ("origin", Some("https://other.invalid")),
-            ("origin", Some("http://127.0.0.1:1")),
-            ("origin", Some("null")),
-            ("sec-fetch-site", Some("cross-site")),
-            ("sec-fetch-site", Some("same-site")),
-            ("x-artifactize", None),
-            ("content-type", Some("text/plain")),
-        ] {
-            let mut request = site.api(command, args.clone()).build().unwrap();
-            if let Some(value) = replacement {
-                request.headers_mut().insert(name, value.parse().unwrap());
-            } else {
-                request.headers_mut().remove(name);
-            }
-            // Forbidden at the edge, not a command's own refusal: a submit of an unclaimed
-            // review would fail as a client error even if the request were admitted.
-            let status = site.client.execute(request).await.unwrap().status();
-            assert_eq!(
-                status,
-                StatusCode::FORBIDDEN,
-                "LIB-WEB-ACCESS: {command} with invalid {name}"
-            );
-        }
+    let claim = json!({"id":id,"job":1});
+    let run = json!({"id":id,"tool":"contract_write_app","job":2});
+    let verdict = json!({"id":id,"change":{"kind":"verdict","verdict":"GREEN"}});
+    let submit = json!({"id":id,"job":3});
+    for (command, args) in [
+        ("human_open", &open),
+        ("human_claim", &claim),
+        ("human_run", &run),
+        ("human_draft_edit", &verdict),
+        ("human_draft_submit", &submit),
+    ] {
+        site.refuses_other_sites(command, args).await;
     }
     for request in [
         site.get(&format!("/events?tab={TAB}"))
@@ -234,7 +292,7 @@ async fn a_fresh_browser_opens_the_review_but_other_sites_cannot_read_or_act() {
         site.get(&format!("/events?tab={TAB}"))
             .header("Sec-Fetch-Site", "cross-site"),
         site.get(&format!("/events?tab={TAB}"))
-            .header(header::HOST, &rebound),
+            .header(header::HOST, site.rebound()),
     ] {
         denied(request).await;
     }
@@ -243,6 +301,17 @@ async fn a_fresh_browser_opens_the_review_but_other_sites_cannot_read_or_act() {
         read.owner.claim.is_none(),
         "LIB-WEB-ACCESS: nothing claimed"
     );
+    // The reviewer's own page claims and chooses GREEN; another site still cannot act on it.
+    site.call("human_claim", claim).await;
+    site.call("human_draft_edit", verdict).await;
+    for (command, args) in [("human_run", &run), ("human_draft_submit", &submit)] {
+        site.refuses_other_sites(command, args).await;
+    }
+    assert!(
+        !repo.join("written").exists(),
+        "LIB-WEB-ACCESS: no forged request ran the tool"
+    );
+    let read = review::read(&waiting.project.state, id).await.unwrap();
     assert!(
         read.owner.request.status().is_human_wait(),
         "LIB-WEB-ACCESS: the verdict stays pending"
