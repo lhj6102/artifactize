@@ -1,6 +1,6 @@
 //! HTTP is an edge: parse the small, fixed transport vocabulary here. The browser
 //! command allowlist, argument types and operations live in the shared surface.
-use std::{convert::Infallible, io, sync::Arc, time::Duration};
+use std::{convert::Infallible, sync::Arc, time::Duration};
 
 use axum::{
     Json,
@@ -13,7 +13,6 @@ use axum::{
     },
 };
 use futures_util::stream;
-use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::{sync::broadcast::error::RecvError, time::timeout};
 
@@ -25,31 +24,20 @@ const PAGE_POLICY: &str = "default-src 'none'; script-src 'self'; worker-src 'se
 const PLUGIN_POLICY: &str = "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; frame-src about: data: blob:; frame-ancestors 'self'; base-uri 'none'; form-action 'none'";
 /// Accommodate long review drafts without accepting arbitrarily large in-memory bodies.
 const MAX_ARGS: usize = 2 * 1024 * 1024;
-/// The pairing body contains just one short string.
-const MAX_PAIR: usize = 1024;
 /// A stalled client must not occupy a body reader indefinitely on loopback.
 const BODY_TIMEOUT: Duration = Duration::from_secs(10);
 
-pub(super) struct Rejected(pub StatusCode, pub &'static str);
+struct Rejected(StatusCode, &'static str);
 const FORBIDDEN: Rejected = Rejected(
     StatusCode::FORBIDDEN,
     "This request is not from the local review page.",
 );
-const UNPAIRED: Rejected = Rejected(
-    StatusCode::UNAUTHORIZED,
-    "Pair this browser before using the review page.",
+const STALE: Rejected = Rejected(
+    StatusCode::GONE,
+    "This page's state directory was replaced. Ask your agent for a fresh link.",
 );
 const BAD_REQUEST: Rejected = Rejected(StatusCode::BAD_REQUEST, "Invalid browser request.");
 const MISSING: Rejected = Rejected(StatusCode::NOT_FOUND, "Page not found.");
-
-impl From<io::Error> for Rejected {
-    fn from(_: io::Error) -> Self {
-        Self(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Could not access the private pairing file.",
-        )
-    }
-}
 
 impl IntoResponse for Rejected {
     fn into_response(self) -> Response {
@@ -141,7 +129,7 @@ async fn route(server: &Server, request: Request) -> Result<Response, Rejected> 
         return Err(FORBIDDEN);
     }
     // A conversation may be on another site. Permit a top-level navigation to the
-    // bundled shell only: no data, cookie issuance or action follows from this GET.
+    // bundled shell only: no data or action follows from this GET.
     if parts.method == Method::GET
         && path == "/"
         && absent_or(headers, "sec-fetch-mode", "navigate")
@@ -152,7 +140,7 @@ async fn route(server: &Server, request: Request) -> Result<Response, Rejected> 
     if !absent_or(headers, "sec-fetch-site", "same-origin") {
         return Err(FORBIDDEN);
     }
-    if (parts.method == Method::POST || matches!(path, "/session" | "/events"))
+    if (parts.method == Method::POST || path == "/events")
         && (!absent_or(headers, "sec-fetch-dest", "empty")
             || (headers.contains_key("sec-fetch-mode")
                 && !matches!(
@@ -190,53 +178,29 @@ fn get(
     path: &str,
     query: Option<&str>,
 ) -> Result<Response, Rejected> {
-    if !matches!(path, "/session" | "/events") && !path.starts_with("/plugin/") {
+    if path != "/events" && !path.starts_with("/plugin/") {
         return asset(server, path.strip_prefix('/').ok_or(MISSING)?);
     }
     if !server.service.current() {
-        return Err(UNPAIRED);
-    }
-    if path == "/session" {
-        if header(headers, "x-artifactize") != Some("1") || query.is_some() {
-            return Err(FORBIDDEN);
-        }
-        let tab = tab(header(headers, "x-artifactize-tab"))?;
-        let mut auth = server.auth.lock().expect("browser session lock");
-        let status = if auth.register(headers, tab) {
-            server.activity.touch();
-            json!({"paired": true})
-        } else {
-            json!({"paired": false, "codeFile": auth.code_file()?})
-        };
-        return Ok(Json(status).into_response());
-    }
-    let tab = tab(query.and_then(|q| q.strip_prefix("tab=")))?;
-    if !server
-        .auth
-        .lock()
-        .expect("browser session lock")
-        .authorized(headers, tab, true)
-    {
-        return Err(UNPAIRED);
+        return Err(STALE);
     }
     let active = server.activity.started();
     if path == "/events" {
+        let tab = tab(query.and_then(|q| q.strip_prefix("tab=")))?;
         return Ok(events(server, tab, active));
     }
+    // Only the page's own sandboxed frame loads a plugin page, never a top-level visit.
     if header(headers, "sec-fetch-dest") != Some("iframe")
         || header(headers, "sec-fetch-site") != Some("same-origin")
     {
         return Err(FORBIDDEN);
     }
+    if query.is_some() {
+        return Err(BAD_REQUEST);
+    }
     let session = viewer(path.strip_prefix("/plugin/").ok_or(MISSING)?)?;
     let html = server.browser.web_page(session).ok_or(MISSING)?;
     Ok(([(h::CONTENT_SECURITY_POLICY, PLUGIN_POLICY)], Html(html)).into_response())
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Pair {
-    code: String,
 }
 
 async fn post(
@@ -246,17 +210,6 @@ async fn post(
     content: Body,
 ) -> Result<Response, Rejected> {
     let tab = tab(header(headers, "x-artifactize-tab"))?;
-    if path == "/pair" {
-        let Pair { code } =
-            serde_json::from_value(body(content, MAX_PAIR).await?).map_err(|_| BAD_REQUEST)?;
-        let (cookie, proof) = server
-            .auth
-            .lock()
-            .expect("browser session lock")
-            .pair(&code, tab)?;
-        server.activity.touch();
-        return Ok(([(h::SET_COOKIE, cookie)], Json(json!({"proof":proof}))).into_response());
-    }
     let command = path
         .strip_prefix("/api/")
         .filter(|name| {
@@ -266,14 +219,6 @@ async fn post(
                     .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
         })
         .ok_or(MISSING)?;
-    if !server
-        .auth
-        .lock()
-        .expect("browser session lock")
-        .authorized(headers, tab, false)
-    {
-        return Err(UNPAIRED);
-    }
     let viewer = if headers.contains_key("x-artifactize-viewer") {
         Some(viewer(
             header(headers, "x-artifactize-viewer").ok_or(BAD_REQUEST)?,
@@ -283,9 +228,9 @@ async fn post(
     };
     let args = body(content, MAX_ARGS).await?;
     // A request can outlast a state-directory replacement, even between idle checks.
-    // Don't let a session paired to the old directory act on the new one's reviews.
+    // Don't let a page opened on the old directory act on the new one's reviews.
     if !server.service.current() {
-        return Err(UNPAIRED);
+        return Err(STALE);
     }
     let _active = server.activity.started();
     Ok(

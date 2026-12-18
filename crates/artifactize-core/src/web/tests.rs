@@ -3,7 +3,7 @@ use super::*;
 use crate::{changes::transport::Endpoint, test_os};
 use reqwest::{Client, StatusCode, header as h};
 use serde_json::{Value, json};
-use std::{fs, path::PathBuf};
+use std::path::PathBuf;
 
 const TAB: &str = "5708e318-6756-4bfe-aa8e-41caf027f32a";
 const OTHER_TAB: &str = "1a263ebb-2ad7-4fa5-bf04-6cd4f461ed61";
@@ -45,7 +45,7 @@ fn fixture<F: AsyncFnOnce(&Service, &Path)>(test: F) {
 }
 
 #[test]
-fn discovery_and_pairing_protect_calls_streams_and_frames() {
+fn a_fresh_client_needs_no_pairing_but_other_hosts_origins_and_sites_are_refused() {
     fixture(async |service, program| {
         let state = service.state.clone();
         let task = tokio::spawn(async move {
@@ -64,93 +64,69 @@ fn discovery_and_pairing_protect_calls_streams_and_frames() {
         .unwrap();
         let origin = ensure(&service.state, program).await.unwrap();
         assert_eq!(ensure(&service.state, program).await.unwrap(), origin);
-        assert!(origin.starts_with("http://127.0.0.1:"));
+        let port = origin.strip_prefix("http://127.0.0.1:").unwrap();
         let client = Client::builder().no_proxy().build().unwrap();
-        let page = client
-            .get(format!("{origin}/?request=h1"))
-            .header("Sec-Fetch-Site", "cross-site")
-            .header("Sec-Fetch-Mode", "navigate")
-            .header("Sec-Fetch-Dest", "document")
-            .send()
-            .await
-            .unwrap();
-        assert!(!page.headers().contains_key(h::SET_COOKIE));
+        let page = || {
+            client
+                .get(format!("{origin}/?request=h1"))
+                .header("Sec-Fetch-Site", "cross-site")
+                .header("Sec-Fetch-Mode", "navigate")
+                .header("Sec-Fetch-Dest", "document")
+        };
+        let opened = page().send().await.unwrap();
+        assert!(!opened.headers().contains_key(h::SET_COOKIE));
         assert!(
-            page.headers()[h::CONTENT_SECURITY_POLICY]
+            opened.headers()[h::CONTENT_SECURITY_POLICY]
                 .to_str()
                 .unwrap()
                 .contains("frame-ancestors 'none'")
         );
-        assert_eq!(page.text().await.unwrap(), "Review");
-        let session = || {
-            client
-                .get(format!("{origin}/session"))
-                .header("X-Artifactize", "1")
-                .header("X-Artifactize-Tab", TAB)
-        };
-        for bad in [
-            session().header(h::HOST, "foreign.test"),
-            session().header("Sec-Fetch-Site", "same-site"),
-            session().header(h::ORIGIN, "null"),
-        ] {
-            assert_eq!(bad.send().await.unwrap().status(), StatusCode::FORBIDDEN);
-        }
-        let status: Value = session().send().await.unwrap().json().await.unwrap();
-        assert_eq!(status["paired"], false);
-        let path = service.state.join("web-code.txt");
-        assert_eq!(status["codeFile"], platform::path_text(&path));
-        assert!(test_os::private_file(&path));
-        let code = fs::read_to_string(&path).unwrap();
-        let post = |path: &str| {
-            client
-                .post(format!("{origin}/{path}"))
-                .header(h::ORIGIN, &origin)
-                .header("X-Artifactize-Tab", TAB)
-        };
-        let pair = || {
-            post("pair")
-                .header("X-Artifactize", "1")
-                .json(&json!({"code":code}))
-        };
-        let response = pair().send().await.unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let cookie = response.headers()[h::SET_COOKIE].to_str().unwrap();
-        assert!(cookie.contains("HttpOnly") && cookie.contains("SameSite=Strict"));
-        let cookie = cookie.split(';').next().unwrap().to_owned();
-        let response: Value = response.json().await.unwrap();
-        let proof = response["proof"].as_str().unwrap();
-        assert!(!path.exists());
+        assert_eq!(opened.text().await.unwrap(), "Review");
+        // A DNS name rebound to loopback reaches the port, but not under the server's Host.
+        let foreign = page().header(h::HOST, format!("rebound.test:{port}"));
         assert_eq!(
-            pair().send().await.unwrap().status(),
-            StatusCode::UNAUTHORIZED
+            foreign.send().await.unwrap().status(),
+            StatusCode::FORBIDDEN
         );
         let call = || {
-            post("api/launch")
+            client
+                .post(format!("{origin}/api/launch"))
+                .header(h::ORIGIN, &origin)
                 .header("X-Artifactize", "1")
+                .header("X-Artifactize-Tab", TAB)
                 .json(&json!({}))
         };
-        for bad in [
-            call(),
-            call().header(h::COOKIE, &cookie),
-            call().header("X-Artifactize-Proof", proof),
+        let launch = call().send().await.unwrap();
+        assert_eq!(launch.status(), StatusCode::OK);
+        assert!(!launch.headers().contains_key(h::SET_COOKIE));
+        let launch: Value = launch.json().await.unwrap();
+        assert_eq!(launch["mode"], "monitor");
+        // Each variant differs from the accepted call in exactly one header.
+        let rebound = format!("rebound.test:{port}");
+        let localhost = format!("localhost:{port}");
+        for (name, value) in [
+            (h::HOST.as_str(), Some(rebound.as_str())),
+            (h::HOST.as_str(), Some(localhost.as_str())),
+            (h::ORIGIN.as_str(), Some("http://foreign.test")),
+            (h::ORIGIN.as_str(), Some("http://127.0.0.1:1")),
+            (h::ORIGIN.as_str(), Some("null")),
+            (h::ORIGIN.as_str(), None),
+            ("sec-fetch-site", Some("cross-site")),
+            ("sec-fetch-site", Some("same-site")),
+            ("sec-fetch-mode", Some("no-cors")),
+            ("x-artifactize", None),
+            (h::CONTENT_TYPE.as_str(), Some("text/plain")),
         ] {
-            assert_eq!(bad.send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
-        }
-        let trusted = |request: reqwest::RequestBuilder| {
-            request
-                .header(h::COOKIE, &cookie)
-                .header("X-Artifactize-Proof", proof)
-        };
-        for bad in [
-            trusted(post("api/launch").json(&json!({}))),
-            trusted(call()).header("Sec-Fetch-Site", "cross-site"),
-            trusted(call()).header("Sec-Fetch-Mode", "no-cors"),
-            trusted(call()).header(h::ORIGIN, "http://foreign.test"),
-        ] {
-            assert_eq!(bad.send().await.unwrap().status(), StatusCode::FORBIDDEN);
+            let mut request = call().build().unwrap();
+            match value {
+                Some(value) => request.headers_mut().insert(name, value.parse().unwrap()),
+                None => request.headers_mut().remove(name),
+            };
+            let status = client.execute(request).await.unwrap().status();
+            assert_eq!(status, StatusCode::FORBIDDEN, "{name}: {value:?}");
         }
         assert_eq!(
-            trusted(call())
+            call()
                 .header("X-Artifactize-Viewer", "-1")
                 .send()
                 .await
@@ -158,60 +134,56 @@ fn discovery_and_pairing_protect_calls_streams_and_frames() {
                 .status(),
             StatusCode::BAD_REQUEST
         );
-        let launch: Value = trusted(call()).send().await.unwrap().json().await.unwrap();
-        assert_eq!(launch["mode"], "monitor");
-        let events = |tab: &str| client.get(format!("{origin}/events?tab={tab}"));
-        assert_eq!(
-            events(TAB).send().await.unwrap().status(),
-            StatusCode::UNAUTHORIZED
-        );
-        assert_eq!(
-            events(OTHER_TAB)
-                .header(h::COOKIE, &cookie)
-                .send()
-                .await
-                .unwrap()
-                .status(),
-            StatusCode::UNAUTHORIZED
-        );
-        let register = client
-            .get(format!("{origin}/session"))
+        let read = client
+            .get(format!("{origin}/api/launch"))
             .header("X-Artifactize", "1")
-            .header("X-Artifactize-Tab", OTHER_TAB);
-        let status: Value = trusted(register)
+            .header("X-Artifactize-Tab", TAB)
             .send()
             .await
-            .unwrap()
-            .json()
-            .await
             .unwrap();
-        assert_eq!(status, json!({"paired": true}));
+        assert_eq!(read.status(), StatusCode::NOT_FOUND);
+        let events = |tab: &str| client.get(format!("{origin}/events?tab={tab}"));
+        for bad in [
+            events(TAB).header(h::ORIGIN, "http://foreign.test"),
+            events(TAB).header("Sec-Fetch-Site", "cross-site"),
+            events(TAB).header("Sec-Fetch-Dest", "script"),
+            events(TAB).header(h::HOST, format!("rebound.test:{port}")),
+        ] {
+            assert_eq!(bad.send().await.unwrap().status(), StatusCode::FORBIDDEN);
+        }
+        assert_eq!(
+            events("not-a-tab").send().await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
         let stream = events(OTHER_TAB)
-            .header(h::COOKIE, &cookie)
+            .header("Sec-Fetch-Site", "same-origin")
+            .header("Sec-Fetch-Mode", "cors")
+            .header("Sec-Fetch-Dest", "empty")
             .send()
             .await
             .unwrap();
         assert_eq!(stream.headers()[h::CONTENT_TYPE], "text/event-stream");
         drop(stream);
-        let frame = || {
+        let frame = |path: &str, site: &str| {
             client
-                .get(format!("{origin}/plugin/1?tab={TAB}"))
-                .header(h::COOKIE, &cookie)
-        };
-        assert_eq!(
-            frame().send().await.unwrap().status(),
-            StatusCode::FORBIDDEN
-        );
-        assert_eq!(
-            frame()
-                .header("Sec-Fetch-Site", "same-origin")
+                .get(format!("{origin}{path}"))
+                .header("Sec-Fetch-Site", site)
                 .header("Sec-Fetch-Dest", "iframe")
-                .send()
-                .await
-                .unwrap()
-                .status(),
-            StatusCode::NOT_FOUND
-        );
+        };
+        for (request, status) in [
+            (
+                client.get(format!("{origin}/plugin/1")),
+                StatusCode::FORBIDDEN,
+            ),
+            (frame("/plugin/1", "cross-site"), StatusCode::FORBIDDEN),
+            (
+                frame(&format!("/plugin/1?tab={TAB}"), "same-origin"),
+                StatusCode::BAD_REQUEST,
+            ),
+            (frame("/plugin/1", "same-origin"), StatusCode::NOT_FOUND),
+        ] {
+            assert_eq!(request.send().await.unwrap().status(), status);
+        }
         drop(client);
         shutdown(&service.state, program).await.unwrap();
         task.await.unwrap();
@@ -261,32 +233,4 @@ fn a_connected_reader_cannot_keep_a_removed_states_server_alive() {
             .unwrap()
             .unwrap();
     });
-}
-
-#[tokio::test(start_paused = true)]
-async fn pairing_throttles_guesses_and_rotates_expired_codes() {
-    let root = test_os::tempdir();
-    let state = root.path().join("state");
-    platform::create_private_dir(&state).unwrap();
-    let mut auth = Auth::new(state.clone(), "fixture");
-    auth.code_file().unwrap();
-    let file = state.join("web-code.txt");
-    let first = fs::read_to_string(&file).unwrap();
-    for _ in 0..5 {
-        assert_eq!(
-            auth.pair("wrong", TAB).unwrap_err().0,
-            StatusCode::UNAUTHORIZED
-        );
-    }
-    assert_eq!(
-        auth.pair(&first, TAB).unwrap_err().0,
-        StatusCode::TOO_MANY_REQUESTS
-    );
-    tokio::time::advance(Duration::from_secs(11 * 60)).await;
-    assert_eq!(
-        auth.pair(&first, TAB).unwrap_err().0,
-        StatusCode::UNAUTHORIZED
-    );
-    auth.code_file().unwrap();
-    assert!(auth.pair(&fs::read_to_string(&file).unwrap(), TAB).is_ok());
 }
