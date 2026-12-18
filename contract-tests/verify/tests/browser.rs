@@ -11,13 +11,12 @@ use artifactize_core::{
     types::{RequestId, RunId},
     web,
 };
-use reqwest::{Client, RequestBuilder, Response, header};
+use reqwest::{Client, RequestBuilder, Response, StatusCode, header};
 use serde_json::{Value, json};
 use std::{fs, path::Path, time::Duration};
 use tokio_util::sync::CancellationToken;
 
 const TAB: &str = "8e7831ec-263d-4d51-95ab-37431d065123";
-const OTHER_TAB: &str = "43aff86e-669c-4936-b2e7-4d7c8e32b91d";
 
 struct Waiting {
     project: Project,
@@ -71,11 +70,6 @@ struct Site {
     origin: String,
 }
 
-struct Session {
-    cookie: String,
-    proof: String,
-}
-
 impl Site {
     async fn start(project: &Project) -> Self {
         let origin = web::ensure(&project.state, project.executable())
@@ -99,74 +93,29 @@ impl Site {
         Self { client, origin }
     }
 
-    fn get(&self, path: &str) -> RequestBuilder {
-        self.client
-            .get(format!("{}{path}", self.origin))
-            .header(header::ORIGIN, &self.origin)
+    /// The server's Host under another name that resolves to the same loopback port.
+    fn rebound(&self) -> String {
+        let url = url::Url::parse(&self.origin).unwrap();
+        format!("rebound.invalid:{}", url.port().unwrap())
     }
 
-    fn post(&self, path: &str, body: Value) -> RequestBuilder {
+    /// A same-origin GET, as the page's own EventSource and frames send it: no Origin.
+    fn get(&self, path: &str) -> RequestBuilder {
+        self.client.get(format!("{}{path}", self.origin))
+    }
+
+    /// A command exactly as a fresh tab of the local page sends it, with no credential.
+    fn api(&self, command: &str, args: Value) -> RequestBuilder {
         self.client
-            .post(format!("{}{path}", self.origin))
+            .post(format!("{}/api/{command}", self.origin))
             .header(header::ORIGIN, &self.origin)
             .header("X-Artifactize", "1")
             .header("X-Artifactize-Tab", TAB)
-            .json(&body)
+            .json(&args)
     }
 
-    fn api(&self, session: &Session, command: &str, args: Value) -> RequestBuilder {
-        self.post(&format!("/api/{command}"), args)
-            .header(header::COOKIE, &session.cookie)
-            .header("X-Artifactize-Proof", &session.proof)
-    }
-
-    async fn call(&self, session: &Session, command: &str, args: Value) -> Value {
-        json_response(self.api(session, command, args)).await
-    }
-
-    async fn pair(&self, waiting: &Waiting) -> Session {
-        self.exchange(&self.challenge(waiting).await).await
-    }
-
-    async fn challenge(&self, waiting: &Waiting) -> String {
-        let discovery = json_response(
-            self.get("/session")
-                .header("X-Artifactize", "1")
-                .header("X-Artifactize-Tab", TAB),
-        )
-        .await;
-        assert_eq!(discovery["paired"], false, "LIB-WEB-SESSION");
-        let file = platform::absolute_folder(discovery["codeFile"].as_str().unwrap()).unwrap();
-        let file = fs::canonicalize(file).unwrap();
-        assert!(
-            platform::paths_equal(file.parent().unwrap(), &waiting.project.state),
-            "only read the disposable state's own pairing file"
-        );
-        let contents = fs::read_to_string(file).unwrap();
-        let code = contents.trim();
-        assert!(
-            !code.is_empty() && !discovery.to_string().contains(code),
-            "LIB-WEB-SESSION"
-        );
-        code.to_owned()
-    }
-
-    async fn exchange(&self, code: &str) -> Session {
-        let response = success(self.post("/pair", json!({"code": code}))).await;
-        let set = response.headers()[header::SET_COOKIE].to_str().unwrap();
-        let mut parts = set.split(';').map(str::trim);
-        let cookie = parts.next().unwrap().to_owned();
-        for required in ["HttpOnly", "SameSite=Strict"] {
-            assert!(
-                parts
-                    .clone()
-                    .any(|part| part.eq_ignore_ascii_case(required)),
-                "LIB-WEB-SESSION: the cookie must be {required}"
-            );
-        }
-        let body: Value = response.json().await.unwrap();
-        let proof = body["proof"].as_str().unwrap().to_owned();
-        Session { cookie, proof }
+    async fn call(&self, command: &str, args: Value) -> Value {
+        json_response(self.api(command, args)).await
     }
 }
 
@@ -189,18 +138,24 @@ async fn denied(request: RequestBuilder) {
     let status = request.send().await.unwrap().status();
     assert!(
         status.is_client_error(),
-        "LIB-WEB-SESSION: expected refusal, got {status}"
+        "LIB-WEB-ACCESS: expected refusal, got {status}"
     );
 }
 
 #[tokio::test]
-async fn the_link_and_the_cookie_alone_give_no_authority() {
+async fn a_fresh_browser_opens_the_review_but_other_sites_cannot_read_or_act() {
     let (waiting, site) = Waiting::new(REVIEW).await;
     let id = &waiting.id;
     let open = json!({"id":id, "reload":true});
-    let code = site.challenge(&waiting).await;
+    // A link clicked in a conversation on another site is a cross-site top-level navigation.
+    let navigate = |path: &str| {
+        site.get(path)
+            .header("Sec-Fetch-Site", "cross-site")
+            .header("Sec-Fetch-Mode", "navigate")
+            .header("Sec-Fetch-Dest", "document")
+    };
     for path in [format!("/?run={}", waiting.run), format!("/?request={id}")] {
-        let page = success(site.get(&path)).await;
+        let page = success(navigate(&path)).await;
         assert!(!page.headers().contains_key(header::SET_COOKIE));
         assert!(
             page.headers()[header::CONTENT_TYPE]
@@ -210,24 +165,24 @@ async fn the_link_and_the_cookie_alone_give_no_authority() {
         );
         let html = page.text().await.unwrap();
         assert!(
-            !html.contains(&code) && !html.contains("Read the contract input."),
-            "LIB-WEB-SESSION: links reveal neither the code nor the review"
+            !html.contains("Read the contract input."),
+            "LIB-WEB-ACCESS: the page itself carries no review data"
         );
+        denied(navigate(&path).header(header::HOST, site.rebound())).await;
     }
-    denied(site.post("/api/human_open", open.clone())).await;
-    denied(site.post("/pair", json!({"code":"not-the-pairing-code"}))).await;
-    let session = site.exchange(&code).await;
-    denied(site.post("/pair", json!({"code":code}))).await;
-    let view = site.call(&session, "human_open", open.clone()).await;
+    let view = site.call("human_open", open.clone()).await;
     assert_eq!(view["id"], id.as_str());
     assert_eq!(
         view["stage"], "claim",
         "LIB-WEB-REVIEW: read without claiming"
     );
-    let mut get = site
-        .api(&session, "human_open", open.clone())
-        .build()
-        .unwrap();
+    assert!(
+        view["instruction"]
+            .to_string()
+            .contains("Read the contract input."),
+        "LIB-WEB-ACCESS: a fresh browser reads the review without pairing"
+    );
+    let mut get = site.api("human_open", open.clone()).build().unwrap();
     *get.method_mut() = reqwest::Method::GET;
     assert!(
         site.client
@@ -237,45 +192,60 @@ async fn the_link_and_the_cookie_alone_give_no_authority() {
             .status()
             .is_client_error()
     );
-    for (name, replacement) in [
-        ("cookie", None),
-        ("cookie", Some("unpaired=browser")),
-        ("x-artifactize-proof", None),
-        ("x-artifactize-proof", Some("unpaired")),
-        ("x-artifactize", None),
-        ("origin", None),
-        ("origin", Some("https://other.invalid")),
-        ("host", Some("other.invalid")),
-        ("content-type", Some("text/plain")),
-    ] {
-        let mut request = site
-            .api(&session, "human_open", open.clone())
-            .build()
-            .unwrap();
-        if let Some(value) = replacement {
-            request.headers_mut().insert(name, value.parse().unwrap());
-        } else {
-            request.headers_mut().remove(name);
+    let rebound = site.rebound();
+    let localhost = rebound.replace("rebound.invalid", "localhost");
+    let actions = [
+        ("human_open", open.clone()),
+        ("human_claim", json!({"id":id,"job":1})),
+        ("human_draft_submit", json!({"id":id,"job":2})),
+    ];
+    for (command, args) in &actions {
+        for (name, replacement) in [
+            ("host", Some(rebound.as_str())),
+            ("host", Some(localhost.as_str())),
+            ("origin", None),
+            ("origin", Some("https://other.invalid")),
+            ("origin", Some("http://127.0.0.1:1")),
+            ("origin", Some("null")),
+            ("sec-fetch-site", Some("cross-site")),
+            ("sec-fetch-site", Some("same-site")),
+            ("x-artifactize", None),
+            ("content-type", Some("text/plain")),
+        ] {
+            let mut request = site.api(command, args.clone()).build().unwrap();
+            if let Some(value) = replacement {
+                request.headers_mut().insert(name, value.parse().unwrap());
+            } else {
+                request.headers_mut().remove(name);
+            }
+            // Forbidden at the edge, not a command's own refusal: a submit of an unclaimed
+            // review would fail as a client error even if the request were admitted.
+            let status = site.client.execute(request).await.unwrap().status();
+            assert_eq!(
+                status,
+                StatusCode::FORBIDDEN,
+                "LIB-WEB-ACCESS: {command} with invalid {name}"
+            );
         }
-        let status = site.client.execute(request).await.unwrap().status();
-        assert!(
-            status.is_client_error(),
-            "LIB-WEB-SESSION: invalid {name} accepted: {status}"
-        );
     }
-    denied(site.get(&format!("/events?tab={TAB}"))).await;
-    denied(
-        site.get(&format!("/events?tab={OTHER_TAB}"))
-            .header(header::COOKIE, &session.cookie),
-    )
-    .await;
+    for request in [
+        site.get(&format!("/events?tab={TAB}"))
+            .header(header::ORIGIN, "https://other.invalid"),
+        site.get(&format!("/events?tab={TAB}"))
+            .header("Sec-Fetch-Site", "cross-site"),
+        site.get(&format!("/events?tab={TAB}"))
+            .header(header::HOST, &rebound),
+    ] {
+        denied(request).await;
+    }
+    let read = review::read(&waiting.project.state, id).await.unwrap();
     assert!(
-        review::read(&waiting.project.state, id)
-            .await
-            .unwrap()
-            .owner
-            .claim
-            .is_none()
+        read.owner.claim.is_none(),
+        "LIB-WEB-ACCESS: nothing claimed"
+    );
+    assert!(
+        read.owner.request.status().is_human_wait(),
+        "LIB-WEB-ACCESS: the verdict stays pending"
     );
     waiting.stop().await;
 }
@@ -284,7 +254,6 @@ async fn the_link_and_the_cookie_alone_give_no_authority() {
 async fn the_same_graph_and_saved_review_reopen_after_yellow_and_server_exit() {
     let (waiting, site) = Waiting::new(REVIEW).await;
     let Waiting { project, run, id } = &waiting;
-    let old = site.pair(&waiting).await;
     assert_eq!(
         web::ensure(&project.state, project.executable())
             .await
@@ -294,7 +263,6 @@ async fn the_same_graph_and_saved_review_reopen_after_yellow_and_server_exit() {
     );
     let pane = site
         .call(
-            &old,
             "browse",
             json!({"navigate":{
                 "run":{"kind":"reference","id":run}, "query":null, "older":null, "star":null,
@@ -306,7 +274,6 @@ async fn the_same_graph_and_saved_review_reopen_after_yellow_and_server_exit() {
     assert_eq!(pane["run"]["mark"]["status"], "YELLOW");
     let graph = site
         .call(
-            &old,
             "graph",
             json!({"source":{"kind":"run","run":run},"known":null}),
         )
@@ -320,7 +287,7 @@ async fn the_same_graph_and_saved_review_reopen_after_yellow_and_server_exit() {
         "LIB-WEB-REVIEW: the selected Run's graph"
     );
     let view = site
-        .call(&old, "human_open", json!({"id":id,"reload":true}))
+        .call("human_open", json!({"id":id,"reload":true}))
         .await;
     assert_eq!(view["target"]["run"], run.as_str());
     assert_eq!(view["artifact"], "app");
@@ -329,8 +296,7 @@ async fn the_same_graph_and_saved_review_reopen_after_yellow_and_server_exit() {
             .to_string()
             .contains("Read the contract input.")
     );
-    site.call(&old, "human_claim", json!({"id":id,"job":1}))
-        .await;
+    site.call("human_claim", json!({"id":id,"job":1})).await;
     let claim = review::read(&project.state, id)
         .await
         .unwrap()
@@ -343,7 +309,7 @@ async fn the_same_graph_and_saved_review_reopen_after_yellow_and_server_exit() {
         json!({"kind":"addIssue","text":ISSUE}),
         json!({"kind":"verdict","verdict":"RED"}),
     ] {
-        site.call(&old, "human_draft_edit", json!({"id":id,"change":change}))
+        site.call("human_draft_edit", json!({"id":id,"change":change}))
             .await;
     }
     let saved = review::read_draft(&project.state, id, &claim.reviewer)
@@ -354,9 +320,7 @@ async fn the_same_graph_and_saved_review_reopen_after_yellow_and_server_exit() {
     assert_eq!(saved.issues, [ISSUE]);
     waiting.stop().await;
     let site = Site::start(project).await;
-    denied(site.api(&old, "human_draft", json!({"id":id}))).await;
-    let session = site.pair(&waiting).await;
-    let restored = site.call(&session, "human_draft", json!({"id":id})).await;
+    let restored = site.call("human_draft", json!({"id":id})).await;
     assert_eq!(restored["verdict"], "RED");
     assert_eq!(restored["issues"], json!([ISSUE]));
     let read = review::read(&project.state, id).await.unwrap();
@@ -365,10 +329,9 @@ async fn the_same_graph_and_saved_review_reopen_after_yellow_and_server_exit() {
         "LIB-WEB-REVIEW: saving is not submitting"
     );
     if read.owner.claim.is_none() {
-        site.call(&session, "human_claim", json!({"id":id,"job":1}))
-            .await;
+        site.call("human_claim", json!({"id":id,"job":1})).await;
     }
-    site.call(&session, "human_draft_submit", json!({"id":id,"job":2}))
+    site.call("human_draft_submit", json!({"id":id,"job":2}))
         .await;
     let submitted = inspect::request_show(&project.state, id, time::OffsetDateTime::UNIX_EPOCH)
         .await
@@ -467,9 +430,8 @@ async fn only_an_admitted_tool_runs_and_its_output_arrives_before_exit() {
         }}
     "#)).await;
     let id = &waiting.id;
-    let session = site.pair(&waiting).await;
     let open = site
-        .call(&session, "human_open", json!({"id":id,"reload":true}))
+        .call("human_open", json!({"id":id,"reload":true}))
         .await;
     assert!(
         open["tools"].as_array().unwrap().iter().any(|tool| {
@@ -478,20 +440,12 @@ async fn only_an_admitted_tool_runs_and_its_output_arrives_before_exit() {
         }),
         "LIB-WEB-REVIEW: show the resolved action before running"
     );
-    let tool = |name: &str, job: u32| {
-        site.api(
-            &session,
-            "human_run",
-            json!({"id":id,"tool":name,"job":job}),
-        )
-    };
+    let tool = |name: &str, job: u32| site.api("human_run", json!({"id":id,"tool":name,"job":job}));
     refused(tool("contract_write_app", 1)).await;
-    site.call(&session, "human_claim", json!({"id":id,"job":2}))
-        .await;
+    site.call("human_claim", json!({"id":id,"job":2})).await;
     // Declared and runnable, but not admitted to this request.
     refused(tool("contract_write_other", 3)).await;
     refused(site.api(
-        &session,
         "human_run",
         json!({"id":id, "tool":"contract_write_app", "job":4,
         "command":program,"args":["mark","override"]}),
@@ -502,11 +456,7 @@ async fn only_an_admitted_tool_runs_and_its_output_arrives_before_exit() {
     let write = json_response(tool("contract_write_app", 5)).await;
     assert_eq!(write["error"], false, "LIB-WEB-TOOLS: {write}");
     assert_eq!(fs::read_to_string(repo.join("written")).unwrap(), "ran");
-    let events = success(
-        site.get(&format!("/events?tab={TAB}"))
-            .header(header::COOKIE, &session.cookie),
-    )
-    .await;
+    let events = success(site.get(&format!("/events?tab={TAB}"))).await;
     assert!(
         events.headers()[header::CONTENT_TYPE]
             .to_str()
@@ -543,30 +493,20 @@ async fn viewer_reads_are_scoped_and_plugin_pages_are_sandboxed() {
     let (waiting, site) =
         Waiting::start(project, &REVIEW.replace(": files", ": files & fixture")).await;
     let id = &waiting.id;
-    let session = site.pair(&waiting).await;
     fs::write(waiting.project.repo.join("sibling.txt"), "not reviewed").unwrap();
-    site.call(&session, "human_claim", json!({"id":id,"job":1}))
-        .await;
+    site.call("human_claim", json!({"id":id,"job":1})).await;
     for (job, tool) in [(2, "files_view_app"), (3, "fixture_view_app")] {
         let notice = site
-            .call(
-                &session,
-                "human_run",
-                json!({"id":id,"tool":tool,"job":job}),
-            )
+            .call("human_run", json!({"id":id,"tool":tool,"job":job}))
             .await;
         let viewer = &notice["viewer"];
         let number = viewer["session"]
             .as_u64()
             .unwrap_or_else(|| panic!("LIB-WEB-TOOLS: {notice}"));
-        site.call(&session, "viewer_window", viewer.clone()).await;
+        site.call("viewer_window", viewer.clone()).await;
         let read = |path: &str| {
-            site.api(
-                &session,
-                "viewer_read_text",
-                json!({"session":number,"path":path}),
-            )
-            .header("X-Artifactize-Viewer", number)
+            site.api("viewer_read_text", json!({"session":number,"path":path}))
+                .header("X-Artifactize-Viewer", number)
         };
         assert_eq!(
             json_response(read("content.txt")).await,
@@ -574,14 +514,15 @@ async fn viewer_reads_are_scoped_and_plugin_pages_are_sandboxed() {
         );
         denied(read("sibling.txt")).await;
         if tool == "fixture_view_app" {
-            let plugin = |tab: &str| {
-                site.get(&format!("/plugin/{number}?tab={tab}"))
+            let plugin = |site_header: &str| {
+                site.get(&format!("/plugin/{number}"))
                     .header("Sec-Fetch-Dest", "iframe")
-                    .header("Sec-Fetch-Site", "same-origin")
+                    .header("Sec-Fetch-Site", site_header)
             };
-            denied(plugin(TAB)).await;
-            denied(plugin(OTHER_TAB).header(header::COOKIE, &session.cookie)).await;
-            let page = success(plugin(TAB).header(header::COOKIE, &session.cookie)).await;
+            // Only the local page's own frame loads a plugin page, never a visit or another site.
+            denied(site.get(&format!("/plugin/{number}"))).await;
+            denied(plugin("cross-site")).await;
+            let page = success(plugin("same-origin")).await;
             let policy = page.headers()[header::CONTENT_SECURITY_POLICY]
                 .to_str()
                 .unwrap();
