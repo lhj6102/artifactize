@@ -13,6 +13,17 @@ pub(crate) struct Notices(OnceLock<Show>);
 
 impl Notices {
     pub(crate) fn attach<R: tauri::Runtime>(&self, handle: tauri::AppHandle<R>) {
+        // The E2E test build writes each notification to the file the suite names instead:
+        // every system shows them its own way and none lets a test read one back.
+        #[cfg(feature = "e2e")]
+        if let Some(path) = artifactize_core::platform::environment::var("ARTIFACTIZE_E2E_NOTICES")
+        {
+            let path = std::path::PathBuf::from(path);
+            let _ = self
+                .0
+                .set(Arc::new(move |title, body| record(&path, title, body)));
+            return;
+        }
         let _ = self.0.set(Arc::new(move |title, body| {
             handle
                 .notification()
@@ -23,6 +34,19 @@ impl Notices {
                 .map_err(|error| error.to_string())
         }));
     }
+}
+
+/// Append one notification to the E2E suite's file, a JSON object per line.
+#[cfg(feature = "e2e")]
+fn record(path: &std::path::Path, title: &str, body: &str) -> Result<(), String> {
+    use std::io::Write as _;
+    let line = serde_json::json!({ "title": title, "body": body });
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .and_then(|mut file| writeln!(file, "{line}"))
+        .map_err(|error| error.to_string())
 }
 
 /// Show one notification: `title` says what happened, `body` where.

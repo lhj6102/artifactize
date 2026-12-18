@@ -607,6 +607,11 @@ export class Chat {
     }, MAIN);
   }
 
+  /** The selected session's title in the Chat Pane. */
+  shownTitle(): Promise<string> {
+    return this.browser.execute(() => document.querySelector<HTMLElement>('[aria-label="Chats"] button.session[aria-current="true"] .title')?.innerText.trim() ?? "");
+  }
+
   async sessionsUntil(titles: string[]): Promise<void> {
     const read = () => this.browser.execute(() => [...document.querySelectorAll<HTMLElement>('[aria-label="Chats"] button.session .title')]
       .map((title) => title.innerText.trim()).sort());
