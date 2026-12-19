@@ -40,6 +40,16 @@ pub const BASE_URL: &str = "https://chatgpt.com/backend-api/codex";
 /// for the catalog of the Codex release whose Responses protocol it follows.
 pub const CLIENT_VERSION: &str = "0.169.0";
 
+/// The context window the Codex catalog states for each of its models (`context_window`,
+/// 2026-12-20); `max_context_window` (872,000) is the larger window a user opts into.
+const CONTEXT_WINDOW: u64 = 272_000;
+/// Codex compacts a context at 90% of its model's window
+/// (codex-rs `ModelInfo::auto_compact_token_limit`); artifactize follows the provider.
+const COMPACT_PERCENT: u64 = 90;
+const PERCENT: u64 = 100;
+/// Experiment only (#641): a lower threshold, to measure compaction on ordinary reviews.
+pub const COMPACT_THRESHOLD_VARIABLE: &str = "ARTIFACTIZE_CODEX_COMPACT_THRESHOLD";
+
 static HOOKS: DialectHooks = DialectHooks {
     default_endpoint: None,
     model_route: None,
@@ -109,9 +119,22 @@ impl Codex {
         self.known.lock().expect("known credentials lock").clone()
     }
 
-    /// The Responses model for one turn, with credentials read (and refreshed) now.
+    /// The rendered tokens past which the backend compacts a request's context.
+    fn compact_threshold(&self) -> u64 {
+        self.env
+            .var_text(COMPACT_THRESHOLD_VARIABLE)
+            .and_then(|value| value.parse().ok())
+            .filter(|threshold| *threshold > 0)
+            .unwrap_or(CONTEXT_WINDOW * COMPACT_PERCENT / PERCENT)
+    }
+
+    /// The Responses model for one turn, with credentials read (and refreshed) now, sending
+    /// `compaction` in place of the messages it stands for.
     /// Callers must never print or log the token it carries.
-    pub(super) async fn model(&self) -> Result<Model<Responses>, auth::TokenError> {
+    pub(super) async fn model(
+        &self,
+        compaction: Option<&super::compaction::Compaction>,
+    ) -> Result<Model<Responses>, auth::TokenError> {
         let location = self.location.as_ref().map_err(String::as_str);
         let before = crate::secret::Inventory::read_in(None, &self.env);
         self.known
@@ -144,7 +167,14 @@ impl Codex {
         let model = config
             .connect(super::delivery::Tap::new(self.http.clone()))
             .responses(self.model.as_str());
-        Ok(Model::new(Responses(model.wire), model.transport))
+        Ok(Model::new(
+            Responses {
+                wire: model.wire,
+                compact_threshold: self.compact_threshold(),
+                compaction: compaction.cloned(),
+            },
+            model.transport,
+        ))
     }
 }
 
@@ -411,5 +441,7 @@ fn describe_text(
     super::clean_text(&message)
 }
 
+#[cfg(test)]
+mod probe_tests;
 #[cfg(test)]
 mod tests;

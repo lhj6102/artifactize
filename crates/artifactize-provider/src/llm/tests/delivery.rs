@@ -240,6 +240,7 @@ async fn public_summary_and_text_arrive_before_end_and_private_reasoning_never_e
                 release.take().unwrap().send(()).unwrap();
             }
         };
+        let mut compaction = None;
         let turn = client.turn_observed(
             &request,
             Turn {
@@ -249,6 +250,7 @@ async fn public_summary_and_text_arrive_before_end_and_private_reasoning_never_e
                 cancellation: &cancellation,
                 max_tokens: None,
                 tokens_used: &mut tokens_used,
+                compaction: &mut compaction,
             },
             &mut attempts,
             &mut receive,
@@ -370,6 +372,7 @@ async fn cancelled_text_keeps_partial_and_does_not_retry() {
                     cancellation: &cancel,
                     max_tokens: None,
                     tokens_used: &mut tokens_used,
+                    compaction: &mut None,
                 },
                 &mut attempts,
                 &mut receive,

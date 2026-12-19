@@ -3,6 +3,7 @@
 
 mod api;
 pub mod codex;
+pub mod compaction;
 mod degenerate;
 pub mod delivery;
 pub mod driver;
@@ -456,10 +457,12 @@ impl Client {
         }
     }
 
+    /// Only the Codex backend compacts a context, so only its requests send `compaction`.
     async fn stream(
         &self,
         mut request: CompletionRequest,
         observed: AdapterContext,
+        compaction: Option<&compaction::Compaction>,
     ) -> Result<CompletionStream, Classified> {
         // The transport sees unsanitized output. Only the delivery and response
         // boundaries below it can publish content, even if the caller opted in.
@@ -474,7 +477,7 @@ impl Client {
             }
             // Each turn reads the credentials afresh, refreshing them when due.
             Transport::Codex(client) => {
-                let model = client.model().await.map_err(|error| Classified {
+                let model = client.model(compaction).await.map_err(|error| Classified {
                     code: if error.transient {
                         Code::Transient
                     } else {

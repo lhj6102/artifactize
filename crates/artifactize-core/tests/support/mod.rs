@@ -453,7 +453,9 @@ pub mod openai {
     pub fn completed(request: &Request, output: Vec<Value>, usage: Value) -> Reply {
         let mut events = Vec::new();
         for (index, item) in output.iter().enumerate() {
-            if item["type"] == "function_call" || item["type"] == "reasoning" {
+            if ["function_call", "reasoning", "compaction"]
+                .contains(&item["type"].as_str().unwrap_or_default())
+            {
                 for kind in ["response.output_item.added", "response.output_item.done"] {
                     events.push(json!({"type":kind,"output_index":index,"item":item}));
                 }

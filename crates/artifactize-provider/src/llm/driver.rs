@@ -39,6 +39,8 @@ pub struct Driver<'a> {
     tokens: u64,
     calls: u64,
     call_ids: HashSet<CallId>,
+    /// The context the provider compacted, which later requests send instead.
+    compaction: Option<super::compaction::Compaction>,
 }
 
 #[derive(Clone, Copy)]
@@ -112,6 +114,7 @@ impl<'a> Driver<'a> {
             tokens: 0,
             calls: 0,
             call_ids: HashSet::new(),
+            compaction: None,
         }
     }
 
@@ -185,6 +188,7 @@ impl<'a> Driver<'a> {
                     cancellation: self.options.cancellation,
                     max_tokens: self.options.max_tokens,
                     tokens_used: &mut self.tokens,
+                    compaction: &mut self.compaction,
                 },
                 &mut attempts,
                 &mut |event| handler.event(Event::Delivery(event)),

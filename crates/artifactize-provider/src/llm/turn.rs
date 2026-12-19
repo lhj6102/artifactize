@@ -45,6 +45,7 @@ impl Client {
                 format!("turn-{}", context.number),
             );
             let mut emitted = false;
+            let mut compacted = None;
             let mut tail = degenerate::Tail::default();
             let sink = delivery::Sink::with_inventory(self.inventory());
             // Task-local registration encloses opening AND every poll, not just request creation.
@@ -57,7 +58,7 @@ impl Client {
                         biased;
                         _ = context.cancellation.cancelled() => return (Err(cancelled()), None),
                         _ = tokio::time::sleep_until(deadline) => return (Err(timeout()), None),
-                        opened = self.stream(request.clone(), observed) => opened,
+                        opened = self.stream(request.clone(), observed, context.compaction.as_ref()) => opened,
                     };
                     let mut stream = match opened {
                         Ok(stream) => stream,
@@ -76,6 +77,12 @@ impl Client {
                             item = stream.next() => match item {
                                 Some(Ok(item)) => {
                                     emitted = true;
+                                    if let Item::Unknown(payload) = &item
+                                        && payload.value()["type"] == compaction::ITEM_TYPE
+                                    {
+                                        // The latest compaction stands for all before it.
+                                        compacted = Some(payload.value().clone());
+                                    }
                                     sink.normalized(&item);
                                     if let Item::Event(StreamEvent::Text { text, .. }) = &item
                                         && let Err(failure) = tail.push(text)
@@ -151,6 +158,17 @@ impl Client {
                     error.message = inventory.scrub(&error.message);
                     error
                 });
+            // A compaction counts once its response is usable, and never when it could carry
+            // a credential: it is opaque, so it is dropped rather than scrubbed.
+            let compacted = compacted
+                .filter(|_| result.is_ok())
+                .filter(|item| !inventory.contains(&item.to_string()))
+                .and_then(|item| {
+                    compaction::Compaction::from_item(&item, request.chat_history.len())
+                });
+            if compacted.is_some() {
+                counters.insert(compaction::COUNTER.into(), 1);
+            }
             attempts.push(Attempt {
                 turn: context.number,
                 attempt,
@@ -159,9 +177,25 @@ impl Client {
                 error_code: result.as_ref().err().map(|failure| failure.code),
             });
             let failure = match result {
-                Ok(response) => return Ok(response),
+                Ok(response) => {
+                    if compacted.is_some() {
+                        *context.compaction = compacted;
+                    }
+                    return Ok(response);
+                }
                 Err(failure) => failure,
             };
+            // A compacted context the backend no longer accepts gives way to the whole
+            // history it stands for, which the conversation kept.
+            if context
+                .compaction
+                .as_ref()
+                .is_some_and(|compaction| rejected(&failure, compaction))
+                && attempt < ATTEMPTS
+            {
+                *context.compaction = None;
+                continue;
+            }
             // A stream that broke off after its output began was a sound request.
             let failure = if failure.code == Code::Transient && (emitted || used_tokens) {
                 Classified {
@@ -221,6 +255,18 @@ pub struct Turn<'a> {
     pub max_tokens: Option<u64>,
     /// The tokens already spent; every attempt of the turn adds its own.
     pub tokens_used: &'a mut u64,
+    /// The conversation's compacted context: sent in place of what it stands for, and
+    /// replaced when the backend compacts the context again.
+    pub compaction: &'a mut Option<compaction::Compaction>,
+}
+
+/// The backend refused the compacted context it was sent, which it names.
+fn rejected(failure: &Classified, compaction: &compaction::Compaction) -> bool {
+    failure.code == Code::ProviderError
+        && failure.message.contains("invalid_encrypted_content")
+        && compaction
+            .id()
+            .is_none_or(|id| failure.message.contains(id))
 }
 
 fn add_cache_usage(
