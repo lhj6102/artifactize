@@ -356,19 +356,19 @@ kbd {
   margin: 4px 0;
 }
 
-/* The divider between the Pane's container and the Main area's is the --editor-gap itself (D-SYS-3):
+/* The divider between the Pane's container and the Main area's is the --shell-gap itself (D-SYS-3):
    transparent, it takes the drag across its whole width and shows the resize cursor alone,
    never a highlight, under the pointer or while dragged (D-SYS-7). */
 .resizer {
   flex: none;
-  width: var(--editor-gap);
+  width: var(--shell-gap);
   background: transparent;
   position: relative;
   z-index: 1;
 }
 .resizer[data-direction="vertical"] {
   width: auto;
-  height: var(--editor-gap);
+  height: var(--shell-gap);
 }
 
 /* What floats over content blurs what lies under it, so it reads on any content (D-SYS-2). */

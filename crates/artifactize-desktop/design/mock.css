@@ -338,7 +338,7 @@
    takes the drag; the shell shows a margin round them, the bar below. */
 .m-screen {
   display: grid;
-  grid-template-columns: var(--pane-width, 280px) var(--editor-gap) minmax(0, 1fr);
+  grid-template-columns: var(--pane-width, 280px) var(--shell-gap) minmax(0, 1fr);
   min-height: 0;
   padding: var(--shell-gap) var(--shell-gap) 0;
 }

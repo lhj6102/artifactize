@@ -541,8 +541,10 @@ function convertJson(text: string): string {
     const fields = Object.entries(kept).map(([key, value]) => `${key} = ${JSON.stringify(value)}`).join(", ");
     const instruction = Object.entries(old.mounts ?? {})
       .reduce((text, [alias, artifact]) => text.replaceAll(`{${alias}}`, `{${artifact}}`), item.payload?.instruction ?? item.title);
-    lines.push("", `[evals.${item.id}]`, `title = ${JSON.stringify(item.title)}`, `profile = { ${fields} }`,
-      `payload.instruction = ${JSON.stringify(instruction)}`);
+    lines.push("", `[evals.${item.id}]`, `title = ${JSON.stringify(item.title)}`, `profile = { ${fields} }`);
+    // A dependency's instruction comes from its rewrite in checkout(), which names what it
+    // waits for; a second one here would repeat the key in the eval's table.
+    if (kept.kind !== "dependency") lines.push(`payload.instruction = ${JSON.stringify(instruction)}`);
   }
   return `${lines.join("\n")}\n`;
 }
