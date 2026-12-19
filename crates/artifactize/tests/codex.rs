@@ -703,3 +703,236 @@ fn a_models_error_with_the_token_at_the_clip_withholds_it() {
         "Codex model listing failed (HTTP 400): [withheld: it contained part of the credential sent]"
     );
 }
+
+/// The backend's compacted context: opaque, encrypted, named by its id.
+fn compaction(id: &str) -> Value {
+    json!({"type":"compaction","id":id,"encrypted_content":format!("enc-{id}")})
+}
+
+fn input(request: &Request) -> &[Value] {
+    request.body["input"].as_array().unwrap()
+}
+
+/// The call ids of the function calls a request replays.
+fn replayed_calls(request: &Request) -> Vec<&str> {
+    input(request)
+        .iter()
+        .filter(|item| item["type"] == "function_call")
+        .map(|item| item["call_id"].as_str().unwrap())
+        .collect()
+}
+
+fn compactions(request: &Request) -> Vec<&str> {
+    input(request)
+        .iter()
+        .filter(|item| item["type"] == "compaction")
+        .map(|item| item["id"].as_str().unwrap())
+        .collect()
+}
+
+/// Three reads; the backend compacts the context on the second and the third request.
+fn compacting(request: &Request) -> Reply {
+    if request.path != "/backend-api/codex/responses" {
+        return reviewer(request);
+    }
+    let read = |call: &str| {
+        openai::function_call(call, "spec-tools_read_spec", &json!({"path":"spec.md"}))
+    };
+    let (output, usage) = match replayed_calls(request).last().copied() {
+        None => (vec![read("call_1")], openai::usage(300, 5)),
+        Some("call_1") => (
+            vec![
+                compaction("cmp_1"),
+                openai::reasoning("rs_2", "Read it again.", "enc-rs_2"),
+                read("call_2"),
+            ],
+            openai::usage(250_000, 150),
+        ),
+        Some("call_2") => (
+            vec![compaction("cmp_2"), read("call_3")],
+            openai::usage(250_500, 150),
+        ),
+        Some(_) => (
+            vec![openai::message(r#"{"issues":[]}"#)],
+            openai::usage(600, 8),
+        ),
+    };
+    codex::completed(request, output, usage)
+}
+
+#[test]
+fn a_review_sends_the_backends_compacted_context_in_place_of_what_it_compacted() {
+    let project = Project::new();
+    project.sign_in(&codex::jwt("account-1", codex::VALID_EXPIRY));
+    project.profile(
+        json!({"kind":"agent","backend":"codex","model":"gpt-6-luna",
+        "reasoning":"max","max_tool_calls":3}),
+    );
+    let provider = FakeProvider::start(compacting);
+    let run = parsed(
+        project
+            .against(&provider, &["verify", "--wait", "--all"])
+            .record_output()
+            .unwrap(),
+        0,
+    );
+    let review = &run["requests"][0];
+    assert_eq!(review["status"], "GREEN", "{run}");
+    let calls = provider.requests();
+    assert_eq!(calls.len(), 4);
+    for call in &calls {
+        // Every request lets the backend compact at 90% of the model's 272,000-token window.
+        assert_eq!(
+            call.body["context_management"],
+            json!([{"type":"compaction","compact_threshold":244_800}])
+        );
+        // The review's prompt is sent whole, before any compacted context, and its answer
+        // keeps the Issue schema.
+        assert_eq!(input(call)[0]["role"], "user");
+        assert!(input(call)[0].to_string().contains("Review spec."));
+        assert_eq!(
+            call.body["text"]["format"]["schema"]["required"],
+            json!(["issues"])
+        );
+    }
+    // Until the backend compacts, the whole history; then its item instead of the reads it
+    // stands for, and the newer item instead of both after it compacts again.
+    let sent: Vec<_> = calls
+        .iter()
+        .map(|call| (compactions(call), replayed_calls(call)))
+        .collect();
+    assert_eq!(
+        sent,
+        [
+            (vec![], vec![]),
+            (vec![], vec!["call_1"]),
+            (vec!["cmp_1"], vec!["call_2"]),
+            (vec!["cmp_2"], vec!["call_3"]),
+        ]
+    );
+    assert_eq!(input(&calls[2])[1], compaction("cmp_1"));
+    // What the compacting response said after its item is replayed, encrypted reasoning
+    // included; the next compaction stands for it too.
+    let reasoning = |call: &Request| {
+        input(call)
+            .iter()
+            .any(|item| item["encrypted_content"] == "enc-rs_2")
+    };
+    assert!(reasoning(&calls[2]));
+    assert!(!reasoning(&calls[3]));
+    let outputs = |call: &Request| {
+        input(call)
+            .iter()
+            .filter(|item| item["type"] == "function_call_output")
+            .map(|item| item["call_id"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(outputs(&calls[3]), ["call_3"]);
+    // Each compacting response is marked in the review's usage, with its tokens.
+    let attempts = review["usage"].as_array().unwrap();
+    let marked: Vec<_> = attempts
+        .iter()
+        .map(|attempt| attempt["usage"]["compactions"].as_u64())
+        .collect();
+    assert_eq!(marked, [None, Some(1), Some(1), None]);
+    assert_eq!(attempts[1]["usage"]["outputTokens"], 150);
+    // The saved conversation keeps every read: only what the model is sent is compacted.
+    let session = review["sessionId"].as_str().unwrap();
+    let shown = parsed(
+        project
+            .against(&provider, &["session", "show", session])
+            .record_output()
+            .unwrap(),
+        0,
+    );
+    let events = shown["events"].to_string();
+    for call in ["call_1", "call_2", "call_3"] {
+        assert!(events.contains(call), "{call}");
+    }
+    assert!(!events.contains("enc-cmp_1"));
+
+    // A follow-up sends the whole saved conversation; the backend compacts it again.
+    let answer = parsed(
+        project
+            .against(&provider, &["session", "send", session, "Why GREEN?"])
+            .record_output()
+            .unwrap(),
+        0,
+    );
+    assert!(answer.get("answer").is_some(), "{answer}");
+    let calls = provider.requests();
+    let follow = &calls[4];
+    assert_eq!(compactions(follow), Vec::<&str>::new());
+    assert_eq!(replayed_calls(follow), ["call_1", "call_2", "call_3"]);
+    assert_eq!(
+        follow.body["context_management"],
+        calls[0].body["context_management"]
+    );
+}
+
+#[test]
+fn a_compacted_context_the_backend_refuses_gives_way_to_the_whole_history() {
+    let project = Project::new();
+    project.sign_in(&codex::jwt("account-1", codex::VALID_EXPIRY));
+    project.profile(
+        json!({"kind":"agent","backend":"codex","model":"gpt-6-luna",
+        "reasoning":"max","max_tool_calls":3}),
+    );
+    let provider = FakeProvider::start(|request: &Request| {
+        if request.path == "/backend-api/codex/responses" && compactions(request).contains(&"cmp_1")
+        {
+            return Reply::Json(
+                400,
+                json!({"error":{"code":"invalid_encrypted_content","type":"invalid_request_error",
+                    "message":"The encrypted content for item cmp_1 could not be verified."}}),
+            );
+        }
+        match replayed_calls(request).last().copied() {
+            Some("call_1") => codex::completed(
+                request,
+                vec![
+                    compaction("cmp_1"),
+                    openai::function_call(
+                        "call_2",
+                        "spec-tools_read_spec",
+                        &json!({"path":"spec.md"}),
+                    ),
+                ],
+                openai::usage(250_000, 150),
+            ),
+            _ => compacting(request),
+        }
+    });
+    let run = parsed(
+        project
+            .against(&provider, &["verify", "--wait", "--all"])
+            .record_output()
+            .unwrap(),
+        0,
+    );
+    let review = &run["requests"][0];
+    assert_eq!(review["status"], "GREEN", "{run}");
+    let calls = provider.requests();
+    let sent: Vec<_> = calls
+        .iter()
+        .map(|call| (compactions(call), replayed_calls(call)))
+        .collect();
+    // The refused item is not sent again; the same turn goes out with every read.
+    assert_eq!(
+        sent,
+        [
+            (vec![], vec![]),
+            (vec![], vec!["call_1"]),
+            (vec!["cmp_1"], vec!["call_2"]),
+            (vec![], vec!["call_1", "call_2"]),
+            (vec!["cmp_2"], vec!["call_3"]),
+        ]
+    );
+    let errors: Vec<_> = review["usage"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|attempt| attempt["errorCode"].as_str())
+        .collect();
+    assert_eq!(errors, [None, None, Some("PROVIDER_ERROR"), None, None]);
+}

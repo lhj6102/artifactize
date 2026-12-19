@@ -998,6 +998,7 @@ async fn retry_after_waits_for_the_declared_virtual_deadline_before_replaying() 
                     cancellation: &cancellation,
                     max_tokens: None,
                     tokens_used: &mut 0,
+                    compaction: &mut None,
                 },
                 &mut attempts,
             )
@@ -1057,6 +1058,7 @@ async fn retry_after_past_deadline_finishes_without_advancing_the_clock() {
                     cancellation: &cancellation,
                     max_tokens: None,
                     tokens_used: &mut 0,
+                    compaction: &mut None,
                 },
                 &mut Vec::new(),
             )
