@@ -442,6 +442,6 @@ fn describe_text(
 }
 
 #[cfg(test)]
-mod probe_tests;
+mod live_tests;
 #[cfg(test)]
 mod tests;

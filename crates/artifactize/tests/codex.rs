@@ -741,7 +741,11 @@ fn compacting(request: &Request) -> Reply {
     let (output, usage) = match replayed_calls(request).last().copied() {
         None => (vec![read("call_1")], openai::usage(300, 5)),
         Some("call_1") => (
-            vec![compaction("cmp_1"), read("call_2")],
+            vec![
+                compaction("cmp_1"),
+                openai::reasoning("rs_2", "Read it again.", "enc-rs_2"),
+                read("call_2"),
+            ],
             openai::usage(250_000, 150),
         ),
         Some("call_2") => (
@@ -782,9 +786,14 @@ fn a_review_sends_the_backends_compacted_context_in_place_of_what_it_compacted()
             call.body["context_management"],
             json!([{"type":"compaction","compact_threshold":244_800}])
         );
-        // The review's prompt is sent whole, before any compacted context.
+        // The review's prompt is sent whole, before any compacted context, and its answer
+        // keeps the Issue schema.
         assert_eq!(input(call)[0]["role"], "user");
         assert!(input(call)[0].to_string().contains("Review spec."));
+        assert_eq!(
+            call.body["text"]["format"]["schema"]["required"],
+            json!(["issues"])
+        );
     }
     // Until the backend compacts, the whole history; then its item instead of the reads it
     // stands for, and the newer item instead of both after it compacts again.
@@ -802,6 +811,15 @@ fn a_review_sends_the_backends_compacted_context_in_place_of_what_it_compacted()
         ]
     );
     assert_eq!(input(&calls[2])[1], compaction("cmp_1"));
+    // What the compacting response said after its item is replayed, encrypted reasoning
+    // included; the next compaction stands for it too.
+    let reasoning = |call: &Request| {
+        input(call)
+            .iter()
+            .any(|item| item["encrypted_content"] == "enc-rs_2")
+    };
+    assert!(reasoning(&calls[2]));
+    assert!(!reasoning(&calls[3]));
     let outputs = |call: &Request| {
         input(call)
             .iter()
