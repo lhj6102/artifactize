@@ -31,12 +31,28 @@ impl Client {
         attempts: &mut Vec<Attempt>,
         observe: &mut impl FnMut(delivery::Delivery),
     ) -> Result<CompletionResponse, Failure> {
-        for attempt in 1..=ATTEMPTS {
+        self.turn_classified(request, context, attempts, observe, None)
+            .await
+            .map_err(Into::into)
+    }
+
+    /// A rejected input can be replaced once. The replacement belongs to the same
+    /// logical turn and has one attempt, not another sequence of transport retries.
+    pub(super) async fn turn_classified(
+        &self,
+        request: &CompletionRequest,
+        context: Turn<'_>,
+        attempts: &mut Vec<Attempt>,
+        observe: &mut impl FnMut(delivery::Delivery),
+        replacement: Option<usize>,
+    ) -> Result<CompletionResponse, Classified> {
+        let last = replacement.unwrap_or(ATTEMPTS);
+        for attempt in replacement.unwrap_or(1)..=last {
             if context.cancellation.is_cancelled() {
-                return Err(Failure::cancelled());
+                return Err(Failure::cancelled().into());
             }
             if Instant::now() >= context.deadline {
-                return Err(Failure::timeout());
+                return Err(Failure::timeout().into());
             }
             let usage = Arc::new(ReportedUsage::default());
             let observed = AdapterContext::new(
@@ -180,8 +196,8 @@ impl Client {
             } else {
                 failure.code.retryable() && !emitted && !used_tokens
             };
-            if !retry || attempt == ATTEMPTS {
-                return Err(failure.into());
+            if !retry || attempt == last {
+                return Err(failure);
             }
             let wait = failure
                 .retry_after
@@ -199,11 +215,11 @@ impl Client {
                         failure.message.trim_end_matches('.'),
                         wait.as_secs_f64()
                     ),
-                )));
+                )).into());
             }
             tokio::select! {
-                _ = context.cancellation.cancelled() => return Err(Failure::cancelled()),
-                _ = tokio::time::sleep_until(context.deadline) => return Err(Failure::timeout()),
+                _ = context.cancellation.cancelled() => return Err(Failure::cancelled().into()),
+                _ = tokio::time::sleep_until(context.deadline) => return Err(Failure::timeout().into()),
                 _ = tokio::time::sleep(wait) => {},
             }
         }

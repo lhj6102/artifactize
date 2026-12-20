@@ -167,6 +167,8 @@ fn first_managed_key_cannot_complete_an_escaped_prefix_already_delivered() {
     );
     events.extend(sink.take(1, 1));
     let delivered: String = events.into_iter().map(|event| event.text).collect();
+    assert!(!delivered.contains(&format!("{HEAD}gh")));
+    assert!(!delivered.contains(KEY));
     assert!(!rotated.contains(&delivered));
     assert!(delivered.ends_with(" after"));
 }

@@ -1,5 +1,7 @@
 //! Direct-provider review and its one tools-disabled format repair.
 
+mod summary;
+
 use artifactize_provider::llm::{Client, Failure as TransportFailure, driver};
 use rig_core::{
     completion::CompletionRequest,
@@ -24,6 +26,7 @@ pub async fn review(
     request.tools = review.tools;
     let api = client.api().into();
     let mut parameters = api::parameters(api, review.reasoning, review.cache_key)?;
+    let summary = summary::policy(client.api(), parameters.clone());
     api::output_format(api, &mut parameters, issues.schema.clone());
     request.additional_params = Some(parameters.clone());
     io.event(Event::Started {
@@ -39,10 +42,11 @@ pub async fn review(
             max_tokens: review.limits.max_tokens,
             max_tool_calls: review.limits.max_tool_calls,
         },
-    );
-    let mut handler = Handler(io);
+    )
+    .with_summary(summary);
+    let mut handler = Handler::new(io);
     for message in &request.chat_history {
-        handler.0.event(Event::Message {
+        handler.io.event(Event::Message {
             turn: driver.next_number(),
             message,
             repair: false,
@@ -66,6 +70,17 @@ pub async fn review(
             Instant::now(),
         )?;
         let repair = match result {
+            Ok(value)
+                if value.issues.iter().any(|issue| {
+                    issue.reason.trim() == "INCOMPLETE_REVIEW"
+                        || handler.quotes.copied(&issue.reason)
+                }) =>
+            {
+                return Err(Failure::new(
+                    crate::error::Code::ProviderError,
+                    "Incomplete review: required evidence could not be recovered.",
+                ));
+            }
             Ok(value) => return Ok(value),
             Err(error) if repairing => return Err(Issues::repair_failed(error)),
             Err(error) => Message::user(Issues::repair_prompt(error)),
@@ -77,7 +92,7 @@ pub async fn review(
             id: response.message_id,
             content: response.choice,
         });
-        handler.0.event(Event::Message {
+        handler.io.event(Event::Message {
             turn: driver.next_number(),
             message: &repair,
             repair: true,
@@ -112,7 +127,7 @@ pub async fn follow_up(
         },
     );
     match driver
-        .run(&mut request, driver::Tools::Offered, &mut Handler(io))
+        .run(&mut request, driver::Tools::Offered, &mut Handler::new(io))
         .await?
     {
         driver::Answer::Final(response) => Ok(driver::text(&response)),
@@ -120,15 +135,31 @@ pub async fn follow_up(
     }
 }
 
-struct Handler<'a, I>(&'a mut I);
+struct Handler<'a, I> {
+    io: &'a mut I,
+    quotes: summary::Quotes,
+}
+
+impl<'a, I> Handler<'a, I> {
+    fn new(io: &'a mut I) -> Self {
+        Self {
+            io,
+            quotes: summary::Quotes::default(),
+        }
+    }
+}
 
 impl<I: Io> driver::Handler for Handler<'_, I> {
+    fn accept_summary(&mut self, notes: &str) -> bool {
+        self.quotes.accept(notes)
+    }
+
     fn event(&mut self, event: driver::Event<'_>) {
         use driver::Event as Transport;
         match event {
-            Transport::Delivery(delivery) => self.0.event(Event::Delivery(delivery)),
-            Transport::Attempt(attempt) => self.0.event(Event::Attempt(attempt.into())),
-            Transport::Output { turn, response } => self.0.event(Event::Message {
+            Transport::Delivery(delivery) => self.io.event(Event::Delivery(delivery)),
+            Transport::Attempt(attempt) => self.io.event(Event::Attempt(attempt.into())),
+            Transport::Output { turn, response } => self.io.event(Event::Message {
                 turn,
                 message: &Message::Assistant {
                     id: response.message_id.clone(),
@@ -136,12 +167,17 @@ impl<I: Io> driver::Handler for Handler<'_, I> {
                 },
                 repair: false,
             }),
-            Transport::Tool { .. } => {}
+            Transport::Tool {
+                result,
+                failed: false,
+                ..
+            } => self.quotes.observe(&result.content),
+            Transport::Tool { failed: true, .. } => {}
             Transport::ToolBatch {
                 turn,
                 results,
                 failed,
-            } => self.0.event(Event::ToolResults {
+            } => self.io.event(Event::ToolResults {
                 turn,
                 results,
                 failed,
@@ -162,7 +198,7 @@ impl<I: Io> driver::Handler for Handler<'_, I> {
             biased;
             _ = context.cancellation.cancelled() => return Err(TransportFailure::cancelled()),
             _ = tokio::time::sleep_until(context.deadline) => return Err(TransportFailure::timeout()),
-            result = self.0.invoke(call.function.name.as_str(), call.function.arguments.clone(), context.cancellation.clone()) => result,
+            result = self.io.invoke(call.function.name.as_str(), call.function.arguments.clone(), context.cancellation.clone()) => result,
         };
         Ok(driver::Outcome {
             failed: result.failed,

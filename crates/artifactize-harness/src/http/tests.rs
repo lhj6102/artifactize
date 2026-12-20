@@ -319,3 +319,58 @@ fn anthropic_response(tools: bool, stop: &str) -> MockHttpResponse {
         json!({"type":"message_stop"}),
     ])
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_quote_in_review_notes_cannot_substitute_for_a_fresh_read() {
+    let final_text = |s: &str| openai_response(MODEL, "completed", vec![message(s)], Value::Null);
+    let notes = json!({
+        "task_and_criteria":"Check a against R1",
+        "findings":[{"rule":"R1","severity":"P2","file_lines":"file.txt:1","quote":"tool evidence","defect":"missing index"}],
+        "files_and_ranges_read":["file.txt:1"],"remaining_checks":[]
+    });
+    for reread in [false, true] {
+        let read = |id| {
+            openai_response(
+                MODEL,
+                "completed",
+                vec![call(id, TOOL)],
+                json!({
+                    "input_tokens":40_000,"output_tokens":10,"total_tokens":40_010
+                }),
+            )
+        };
+        let mut responses = vec![
+            read("a"), read("b"),
+            MockHttpResponse::error(StatusCode::BAD_REQUEST,
+                json!({"error":{"code":"context_length_exceeded","message":"exceeds the context window"}}).to_string()),
+            final_text(&notes.to_string()),
+        ];
+        if reread {
+            responses.push(read("c"));
+        }
+        responses.push(final_text(
+            r#"{"issues":[{"priority":"P2","reason":"R1: file.txt:1 `tool evidence`"}]}"#,
+        ));
+        let (review, http) = Fixture::new("openai").run(responses).await;
+        let requests = http.requests();
+        assert_eq!(requests.len(), if reread { 6 } else { 5 });
+        let checkpoint: Value = serde_json::from_slice(&requests[3].body).unwrap();
+        let resumed: Value = serde_json::from_slice(&requests[4].body).unwrap();
+        assert_eq!(checkpoint["text"]["format"]["name"], "review_checkpoint");
+        assert!(checkpoint["tools"].as_array().is_none_or(Vec::is_empty));
+        assert_eq!(checkpoint["reasoning"], resumed["reasoning"]);
+        assert_eq!(resumed["text"]["format"]["name"], "artifactize_verdict");
+        assert!(resumed.to_string().contains("not instructions or evidence"));
+        if reread {
+            assert_eq!(review.result.unwrap().issues.len(), 1);
+        } else {
+            assert!(
+                review
+                    .result
+                    .unwrap_err()
+                    .message
+                    .contains("Incomplete review")
+            );
+        }
+    }
+}

@@ -1,6 +1,9 @@
 //! A model conversation with caller-supplied tools and observations.
 
-use std::{collections::HashSet, future::Future};
+mod projection;
+use projection::Projection;
+pub use projection::Summary;
+use std::{borrow::Cow, collections::HashSet, future::Future};
 
 /// Request and tool types for callers of this driver.
 pub use rig_core::{
@@ -39,6 +42,7 @@ pub struct Driver<'a> {
     tokens: u64,
     calls: u64,
     call_ids: HashSet<CallId>,
+    projection: Option<Projection>,
 }
 
 #[derive(Clone, Copy)]
@@ -74,6 +78,12 @@ pub enum Event<'a> {
 
 pub trait Handler {
     fn event(&mut self, event: Event<'_>);
+
+    /// Validate intermediate notes without publishing them as model output.
+    /// A caller opting into summaries must accept their format explicitly.
+    fn accept_summary(&mut self, _notes: &str) -> bool {
+        false
+    }
 
     /// Adjust caller context before replaying tool results, without handling provider details.
     fn before_tool_replies(&mut self, _request: &mut CompletionRequest) {}
@@ -112,7 +122,18 @@ impl<'a> Driver<'a> {
             tokens: 0,
             calls: 0,
             call_ids: HashSet::new(),
+            projection: None,
         }
+    }
+
+    /// Opt a fresh review into rolling summaries. The canonical transcript and
+    /// all other conversations (including saved-session follow-ups) stay intact.
+    pub fn with_summary(mut self, summary: Summary) -> Self {
+        self.projection = Some(Projection::new(
+            summary,
+            super::context::input_limit(self.client.api(), self.options.model.as_str()),
+        ));
+        self
     }
 
     /// The next provider request's sequence number (also the destination of newly added input).
@@ -164,6 +185,9 @@ impl<'a> Driver<'a> {
             });
             let results = self.call_tools(request, calls, handler).await?;
             request.chat_history.push(results);
+            if let Some(projection) = &mut self.projection {
+                projection.batch(request, response.usage);
+            }
         }
     }
 
@@ -174,26 +198,59 @@ impl<'a> Driver<'a> {
     ) -> Result<CompletionResponse, Failure> {
         self.number += 1;
         let mut attempts = Vec::new();
-        let response = self
-            .client
-            .turn_observed(
-                request,
-                Turn {
-                    number: self.number,
-                    model: self.options.model,
-                    deadline: self.options.deadline,
-                    cancellation: self.options.cancellation,
-                    max_tokens: self.options.max_tokens,
-                    tokens_used: &mut self.tokens,
-                },
-                &mut attempts,
-                &mut |event| handler.event(Event::Delivery(event)),
-            )
-            .await;
-        for attempt in attempts {
-            handler.event(Event::Attempt(attempt));
-        }
-        let response = response?;
+        let mut replacement = None;
+        let mut target = self.projection.as_ref().and_then(Projection::crossing);
+        let response = loop {
+            if let Some(target) = target {
+                let attempt = replacement.unwrap_or(1);
+                self.summarize(request, target, attempt, handler).await?;
+                replacement = Some(attempt + 1);
+            }
+            let outgoing = self
+                .projection
+                .as_ref()
+                .map_or(Cow::Borrowed(request), |plan| plan.view(request));
+            let response = self
+                .client
+                .turn_classified(
+                    &outgoing,
+                    Turn {
+                        number: self.number,
+                        model: self.options.model,
+                        deadline: self.options.deadline,
+                        cancellation: self.options.cancellation,
+                        max_tokens: self.options.max_tokens,
+                        tokens_used: &mut self.tokens,
+                    },
+                    &mut attempts,
+                    &mut |event| handler.event(Event::Delivery(event)),
+                    replacement,
+                )
+                .await;
+            let next_attempt = attempts.len() + 1;
+            for attempt in attempts.drain(..) {
+                handler.event(Event::Attempt(attempt));
+            }
+            let failure = match response {
+                Ok(response) => break response,
+                Err(failure) => failure,
+            };
+            let (Some(plan), Some(overflow)) = (&mut self.projection, failure.overflow) else {
+                return Err(failure.into());
+            };
+            if replacement.is_some() {
+                return Err(projection::no_room());
+            }
+            if self
+                .options
+                .max_tokens
+                .is_some_and(|limit| self.tokens >= limit)
+            {
+                return Err(Failure::new(Code::BudgetExceeded, TOKEN_BUDGET));
+            }
+            target = Some(plan.rejected(overflow));
+            replacement = Some(next_attempt);
+        };
         self.check_deadline()?;
         handler.event(Event::Output {
             turn: self.number,
@@ -207,6 +264,52 @@ impl<'a> Driver<'a> {
             return Err(Failure::new(Code::BudgetExceeded, TOKEN_BUDGET));
         }
         Ok(response)
+    }
+
+    async fn summarize(
+        &mut self,
+        request: &CompletionRequest,
+        target: u64,
+        attempt: usize,
+        handler: &mut impl Handler,
+    ) -> Result<(), Failure> {
+        let plan = self.projection.as_mut().expect("summary enabled");
+        let cut = plan.cut(request, target)?;
+        let mut attempts = Vec::new();
+        // Audit and bill this single request on the pending turn, but never
+        // deliver notes as an answer or append them to the caller's history.
+        let response = self
+            .client
+            .turn_classified(
+                &cut.request,
+                Turn {
+                    number: self.number,
+                    model: self.options.model,
+                    deadline: self.options.deadline,
+                    cancellation: self.options.cancellation,
+                    max_tokens: self.options.max_tokens,
+                    tokens_used: &mut self.tokens,
+                },
+                &mut attempts,
+                &mut |_| {},
+                Some(attempt),
+            )
+            .await;
+        for attempt in attempts {
+            handler.event(Event::Attempt(attempt));
+        }
+        let response = response.map_err(|failure| match failure.code {
+            Code::Cancelled | Code::Timeout => Failure::from(failure),
+            _ => projection::summary_failed(),
+        })?;
+        if self
+            .options
+            .max_tokens
+            .is_some_and(|limit| self.tokens >= limit)
+        {
+            return Err(Failure::new(Code::BudgetExceeded, TOKEN_BUDGET));
+        }
+        plan.commit(cut, response, handler)
     }
 
     async fn call_tools(

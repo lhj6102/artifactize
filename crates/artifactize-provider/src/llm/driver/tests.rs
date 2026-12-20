@@ -80,7 +80,7 @@ async fn only_an_offered_tool_reaches_the_executor_and_results_are_scrubbed() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn rotated_keys_are_removed_from_failures_unavailable_replies_and_tool_events() {
     use crate::{
         auth::providers,
@@ -198,9 +198,10 @@ async fn rotated_keys_are_removed_from_failures_unavailable_replies_and_tool_eve
                 exit,
                 emitted: Vec::new(),
             };
-            let result = Driver::new(&client, options)
-                .run(&mut request, Tools::Offered, &mut fixture)
-                .await;
+            let result = crate::llm::tests::delivery::with_held_clock(
+                Driver::new(&client, options).run(&mut request, Tools::Offered, &mut fixture),
+            )
+            .await;
             let escaped = format!("{ROTATED:?}");
             let secret = escaped.trim_matches('"');
             if matches!(exit, Exit::Failure) {
@@ -260,3 +261,5 @@ fn tool_events_cannot_rejoin_text_and_structured_result_parts() {
     }
     assert!(!joined.contains("abcdefgh"));
 }
+
+mod summary;

@@ -43,14 +43,14 @@ pub(crate) fn text_buffered(text: &str) {
 
 /// Keep paused Tokio time from auto-advancing while the loopback socket is not runnable.
 /// Only the outer watchdog uses wall time, to report a broken handshake instead of hanging.
-async fn with_held_clock<F: std::future::Future>(fixture: F) -> F::Output {
+pub(crate) async fn with_held_clock<F: std::future::Future>(fixture: F) -> F::Output {
     tokio::pin!(fixture);
     let watchdog = std::time::Instant::now() + FIXTURE_WATCHDOG;
     loop {
         tokio::select! {
             biased;
             result = &mut fixture => return result,
-            _ = tokio::task::yield_now() => assert!(std::time::Instant::now() < watchdog, "delivery fixture did not finish"),
+            _ = tokio::task::yield_now() => assert!(std::time::Instant::now() < watchdog, "provider fixture did not finish"),
         }
     }
 }
