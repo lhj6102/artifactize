@@ -380,11 +380,16 @@ async fn drive(
     )
     .with_observation_masking(CONTINUE);
     let mut request = request();
-    let answer = driver.run(&mut request, Tools::Offered, review).await;
+    let answer = crate::llm::tests::delivery::with_held_clock(driver.run(
+        &mut request,
+        Tools::Offered,
+        review,
+    ))
+    .await;
     (answer, request)
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn unknown_limit_retries_the_rejection_once_and_counts_the_reread() {
     for message in [
         "input too large",
@@ -443,7 +448,7 @@ async fn unknown_limit_retries_the_rejection_once_and_counts_the_reread() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn no_clean_verdict_when_evidence_or_space_runs_out_and_no_retry_for_other_errors() {
     enum Exit {
         Unrecoverable,

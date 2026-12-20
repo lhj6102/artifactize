@@ -67,12 +67,16 @@ fn import_stamp_detects_a_new_mtime_with_the_same_contents() {
 fn import_stamp_detects_an_atomic_replacement_with_the_same_contents_and_mtime() {
     let home = tempfile::tempdir().unwrap();
     let auth = home.path().join("auth.json");
-    let replacement = home.path().join("replacement.json");
     write_auth(&auth, AUTH);
-    write_auth(&replacement, AUTH);
     let before = stamp(&auth);
 
-    fs::rename(replacement, &auth).unwrap();
+    crate::platform::credential_files::replace(home.path(), &auth, |file| {
+        use std::io::Write;
+        file.write_all(AUTH.as_bytes()).map_err(|e| e.to_string())?;
+        file.set_modified(UNIX_EPOCH + SINCE_EPOCH)
+            .map_err(|e| e.to_string())
+    })
+    .unwrap();
 
     assert!(stamp(&auth) != before);
 }
