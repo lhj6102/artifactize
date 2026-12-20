@@ -68,7 +68,7 @@ async fn only_an_offered_tool_reaches_the_executor_and_results_are_scrubbed() {
     driver
         .call_tools(
             &request,
-            vec![call("not_offered"), call("allowed")],
+            &[call("not_offered"), call("allowed")],
             &mut calls,
         )
         .await
@@ -260,3 +260,5 @@ fn tool_events_cannot_rejoin_text_and_structured_result_parts() {
     }
     assert!(!joined.contains("abcdefgh"));
 }
+
+mod masking;

@@ -60,6 +60,11 @@ pub enum Event<'a> {
 pub trait Io: Send {
     fn event(&mut self, event: Event<'_>);
 
+    /// Whether repeating this operation reads only the reviewed input.
+    fn reproducible(&self, _name: &str) -> bool {
+        false
+    }
+
     fn invoke(
         &mut self,
         name: &str,

@@ -233,6 +233,14 @@ impl<'a> Registry<'a> {
         self.tools.values().map(|tool| &tool.definition)
     }
 
+    /// Only scoped, read-only builtins can be reproduced from the reviewed inputs.
+    /// A command can use any published name, including a builtin's usual name.
+    pub(crate) fn reproducible(&self, name: &str) -> bool {
+        use artifactize_tools::Builtin::{Glob, Grep, List, Read, Section, ViewImage};
+        matches!(self.tools.get(name).map(|tool| tool.declaration),
+            Some(AgentTool::Builtin(tool)) if matches!(tool.builtin, Read | List | Glob | Grep | ViewImage | Section))
+    }
+
     /// Resolve static prerequisites without substituting free arguments.
     pub fn preflight(&self, name: &str) -> Result<(), String> {
         let tool = self

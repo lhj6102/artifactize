@@ -3,6 +3,7 @@
 
 mod api;
 pub mod codex;
+mod context;
 mod degenerate;
 pub mod delivery;
 pub mod driver;
@@ -192,6 +193,7 @@ pub struct Attempt {
 
 /// A classified provider failure, with the wait the provider asked for, if any.
 struct Classified {
+    overflow: Option<context::Overflow>,
     code: Code,
     message: String,
     retry_after: Option<Duration>,
@@ -210,6 +212,7 @@ impl From<Classified> for Failure {
 impl From<Failure> for Classified {
     fn from(failure: Failure) -> Self {
         Self {
+            overflow: None,
             code: failure.code,
             message: failure.message,
             retry_after: None,
@@ -475,6 +478,7 @@ impl Client {
             // Each turn reads the credentials afresh, refreshing them when due.
             Transport::Codex(client) => {
                 let model = client.model().await.map_err(|error| Classified {
+                    overflow: None,
                     code: if error.transient {
                         Code::Transient
                     } else {
@@ -540,6 +544,12 @@ impl Client {
         let message = inventory.diagnostic(&text, MAX_DIAGNOSTIC_CHARS);
         // Classified by the whole text (codes and words), never shown.
         let text = format!("{} {text}", code.unwrap_or_default()).to_lowercase();
+        let overflow = context::rejection(
+            self.api(),
+            status,
+            code.or_else(|| body.and_then(|body| body.codex_fields().code())),
+            &text,
+        );
         let any = |terms: &[&str]| terms.iter().any(|term| text.contains(term));
         let code = if matches!(self.transport, Transport::Codex(_))
             && body.is_some_and(|body| body.usage_limit(http))
@@ -558,6 +568,8 @@ impl Client {
             Code::Authentication
         } else if status == Some(429) || any(&["rate_limit", "rate limit"]) {
             Code::RateLimit
+        } else if overflow.is_some() {
+            Code::ProviderError
         } else if error.is_retryable()
             || matches!(self.transport, Transport::Openai(_) | Transport::Codex(_))
                 && body.and_then(|body| body.codex_fields().code()) == Some("server_is_overloaded")
@@ -578,6 +590,7 @@ impl Client {
             Code::ProviderError
         };
         Classified {
+            overflow: overflow.filter(|_| code == Code::ProviderError),
             code,
             message,
             retry_after: retry_after(error, now),

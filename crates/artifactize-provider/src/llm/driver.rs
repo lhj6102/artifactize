@@ -1,6 +1,8 @@
 //! A model conversation with caller-supplied tools and observations.
 
-use std::{collections::HashSet, future::Future};
+mod projection;
+use projection::Projection;
+use std::{borrow::Cow, collections::HashSet, future::Future};
 
 /// Request and tool types for callers of this driver.
 pub use rig_core::{
@@ -39,6 +41,7 @@ pub struct Driver<'a> {
     tokens: u64,
     calls: u64,
     call_ids: HashSet<CallId>,
+    projection: Option<Projection>,
 }
 
 #[derive(Clone, Copy)]
@@ -74,6 +77,11 @@ pub enum Event<'a> {
 
 pub trait Handler {
     fn event(&mut self, event: Event<'_>);
+
+    /// Successful results of this tool can be obtained again from the same inputs.
+    fn reproducible(&self, _name: &str) -> bool {
+        false
+    }
 
     /// Adjust caller context before replaying tool results, without handling provider details.
     fn before_tool_replies(&mut self, _request: &mut CompletionRequest) {}
@@ -112,7 +120,18 @@ impl<'a> Driver<'a> {
             tokens: 0,
             calls: 0,
             call_ids: HashSet::new(),
+            projection: None,
         }
+    }
+
+    /// Opt into overflow protection for a review. Replay outside the driver (such
+    /// as a saved session) is never presumed to have successful, repeatable results.
+    pub fn with_observation_masking(mut self, continuation: &'static str) -> Self {
+        self.projection = Some(Projection::new(
+            continuation,
+            super::context::input_limit(self.client.api(), self.options.model.as_str()),
+        ));
+        self
     }
 
     /// The next provider request's sequence number (also the destination of newly added input).
@@ -162,8 +181,11 @@ impl<'a> Driver<'a> {
                 id: response.message_id,
                 content: response.choice,
             });
-            let results = self.call_tools(request, calls, handler).await?;
+            let (results, failed) = self.call_tools(request, &calls, handler).await?;
             request.chat_history.push(results);
+            if let Some(projection) = &mut self.projection {
+                projection.batch(request, response.usage, &calls, &failed, handler)?;
+            }
         }
     }
 
@@ -174,26 +196,53 @@ impl<'a> Driver<'a> {
     ) -> Result<CompletionResponse, Failure> {
         self.number += 1;
         let mut attempts = Vec::new();
-        let response = self
-            .client
-            .turn_observed(
-                request,
-                Turn {
-                    number: self.number,
-                    model: self.options.model,
-                    deadline: self.options.deadline,
-                    cancellation: self.options.cancellation,
-                    max_tokens: self.options.max_tokens,
-                    tokens_used: &mut self.tokens,
-                },
-                &mut attempts,
-                &mut |event| handler.event(Event::Delivery(event)),
-            )
-            .await;
-        for attempt in attempts {
-            handler.event(Event::Attempt(attempt));
-        }
-        let response = response?;
+        let mut replacement = None;
+        let response = loop {
+            let outgoing = self
+                .projection
+                .as_ref()
+                .map_or(Cow::Borrowed(request), |plan| plan.view(request));
+            let response = self
+                .client
+                .turn_classified(
+                    &outgoing,
+                    Turn {
+                        number: self.number,
+                        model: self.options.model,
+                        deadline: self.options.deadline,
+                        cancellation: self.options.cancellation,
+                        max_tokens: self.options.max_tokens,
+                        tokens_used: &mut self.tokens,
+                    },
+                    &mut attempts,
+                    &mut |event| handler.event(Event::Delivery(event)),
+                    replacement,
+                )
+                .await;
+            let next_attempt = attempts.len() + 1;
+            for attempt in attempts.drain(..) {
+                handler.event(Event::Attempt(attempt));
+            }
+            let failure = match response {
+                Ok(response) => break response,
+                Err(failure) => failure,
+            };
+            let (Some(plan), Some(overflow)) = (&mut self.projection, failure.overflow) else {
+                return Err(failure.into());
+            };
+            if replacement.is_some() {
+                return Err(projection::no_room());
+            }
+            if self
+                .options
+                .max_tokens
+                .is_some_and(|limit| self.tokens >= limit)
+            {
+                return Err(Failure::new(Code::BudgetExceeded, TOKEN_BUDGET));
+            }
+            plan.rejected(request, overflow)?;
+            replacement = Some(next_attempt);
+        };
         self.check_deadline()?;
         handler.event(Event::Output {
             turn: self.number,
@@ -212,9 +261,9 @@ impl<'a> Driver<'a> {
     async fn call_tools(
         &mut self,
         request: &CompletionRequest,
-        calls: Vec<ToolCall>,
+        calls: &[ToolCall],
         handler: &mut impl Handler,
-    ) -> Result<Message, Failure> {
+    ) -> Result<(Message, Vec<bool>), Failure> {
         use crate::auth::codex::import_stamp;
         let import_changed = || {
             Failure::new(
@@ -230,7 +279,7 @@ impl<'a> Driver<'a> {
         let batch_size = calls.len();
         // A response never makes tool calls concurrent or admits a tool the caller did not offer.
         for call in calls {
-            let result = self.call_tool(request, &call, handler).await;
+            let result = self.call_tool(request, call, handler).await;
             match result {
                 Ok(Outcome {
                     content,
@@ -275,7 +324,7 @@ impl<'a> Driver<'a> {
         }
         match stopped {
             Some(failure) => Err(failure),
-            None => Ok(message),
+            None => Ok((message, failed)),
         }
     }
 

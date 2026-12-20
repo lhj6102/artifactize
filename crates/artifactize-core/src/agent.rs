@@ -284,6 +284,10 @@ struct ReviewSink<'a> {
 }
 
 impl harness::Io for ReviewSink<'_> {
+    fn reproducible(&self, name: &str) -> bool {
+        self.registry.reproducible(name)
+    }
+
     fn event(&mut self, event: harness::Event<'_>) {
         use harness::Event;
         match event {

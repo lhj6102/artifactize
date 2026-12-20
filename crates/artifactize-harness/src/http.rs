@@ -39,6 +39,8 @@ pub async fn review(
             max_tokens: review.limits.max_tokens,
             max_tool_calls: review.limits.max_tool_calls,
         },
+    ).with_observation_masking(
+        "Continue the same review. Omitted results are references only, not evidence. Re-read the exact ranges before quoting. If required evidence cannot be recovered, return one P0 issue with reason INCOMPLETE_REVIEW.",
     );
     let mut handler = Handler(io);
     for message in &request.chat_history {
@@ -66,6 +68,17 @@ pub async fn review(
             Instant::now(),
         )?;
         let repair = match result {
+            Ok(value)
+                if value
+                    .issues
+                    .iter()
+                    .any(|issue| issue.reason.trim() == "INCOMPLETE_REVIEW") =>
+            {
+                return Err(Failure::new(
+                    crate::error::Code::ProviderError,
+                    "Incomplete review: required evidence could not be recovered.",
+                ));
+            }
             Ok(value) => return Ok(value),
             Err(error) if repairing => return Err(Issues::repair_failed(error)),
             Err(error) => Message::user(Issues::repair_prompt(error)),
@@ -147,6 +160,10 @@ impl<I: Io> driver::Handler for Handler<'_, I> {
                 failed,
             }),
         }
+    }
+
+    fn reproducible(&self, name: &str) -> bool {
+        self.0.reproducible(name)
     }
 
     fn unavailable(&self, _name: &str) -> String {
