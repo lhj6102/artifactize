@@ -781,10 +781,10 @@ fn a_review_sends_the_backends_compacted_context_in_place_of_what_it_compacted()
     let calls = provider.requests();
     assert_eq!(calls.len(), 4);
     for call in &calls {
-        // Every request lets the backend compact at 90% of the model's 272,000-token window.
+        // Every request lets the backend compact at 90% of a 500,000-token window.
         assert_eq!(
             call.body["context_management"],
-            json!([{"type":"compaction","compact_threshold":244_800}])
+            json!([{"type":"compaction","compact_threshold":450_000}])
         );
         // The review's prompt is sent whole, before any compacted context, and its answer
         // keeps the Issue schema.

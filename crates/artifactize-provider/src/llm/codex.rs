@@ -40,11 +40,13 @@ pub const BASE_URL: &str = "https://chatgpt.com/backend-api/codex";
 /// for the catalog of the Codex release whose Responses protocol it follows.
 pub const CLIENT_VERSION: &str = "0.169.0";
 
-/// The context window the Codex catalog states for each of its models (`context_window`,
-/// 2026-12-20); `max_context_window` (872,000) is the larger window a user opts into.
-const CONTEXT_WINDOW: u64 = 272_000;
-/// Codex compacts a context at 90% of its model's window
-/// (codex-rs `ModelInfo::auto_compact_token_limit`); artifactize follows the provider.
+/// The window a review's context is kept within: 500,000 tokens, the Codex catalog's
+/// `context_window` for its Sol models (2026-12-20). Every model accepts up to its
+/// `max_context_window` (872,000), and a review's whole evidence is worth keeping as long
+/// as it fits; the 272,000 the catalog states for the other models is Codex's own default.
+const CONTEXT_WINDOW: u64 = 500_000;
+/// Codex compacts a context at 90% of its window
+/// (codex-rs `ModelInfo::auto_compact_token_limit`), leaving room for the turn's next results.
 const COMPACT_PERCENT: u64 = 90;
 const PERCENT: u64 = 100;
 /// Experiment only (#641): a lower threshold, to measure compaction on ordinary reviews.
