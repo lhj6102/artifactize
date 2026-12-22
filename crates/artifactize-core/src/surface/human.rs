@@ -20,8 +20,10 @@ pub use verdict::Verdict;
 use crate::surface::ids::{JobId, RequestKey, RunKey};
 use crate::surface::{
     App, Failure,
+    browse::PathKey,
     detail::{Field, ResultEntry},
     status::Mark,
+    viewer,
 };
 use crate::{
     config::{HumanToolKind, ToolName},
@@ -353,6 +355,8 @@ pub struct HumanView {
     pub title: String,
     /// The Artifact the reviewed eval belongs to: its tools come first.
     pub artifact: String,
+    /// The worktree its tools run in, as [`BranchView`](super::browse::BranchView) names it.
+    pub workspace: Option<PathKey>,
     /// Status, claim and waiting time in one line.
     pub meta: String,
     /// For a follower: which request and repository its actions go to.
@@ -433,7 +437,6 @@ fn completed(request: &Request) -> Option<Vec<ResultEntry>> {
 }
 
 fn view(
-    log: &review::log::Sink,
     read_review: &ReadReview,
     reviewer: &str,
     commands: Option<&Resolved>,
@@ -458,6 +461,11 @@ fn view(
         notes: request.review_notes.clone(),
         title: format!("{} · {}", exact.request.eval_id, exact.request.title),
         artifact: request.target.to_string(),
+        workspace: request
+            .human_definition
+            .as_ref()
+            .and_then(|definition| definition.repo.value())
+            .map(|repo| PathKey::new(repo)),
         meta: review::meta(owner, reviewer, now),
         shared: review::shared(exact),
         instruction: crate::surface::detail::instruction(&review::instruction(request)),
@@ -486,7 +494,7 @@ fn view(
                     None => (None, None),
                 };
                 ToolView {
-                    action: tool.action_for(resolved, log),
+                    action: tool.action(resolved),
                     error: failed
                         .or_else(|| resolved.and_then(|resolved| resolved.as_ref().err().cloned())),
                     operation: tool.operation().to_owned(),
@@ -596,7 +604,6 @@ fn show(app: &App, read: u32, request: &ReadReview) -> HumanView {
         })
         .flatten();
     view(
-        app.human.log(),
         request,
         app.launch.reviewer.as_str(),
         commands.as_ref(),
@@ -705,7 +712,7 @@ pub async fn human_run(
     let owner = request.request.id.clone();
     work.admit(vec![owner.clone()])?;
     work.ready().await?;
-    let mut outcome = run_job(
+    let outcome = run_job(
         app,
         Job::Run {
             id: owner.clone(),
@@ -721,6 +728,16 @@ pub async fn human_run(
         .lock()
         .expect("commands lock")
         .remove(&owner);
+    hand_off(app, outcome, viewer::Source::Review(owner), work)
+}
+
+/// What a finished tool run says, with the graph or the viewer it left for the host to open.
+pub(super) fn hand_off(
+    app: &App,
+    mut outcome: Outcome,
+    source: viewer::Source,
+    work: Lease,
+) -> Result<Notice, Failure> {
     let mut notice: Notice = outcome.notice().into();
     if let Outcome::Ran {
         result: Ok(result), ..
@@ -730,12 +747,7 @@ pub async fn human_run(
         notice.graph = Some(crate::surface::browse::BranchKey::new(&place));
         log.end(review::log::End::Launched);
     }
-    notice.viewer = crate::surface::viewer::launch(
-        app,
-        &mut outcome,
-        crate::surface::viewer::Source::Review(owner),
-        work,
-    )?;
+    notice.viewer = viewer::launch(app, &mut outcome, source, work)?;
     Ok(notice)
 }
 

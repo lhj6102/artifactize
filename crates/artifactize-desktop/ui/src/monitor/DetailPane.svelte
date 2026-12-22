@@ -10,7 +10,7 @@
   import type { Attachment } from "svelte/attachments";
   import { call, useIpc, message, type BranchView, type RunPanel, type Source } from "../ipc/client";
   import type { Review } from "../review/review.svelte";
-  import { getAppState, web } from "../shell/app.svelte";
+  import { getAppState } from "../shell/app.svelte";
   import { DetailPaneState, setDetailPaneState } from "./detail-pane-state.svelte";
   import { keyOf } from "./monitor-state.svelte";
   import Panel from "../shell/Panel.svelte";
@@ -262,7 +262,7 @@
         </Section>
         {/if}
         <Neighbours {source} {revision} {node} {onopen} />
-        {#if !web && branch?.workspace !== undefined}
+        {#if branch?.workspace !== undefined}
           {#key toolsKey(branch.workspace, branch.key, row.name)}<ArtifactTools branch={branch.key} workspace={branch.workspace} artifact={row.name} />{/key}
         {/if}
         <!-- On a Current the Artifact's definition, read from its code, stands where a Run's

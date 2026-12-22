@@ -1,40 +1,29 @@
-import type { BranchKey, ToolView, ViewerLaunch } from "../ipc/client";
-import type { Review } from "../review/review.svelte";
+import type { BranchKey, Notice, ToolView, ViewerLaunch } from "../ipc/client";
 import { GraphWorkspace } from "../monitor/graph-workspace.svelte";
 
-/** A launch in a browser always goes through the same preview, including a viewer opened by
- * an Artifact reference. Only an explicit click in this preview reaches the shared review job. */
+/** What a browser page opens in place of the desktop's windows: a viewer in a tab of its own,
+ * a branch's Current over the page. */
 export class LocalTools {
-  preview = $state.raw<{ review: Review; tool: ToolView } | null>(null);
   graph = $state.raw<{ branchKey: BranchKey; workspace: GraphWorkspace } | null>(null);
   blockedViewer = $state.raw<ViewerLaunch | null>(null);
-  readonly showing = $derived(!!(this.preview || this.graph || this.blockedViewer));
+  readonly showing = $derived(!!(this.graph || this.blockedViewer));
 
-  /** A refresh can replace the tools during confirmation. Never run a different operation. */
-  readonly index = $derived.by(() => {
-    if (!this.preview) return -1;
-    const { review, tool } = this.preview;
-    if (!review.owned || review.busy || tool.error !== null) return -1;
-    return review.view?.tools.findIndex((current) => current.name === tool.name && current.kind === tool.kind
-      && current.action === tool.action && current.error === null) ?? -1;
-  });
-
-  async confirm() {
-    const index = this.index;
-    if (!this.preview || index < 0) return;
-    const { review, tool } = this.preview;
-    this.preview = null;
-    // Reserve a tab in the click, before awaiting the runtime. Do not navigate it to the
-    // session until viewer_window accepts the handoff. A blocked popup gets an ordinary link.
-    const tab = tool.kind === "viewer" ? window.open("about:blank", "_blank") : null;
+  /** Run `tool` through `work` and open what it leaves for the page. `workspace` is the
+   * worktree it runs in: each viewer tool of a worktree's Artifact has one tab (J-VIEWER). */
+  async run(tool: ToolView, workspace: string, work: () => Promise<Notice | undefined>): Promise<void> {
+    // Reserve the tab in the click, before awaiting the runtime. Its name finds the one already
+    // open, left as it is until viewer_window accepts the handoff. A blocked popup gets an
+    // ordinary link.
+    const tab = tool.kind === "viewer" && tool.error === null ? window.open("", JSON.stringify([workspace, tool.name])) : null;
     if (tab) tab.opener = null;
-    const notice = await review.run(index);
+    const notice = await work();
     if (notice?.viewer && !notice.error) {
       if (tab && !tab.closed) tab.location.replace(new URL(`/?viewer=${notice.viewer.session}`, location.origin).href);
       else this.blockedViewer = notice.viewer;
-    } else {
-      tab?.close();
-      if (notice?.graph && !notice.error) this.graph = { branchKey: notice.graph, workspace: new GraphWorkspace() };
+      return;
     }
+    // A viewer that did not open leaves no empty tab behind; one that was open stays.
+    if (tab?.location.href === "about:blank") tab.close();
+    if (notice?.graph && !notice.error) this.graph = { branchKey: notice.graph, workspace: new GraphWorkspace() };
   }
 }

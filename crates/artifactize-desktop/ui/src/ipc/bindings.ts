@@ -1762,6 +1762,8 @@ export type HumanView = {
 	title: string,
 	/**  The Artifact the reviewed eval belongs to: its tools come first. */
 	artifact: string,
+	/**  The worktree its tools run in, as [`BranchView`](super::browse::BranchView) names it. */
+	workspace: PathKey | null,
 	/**  Status, claim and waiting time in one line. */
 	meta: string,
 	/**  For a follower: which request and repository its actions go to. */

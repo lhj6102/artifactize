@@ -33,7 +33,7 @@
 
   function run(tool: ToolView) {
     app.sections.set("Tool log", true);
-    void tools.run(branch, tool);
+    app.runArtifactTool(tools, workspace, branch, tool);
   }
 </script>
 

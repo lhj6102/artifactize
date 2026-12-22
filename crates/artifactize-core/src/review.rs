@@ -235,28 +235,6 @@ impl Tool {
             (declared, _) => declared.line(),
         }
     }
-
-    /// The preview for the host that will run this tool. Browser confirmation shows argv
-    /// boundaries (even empty arguments or embedded newlines) and the working directory;
-    /// the browser sends none of those values back to start the job.
-    pub fn action_for(&self, resolved: Option<&Resolved>, log: &log::Sink) -> String {
-        if !log.in_browser() {
-            return self.action(resolved);
-        }
-        match (&self.declared, resolved) {
-            (Runs::Command(_), Some(Ok(command))) => {
-                let program = crate::platform::path_text(std::path::Path::new(&command.program));
-                let cwd = crate::platform::path_text(&command.cwd);
-                format!(
-                    "Command: {program:?}\nArguments: {:?}\nWorking directory: {cwd:?}",
-                    command.shown_args
-                )
-            }
-            (Runs::Graph, _) => "Open the current Artifact Graph in Verify".into(),
-            (Runs::Viewer, _) => format!("Open {} with {}", self.artifact, self.operation()),
-            _ => self.action(resolved),
-        }
-    }
 }
 
 impl Job {

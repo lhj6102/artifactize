@@ -1,7 +1,7 @@
 //! The local browser edge. Tabs navigate independently, but changes, claims, active
 //! reviews and admitted viewers belong to the host, not to a page's navigation lifetime.
 use super::{
-    App, Failure, Launch, RESCAN, browse, code, definitions, detail, graph, human, request,
+    App, Failure, Launch, RESCAN, browse, code, definitions, detail, graph, human, request, tools,
     transcript, viewer,
 };
 use crate::{changes::Change, runs::Follow};
@@ -285,8 +285,17 @@ fn arg<T: DeserializeOwned>(args: &mut Value, key: &str) -> Result<T, Failure> {
         .map_err(|error| Failure::Invalid(format!("{key}: {error}")))
 }
 
-/// Explicit allowlist. In particular no shell, account, free-standing Artifact tool, or
-/// executable/argument override is exposed by this transport.
+/// The arguments a page may send to run a tool: which declared tool, never what it executes.
+fn tool_run_arguments(command: &str) -> Option<&'static [&'static str]> {
+    match command {
+        "human_run" => Some(&["id", "tool", "job"]),
+        "artifact_tool_run" => Some(&["branch", "artifact", "tool", "job"]),
+        _ => None,
+    }
+}
+
+/// Explicit allowlist. In particular no shell, account, or executable/argument override is
+/// exposed by this transport.
 async fn dispatch(
     app: &App,
     caller: human::Caller,
@@ -296,14 +305,12 @@ async fn dispatch(
     let Some(fields) = args.as_object() else {
         return Err(Failure::Invalid("Expected command arguments.".into()));
     };
-    if command == "human_run"
-        && fields
-            .keys()
-            .any(|k| !matches!(k.as_str(), "id" | "tool" | "job"))
+    if let Some(accepted) = tool_run_arguments(command)
+        && let Some(refused) = fields.keys().find(|key| !accepted.contains(&key.as_str()))
     {
-        return Err(Failure::Invalid(
-            "Only a declared tool name, request and job are accepted.".into(),
-        ));
+        return Err(Failure::Invalid(format!(
+            "A tool runs as it is declared; {refused} is not accepted."
+        )));
     }
     match command {
         "launch" => Ok(
@@ -401,6 +408,21 @@ async fn dispatch(
                 app,
                 caller,
                 arg(&mut args, "id")?,
+                arg(&mut args, "tool")?,
+                arg(&mut args, "job")?,
+            )
+            .await?,
+        ),
+        "artifact_tools" => reply(
+            tools::artifact_tools(app, arg(&mut args, "branch")?, arg(&mut args, "artifact")?)
+                .await?,
+        ),
+        "artifact_tool_run" => reply(
+            tools::artifact_tool_run(
+                app,
+                caller,
+                arg(&mut args, "branch")?,
+                arg(&mut args, "artifact")?,
                 arg(&mut args, "tool")?,
                 arg(&mut args, "job")?,
             )

@@ -55,6 +55,8 @@
   }
 
   async function openLink(event: MouseEvent, url: string) {
+    // A browser page's own link opens the tab; while pointing it points, as anywhere else.
+    if (import.meta.env.MODE === "web" && !v.pointing) return;
     event.preventDefault();
     if (v.pointing || (event.type === "auxclick" && event.button !== 1)) return;
     try {
@@ -70,7 +72,7 @@
 
 {#snippet spans(items: Span[])}
   {#each items as span, at (at)}
-    {#if span.kind === "code"}<code>{span.text}</code>{:else if span.kind === "strong"}<strong>{span.text}</strong>{:else if span.kind === "em"}<em>{span.text}</em>{:else if span.kind === "link"}<a href={span.url} draggable="false" onclick={(event) => void openLink(event, span.url)} onauxclick={(event) => void openLink(event, span.url)}>{span.text}</a>{:else}{span.text}{/if}
+    {#if span.kind === "code"}<code>{span.text}</code>{:else if span.kind === "strong"}<strong>{span.text}</strong>{:else if span.kind === "em"}<em>{span.text}</em>{:else if span.kind === "link"}<a href={span.url} target="_blank" rel="noopener noreferrer" draggable="false" onclick={(event) => void openLink(event, span.url)} onauxclick={(event) => void openLink(event, span.url)}>{span.text}</a>{:else}{span.text}{/if}
   {/each}
 {/snippet}
 

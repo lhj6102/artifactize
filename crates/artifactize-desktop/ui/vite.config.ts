@@ -19,7 +19,7 @@ function browserBindings(): Plugin {
       if (!id.endsWith("/src/ipc/bindings.ts")) return;
       const ts = await import("typescript");
       const file = ts.createSourceFile(id, source, ts.ScriptTarget.Latest);
-      const keep = /^(launch|browse|redraw|paneComplete|detail|detailRow|requestDetail|graph|neighbours|find|favorites|starredArtifacts|starArtifact|definition|definitionSource|runCode|activeReviewSet|stateChanged|runFinished|activeReviewChanged|(?:human|current|viewer|transcript)[A-Z].*)$/;
+      const keep = /^(launch|browse|redraw|paneComplete|detail|detailRow|requestDetail|graph|neighbours|find|favorites|starredArtifacts|starArtifact|definition|definitionSource|runCode|activeReviewSet|artifactTools|artifactToolRun|stateChanged|runFinished|activeReviewChanged|(?:human|current|viewer|transcript)[A-Z].*)$/;
       let code = source;
       for (const statement of [...file.statements].reverse()) {
         if (!ts.isVariableStatement(statement)) continue;

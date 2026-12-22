@@ -444,7 +444,8 @@ async fn refused(request: RequestBuilder) {
     }
 }
 
-async fn wait_for_output(mut events: Response, id: &RequestId) {
+/// Wait until the Tool log named `key` holds a run that `shows` accepts.
+async fn wait_for_log(mut events: Response, key: &Value, shows: impl Fn(&Value) -> bool) {
     let mut buffer = Vec::new();
     while let Some(chunk) = events.chunk().await.unwrap() {
         buffer.extend_from_slice(&chunk);
@@ -460,21 +461,14 @@ async fn wait_for_output(mut events: Response, id: &RequestId) {
                     .unwrap()
                     .iter()
                     .any(|log| {
-                        log["key"]["request"] == id.as_str()
-                            && log["entries"].as_array().unwrap().iter().any(|entry| {
-                                entry["lines"]
-                                    .as_array()
-                                    .unwrap()
-                                    .iter()
-                                    .any(|line| line["text"] == "review output before release")
-                            })
+                        &log["key"] == key && log["entries"].as_array().unwrap().iter().any(&shows)
                     })
             {
                 return;
             }
         }
     }
-    panic!("LIB-WEB-TOOLS: the event stream ended before it delivered live output");
+    panic!("LIB-WEB-TOOLS: the event stream ended before it delivered the run's log");
 }
 
 #[tokio::test]
@@ -507,7 +501,7 @@ async fn only_an_admitted_tool_runs_and_its_output_arrives_before_exit() {
             tool["name"] == "contract_show_app"
                 && tool["action"].as_str().unwrap().contains("gate-output")
         }),
-        "LIB-WEB-REVIEW: show the resolved action before running"
+        "LIB-WEB-REVIEW: read the resolved action without claiming"
     );
     let tool = |name: &str, job: u32| site.api("human_run", json!({"id":id,"tool":name,"job":job}));
     refused(tool("contract_write_app", 1)).await;
@@ -533,7 +527,11 @@ async fn only_an_admitted_tool_runs_and_its_output_arrives_before_exit() {
             .starts_with("text/event-stream")
     );
     let (notice, ()) = tokio::join!(json_response(tool("contract_show_app", 6)), async {
-        wait_for_output(events, id).await;
+        wait_for_log(events, &json!({"kind":"review","request":id}), |entry| {
+            let mut lines = entry["lines"].as_array().unwrap().iter();
+            lines.any(|line| line["text"] == "review output before release")
+        })
+        .await;
         waiting.project.release();
     });
     assert_eq!(notice["error"], false, "LIB-WEB-TOOLS: {notice}");
@@ -552,6 +550,80 @@ async fn only_an_admitted_tool_runs_and_its_output_arrives_before_exit() {
         !repo.join("written").exists(),
         "LIB-WEB-TOOLS: admission is rechecked"
     );
+    waiting.stop().await;
+}
+
+#[tokio::test]
+async fn an_artifacts_own_tool_runs_in_its_worktree_without_a_claim_or_an_override() {
+    let program = json!(platform::path_text(Path::new(env!(
+        "CARGO_BIN_EXE_verify-contract-fixture"
+    ))));
+    let (waiting, site) = Waiting::new(&format!(
+        r#"
+        tool contract = {{
+            human write = command(command = {program}, args = ["mark", "written"], kind = "output", description = "Record this invocation.")
+        }}
+        artf other : files = {{ path = "content.txt"
+            basis = true }}
+        artf app : files & contract = {{
+            path = "content.txt"
+            eval sign : human = {{ title = "Check the text"
+                instruction = "Read the contract input." }}
+        }}
+    "#
+    ))
+    .await;
+    let id = &waiting.id;
+    let repo = &waiting.project.repo;
+    let page = site
+        .call(
+            "browse",
+            json!({"navigate":{"run":{"kind":"reference","id":waiting.run},"query":null,"older":null,"star":null,"full":true,"resync":false}}),
+        )
+        .await;
+    let branch = &page["run"]["branch"];
+    let tools = site
+        .call("artifact_tools", json!({"branch":branch,"artifact":"app"}))
+        .await;
+    assert!(
+        tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["name"] == "contract_write_app"),
+        "{tools}"
+    );
+    let run = json!({"branch":branch,"artifact":"app","tool":"contract_write_app","job":1});
+    site.refuses_other_sites("artifact_tool_run", &run).await;
+    let with = |key: &str, value: Value| {
+        let mut args = run.clone();
+        args[key] = value;
+        site.api("artifact_tool_run", args)
+    };
+    refused(with("command", program.clone())).await;
+    refused(with("args", json!(["mark", "override"]))).await;
+    // Declared, but composed by another Artifact.
+    refused(with("artifact", json!("other"))).await;
+    assert!(
+        !repo.join("written").exists() && !repo.join("override").exists(),
+        "LIB-WEB-TOOLS: the page only names a declared tool"
+    );
+    let events = success(site.get(&format!("/events?tab={TAB}"))).await;
+    let notice = site.call("artifact_tool_run", run.clone()).await;
+    assert_eq!(notice["error"], false, "LIB-WEB-TOOLS: {notice}");
+    // The log is named by the worktree exactly as the page lists it.
+    let mut listed = page["branches"].as_array().unwrap().iter();
+    let workspace = &listed.find(|each| &each["key"] == branch).unwrap()["workspace"];
+    let log = json!({"kind":"artifact","workspace":workspace,"branch":branch,"artifact":"app"});
+    let ended = wait_for_log(events, &log, |entry| entry["end"]["error"] == false);
+    tokio::time::timeout(Duration::from_secs(10), ended)
+        .await
+        .expect("LIB-WEB-TOOLS: the page's Artifact receives its Tool log");
+    assert_eq!(fs::read_to_string(repo.join("written")).unwrap(), "ran");
+    let review = site
+        .call("human_open", json!({"id":id,"reload":true}))
+        .await;
+    assert_eq!(review["claim"], Value::Null, "the review stays unclaimed");
     waiting.stop().await;
 }
 
