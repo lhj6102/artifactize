@@ -171,6 +171,9 @@ struct Reported {
     status: String,
     #[serde(default)]
     short_error: String,
+    /// The limit is one on the rate of requests, not the plan's.
+    #[serde(default)]
+    retryable: bool,
 }
 
 /// What the CLI writes when artifactize stops it, which explains nothing.
@@ -209,6 +212,9 @@ pub fn explained(failure: Failure, stderr: &str) -> Failure {
             Code::Authentication,
             "The Antigravity service refused this sign-in:",
         ),
+        "RESOURCE_EXHAUSTED" if reported.retryable => {
+            because(Code::RateLimit, "The Antigravity service limited requests:")
+        }
         "RESOURCE_EXHAUSTED" => because(
             Code::Quota,
             "The Antigravity plan's limit is reached; `agy usage` shows when it resets.",

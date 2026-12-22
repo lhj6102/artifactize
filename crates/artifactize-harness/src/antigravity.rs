@@ -45,6 +45,9 @@ const MISSING: &str =
 /// The CLI exits on its own once its input closes after an answer; past this it is stopped.
 const STOP_GRACE: Duration = Duration::from_secs(2);
 
+/// The CLI names its conversation within a second or two of starting.
+const IDENTIFY_GRACE: Duration = Duration::from_secs(5);
+
 /// Another `agy` may hold the conversation store for a moment; ask this often to delete.
 const DELETE_ATTEMPTS: usize = 3;
 /// Wait this long between those.
@@ -140,9 +143,12 @@ impl<'a, I: Io> Session<'a, I> {
     /// Stop the CLI, at once after a failure, then delete the conversation it saved.
     async fn close<T>(self, host: &Host<'_>, result: Result<T, Failure>) -> Result<T, Failure> {
         let Self {
-            conversation,
+            mut conversation,
             running,
         } = self;
+        // Without its ID, the conversation could not be deleted. Past the wait there is none
+        // to name.
+        let _ = tokio::time::timeout(IDENTIFY_GRACE, conversation.identify()).await;
         let grace = if result.is_ok() {
             STOP_GRACE
         } else {

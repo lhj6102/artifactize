@@ -143,6 +143,20 @@ impl<I: Io, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Exchange for Conversati
     }
 }
 
+impl<I, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Conversation<'_, I, R, W> {
+    /// Read on until the CLI names its conversation, if a review ended before that; it does
+    /// so as it starts, and its output ends if it could not.
+    pub async fn identify(&mut self) {
+        while self.id.is_none() {
+            match self.channel.next().await {
+                Ok(Some(Line::Init { conversation_id })) => self.id = Some(conversation_id),
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => return,
+            }
+        }
+    }
+}
+
 impl<'a, I: Io, R, W> Conversation<'a, I, R, W> {
     pub fn new(
         turn: &'a Turn<'a>,

@@ -25,6 +25,8 @@ fn a_failure_is_classified_by_the_status_the_cli_reports() {
     }
     let quota = explained(failed(), &line("RESOURCE_EXHAUSTED", "Resets tomorrow."));
     assert!(quota.message.contains("Resets tomorrow."));
+    let limited = line("RESOURCE_EXHAUSTED", "Slow down.").replace("false", "true");
+    assert_eq!(explained(failed(), &limited).code, Code::RateLimit);
 }
 
 #[test]
