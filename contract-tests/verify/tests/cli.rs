@@ -598,6 +598,7 @@ fn cli_reports_only_its_own_stack() {
         checks,
         [
             "anthropic",
+            "antigravity",
             "claude",
             "codex",
             "config",
