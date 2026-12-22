@@ -56,8 +56,7 @@
   // link at all (not even a focus stop) while the corresponding viewer cannot run.
   function openViewer(name: string) {
     if (!review.toolsEnabled) return null;
-    const index = review.view?.tools.findIndex((tool) => tool.kind === "viewer" && tool.artifact === name
-      && (!app.local || tool.error === null)) ?? -1;
+    const index = review.view?.tools.findIndex((tool) => tool.kind === "viewer" && tool.artifact === name) ?? -1;
     return index < 0 ? null : () => app.runTool(review, index);
   }
   const opens = $derived(opener ?? openViewer);

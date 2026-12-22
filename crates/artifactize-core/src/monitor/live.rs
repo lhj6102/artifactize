@@ -350,6 +350,16 @@ fn place_of(identity: &Identity, repo: &Path, keys: &mut DirectoryKeys) -> (Plac
     }
 }
 
+/// The folder `relative` of the worktree at `tree`. The worktree itself keeps its own name:
+/// joining an empty path would end it with a separator, another text for the same folder.
+fn folder_in(tree: &Path, relative: &Path) -> PathBuf {
+    if relative.as_os_str().is_empty() {
+        tree.to_owned()
+    } else {
+        tree.join(relative)
+    }
+}
+
 fn folder_name(path: &Path) -> String {
     path.file_name().map_or_else(
         || crate::platform::path_text(path),
@@ -520,7 +530,7 @@ pub fn branches(runs: &[CatalogRun], launch: Option<&Path>, discovery: &mut Disc
         .iter()
         .filter_map(|(place, tree)| {
             let (_, newest) = grouped.get(place)?;
-            let folder = tree.join(&newest.as_ref()?.1);
+            let folder = folder_in(tree, &newest.as_ref()?.1);
             discovery.is_folder(&folder).then_some(folder)
         })
         .collect();
@@ -532,7 +542,7 @@ pub fn branches(runs: &[CatalogRun], launch: Option<&Path>, discovery: &mut Disc
             let workspace = match &launched {
                 Some((launch, path)) if *launch == place => path.clone(),
                 _ => newest
-                    .map(|(_, relative)| tree.join(relative))
+                    .map(|(_, relative)| folder_in(&tree, &relative))
                     .filter(|path| present.contains(path))
                     .unwrap_or(tree),
             };

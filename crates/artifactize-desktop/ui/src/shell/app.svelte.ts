@@ -3,7 +3,7 @@
 // Shared with createContext.
 import { createContext } from "svelte";
 import { SvelteSet } from "svelte/reactivity";
-import { call, commands as bindings, message, type BranchKey, type ChatAttention, type KeyedLog, type LaunchView, type SchedulesChanged } from "../ipc/client";
+import { call, commands as bindings, message, type BranchKey, type ChatAttention, type KeyedLog, type LaunchView, type Notice, type SchedulesChanged, type ToolView } from "../ipc/client";
 import { ArtifactStarState } from "../monitor/artifact-star-state.svelte";
 import { Activity, observeCommands } from "../ipc/activity.svelte";
 import { Browse } from "../monitor/browse.svelte";
@@ -41,10 +41,20 @@ export class AppState {
 
   readonly local = web ? new LocalTools() : null;
 
-  runTool(review: Review, index: number) {
-    if (!this.local) return void review.run(index);
-    const tool = review.view?.tools[index];
-    if (tool && review.owned && !review.busy) this.local.preview = { review, tool };
+  /** Run a claimed review's tool at once. */
+  runTool(review: Review, index: number): void {
+    const { view } = review;
+    const tool = view?.tools[index];
+    if (view && tool) this.#run(tool, view.workspace ?? view.owner, () => review.run(index));
+  }
+
+  /** Run one of an Artifact's own tools at once, in `branch`'s worktree `workspace`. */
+  runArtifactTool(tools: ArtifactTools, workspace: string, branch: BranchKey, tool: ToolView): void {
+    this.#run(tool, workspace, () => tools.run(branch, tool));
+  }
+
+  #run(tool: ToolView, workspace: string, work: () => Promise<Notice | undefined>): void {
+    void (this.local ? this.local.run(tool, workspace, work) : work());
   }
 
   readonly activity = new Activity();

@@ -8,9 +8,8 @@
   import type { LocalTools } from "./local-tools.svelte";
 
   let { tools }: { tools: LocalTools } = $props();
-  const { current } = getAppState();
+  const { browse, current } = getAppState();
   const graph = $derived(tools.graph);
-  const tool = $derived(tools.preview?.tool);
 
   function graphKey(event: KeyboardEvent) {
     if (!graph || event.defaultPrevented) return;
@@ -23,26 +22,6 @@
     }
   }
 </script>
-
-<Dialog.Root open={!!tool} onOpenChange={(open) => { if (!open) tools.preview = null; }}>
-  <Dialog.Portal>
-    <Dialog.Overlay class="overlay" />
-    <Dialog.Content class="dialog">
-      {#if tool}
-        <Dialog.Title class="dialog-title">Run a local tool?</Dialog.Title>
-        <div class="dialog-body">
-          <Dialog.Description>{tool.artifact} · {tool.operation} ({tool.kind})</Dialog.Description>
-          <pre>{tool.action}</pre>
-          {#if tools.index < 0}<p role="alert">{tool.error ?? "This tool is no longer available as shown. Reopen it to check the current operation."}</p>{/if}
-        </div>
-        <div class="dialog-actions">
-          <Dialog.Close class="button">Cancel</Dialog.Close>
-          <button class="button primary" disabled={tools.index < 0} onclick={() => void tools.confirm()}>Run locally</button>
-        </div>
-      {/if}
-    </Dialog.Content>
-  </Dialog.Portal>
-</Dialog.Root>
 
 <Dialog.Root open={!!tools.blockedViewer} onOpenChange={(open) => { if (!open) tools.blockedViewer = null; }}>
   <Dialog.Portal>
@@ -77,7 +56,7 @@
             {/if}
             <Dialog.Close class="tool">Close</Dialog.Close>
           {/snippet}
-          <CurrentView {branch} {workspace} />
+          <CurrentView {branch} worktree={browse.branch(branch)?.workspace} {workspace} />
         </Stage>
       {/if}
     </Dialog.Content>
@@ -85,9 +64,6 @@
 </Dialog.Root>
 
 <style>
-  .dialog-body { overflow-wrap: anywhere; }
-  pre { font: var(--text-small) var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
-  [role="alert"] { color: var(--red); }
   :global(.dialog.local-graph) {
     --dialog-top: var(--pad);
     width: calc(100vw - 2 * var(--pad));

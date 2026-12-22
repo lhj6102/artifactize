@@ -66,15 +66,14 @@ the Artifact Viewers, with these differences from the window:
 - The bar, palette and Help offer Verify and Review, not Chat or Settings. There are no
   references into Chat, desktop updates, pet overlay or Quit action. Close the tab to leave;
   a claim remains until released or settled. The saved draft follows the same review.
-- Only a review's admitted tools are available, not an Artifact's unrestricted Tools in the
-  Detail. A tool button or a viewer reference first shows the complete operation, including
-  the resolved command, arguments and working directory for a program. **Cancel** runs
-  nothing. **Run locally** starts the shown operation on this computer; an unresolved or
-  changed operation cannot be confirmed. The same Tool log follows the run.
-- A viewer opens in its own browser tab; if blocked, **Open viewer** gives the link. Point and
-  the sandboxed plugin viewer work as in an Artifact Viewer window. A graph tool shows the
-  branch's Current over the page, without Chat: inspect its graph and Detail, **Refresh**,
-  **Check all** or **Cancel check**, then **Close** to return to the review.
+- A review's Tools and an Artifact's own Tools in the Detail run on one click, as in the
+  window. Opening a link runs nothing.
+- A viewer opens in its own browser tab, one for each viewer tool of an Artifact: running the
+  tool again from the same page while that tab is open shows the viewer there. If the tab is
+  blocked, **Open viewer** gives the link. Point and the sandboxed plugin viewer work as in an Artifact Viewer
+  window, and a document's web link opens in a new tab. A graph tool shows the branch's
+  Current over the page, without Chat: inspect its graph and Detail, **Refresh**, **Check
+  all** or **Cancel check**, then **Close** to return to where it was run.
 
 ## Window
 

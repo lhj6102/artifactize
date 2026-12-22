@@ -150,17 +150,15 @@ pub async fn artifact_tool_run(
             Err(error.to_string())
         }
     };
-    let mut outcome = Outcome::Ran {
+    let outcome = Outcome::Ran {
         tool,
         claimed: None,
         result,
     };
-    let mut notice: Notice = outcome.notice().into();
-    notice.viewer = crate::surface::viewer::launch(
+    crate::surface::human::hand_off(
         app,
-        &mut outcome,
+        outcome,
         crate::surface::viewer::Source::Artifact(place),
         work,
-    )?;
-    Ok(notice)
+    )
 }

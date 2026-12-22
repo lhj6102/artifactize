@@ -42,8 +42,9 @@ export class ArtifactTools {
     }
   }
 
-  /** Run `tool` at once; a launch tool answers at once and its program keeps logging. */
-  async run(branch: BranchKey, tool: ToolView): Promise<void> {
+  /** Run `tool` at once and answer what it said; a launch tool answers at once and its program
+   * keeps logging. */
+  async run(branch: BranchKey, tool: ToolView): Promise<Notice | undefined> {
     if (this.busy) return;
     const job = this.jobs.next();
     this.busy = { label: `Running ${tool.operation}`, job };
@@ -59,6 +60,7 @@ export class ArtifactTools {
     // A run that went through found its tool still declared, and the list stands; a failed
     // one may have met changed declarations, so show what they declare now.
     if (this.notice?.error) await this.load(branch);
+    return this.notice ?? undefined;
   }
 
   cancel(): void {

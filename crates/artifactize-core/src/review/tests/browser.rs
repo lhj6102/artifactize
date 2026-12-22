@@ -19,16 +19,13 @@ async fn deferred(root: &Path, state: &Path) -> Arc<Request> {
         r#"
 tool inspect = {
   human graph = builtin(op = "graph", args = [])
-  human notes = builtin(op = "open", args = ["@{path self}"])
-  human print = command(kind = "output", command = PROGRAM, args = ["two words", "", "--file=@{path self}"], description = "Print arguments")
 }
 artf work : inspect & markdown = {
   path = "docs/notes.md"
   eval approve : human = { title = "Approve" instruction = "Review @{artf self}." }
 }
 artf unrelated : inspect = { path = "docs/notes.md" basis = true }
-"#
-        .replace("PROGRAM", &serde_json::to_string(&test_os::echo_program()).unwrap()),
+"#,
     )
     .unwrap();
     test_os::git(root, &["init", "--quiet", "--initial-branch=reviewed"]);
@@ -146,42 +143,4 @@ async fn browser_hands_off_only_the_claimed_reviews_graph_and_keeps_viewer_launc
             .error_code(),
         Some(crate::types::FailureCode::InputChanged)
     );
-}
-
-#[tokio::test]
-async fn browser_previews_resolved_arguments_and_targets_before_claiming() {
-    let workspace = test_os::tempdir();
-    let root = test_os::canonical(workspace.path()).join("repo");
-    let state = workspace.path().join("state");
-    let review = deferred(&root, &state).await;
-    let commands = human::preview_tool_commands(review.clone()).await.unwrap();
-    let tools = tools(&review);
-    let (log, _) = log::channel();
-    let desktop = log.clone().with_viewer_launch();
-    let browser = log.with_browser_launch();
-    let preview = |name: &str| {
-        let tool = tools.iter().find(|tool| tool.operation() == name).unwrap();
-        let resolved = commands.get(&tool.name);
-        assert_eq!(tool.action_for(resolved, &desktop), tool.action(resolved));
-        tool.action_for(resolved, &browser)
-    };
-    let program = crate::platform::program_text(&test_os::echo_program());
-    let folder = crate::platform::path_text(&root.join("docs"));
-    let file = format!("--file={folder}/notes.md");
-    assert_eq!(
-        preview("inspect.print"),
-        format!(
-            "Command: {program:?}\nArguments: [\"two words\", \"\", {file:?}]\nWorking directory: {folder:?}"
-        )
-    );
-    assert_eq!(
-        preview("inspect.notes"),
-        "opens docs/notes.md in its default app"
-    );
-    assert_eq!(
-        preview("inspect.graph"),
-        "Open the current Artifact Graph in Verify"
-    );
-    assert_eq!(preview("markdown.view"), "Open work with markdown.view");
-    assert!(request(&state, &review.id).await.unwrap().claim.is_none());
 }

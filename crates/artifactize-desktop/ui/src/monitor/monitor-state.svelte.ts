@@ -22,8 +22,13 @@ export type RunViewName = "graph" | "code";
 
 export type Opened ={ source: Source; node: string; tab: string | null; request?: string };
 
-/** One text for a value the backend sends: branches and sources compare by it. */
-export const keyOf = (value: BranchKey | Source): string => JSON.stringify(value);
+type KeysOf<T> = T extends unknown ? keyof T : never;
+/** Every field of a branch and a source, in the one order `keyOf` writes them. */
+const FIELDS = Object.keys({ kind: 0, run: 0, branch: 0, common: 0, path: 0 } satisfies Record<KeysOf<BranchKey | Source>, 0>);
+
+/** One text for a branch or a source: they compare by it, whichever order the transport (the
+ * desktop's or the browser's) or the view that made one wrote its fields in. */
+export const keyOf = (value: BranchKey | Source): string => JSON.stringify(value, FIELDS);
 
 /** A timeline entry's name among its branch's: a Run's ID. */
 export const chipKey = (chip: Chip): string => chip.id;
