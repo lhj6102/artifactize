@@ -4,7 +4,6 @@ use std::{ffi::OsString, io, time::Duration};
 
 use artifactize_foundation::platform::private::PrivateTempDir;
 use tokio::{
-    io::AsyncReadExt,
     process::{ChildStdin, ChildStdout},
     task::JoinHandle,
 };
@@ -17,8 +16,6 @@ use crate::{
 
 /// Keep the end of the CLI's stderr for an error; it rarely writes more.
 const STDERR_LIMIT: usize = 16 * 1024;
-/// Read stderr a page at a time; it is small and only its end is kept.
-const STDERR_READ: usize = 4096;
 
 pub(crate) struct Running {
     child: platform::Child,
@@ -62,21 +59,8 @@ impl Running {
         })?;
         let stdout = child.stdout().take().expect("stdout is piped");
         let stdin = child.stdin().take().expect("stdin is piped");
-        let mut stderr = child.stderr().take().expect("stderr is piped");
-        let stderr = tokio::spawn(async move {
-            let mut kept = Vec::new();
-            let mut buffer = [0; STDERR_READ];
-            while let Ok(count) = stderr.read(&mut buffer).await {
-                if count == 0 {
-                    break;
-                }
-                kept.extend_from_slice(&buffer[..count]);
-                if kept.len() > STDERR_LIMIT {
-                    kept.drain(..kept.len() - STDERR_LIMIT);
-                }
-            }
-            kept
-        });
+        let stderr = child.stderr().take().expect("stderr is piped");
+        let stderr = tokio::spawn(platform::output_end(stderr, STDERR_LIMIT));
         Ok((
             stdout,
             stdin,

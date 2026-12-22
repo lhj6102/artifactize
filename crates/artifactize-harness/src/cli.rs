@@ -38,12 +38,12 @@ pub(crate) struct Cli {
     pub environment: fn(Environment) -> Environment,
 }
 
-/// An agent CLI's text cleaned for a terminal and clipped.
+/// An agent CLI's text, trimmed and clipped.
 pub(crate) fn shown(text: &str) -> String {
-    let cleaned = crate::platform::output_text(text.trim().as_bytes());
-    match cleaned.char_indices().nth(SHOWN_CHARS) {
-        Some((end, _)) => format!("{}…", &cleaned[..end]),
-        None => cleaned.into_owned(),
+    let text = text.trim();
+    match text.char_indices().nth(SHOWN_CHARS) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text.to_owned(),
     }
 }
 

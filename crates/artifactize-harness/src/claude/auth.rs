@@ -11,14 +11,14 @@ use std::{io, time::Duration};
 
 use serde::Deserialize;
 use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncWriteExt, BufReader},
     sync::oneshot,
     time::Instant,
 };
 
 use super::command::CLI;
 pub use crate::cli::CommandHost as Host;
-use crate::platform::{self, ProcessOutcome};
+use crate::platform::{self, ProcessOutcome, ProgramLineError, ProgramLines};
 
 /// Give a person ten minutes to sign in, which on claude.ai may include a code sent by
 /// email, without leaving Claude Code waiting indefinitely.
@@ -26,9 +26,6 @@ const LOGIN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// Keep this much of what Claude Code writes, for the error it fails with; it writes a few
 /// lines.
 const KEPT_BYTES: usize = 16 * 1024;
-
-/// Read Claude Code's stderr a page at a time: it writes a few lines.
-const READ_CHUNK: usize = 4096;
 
 const MISSING: &str =
     "Claude Code (`claude`) is not on PATH; install it to use the claude backend.";
@@ -134,25 +131,6 @@ fn url_in(line: &str) -> Option<url::Url> {
     line[start..].split_whitespace().next()?.parse().ok()
 }
 
-/// Read `reader` to its end, keeping its last [`KEPT_BYTES`].
-async fn tail(reader: Option<impl AsyncRead + Unpin>) -> Vec<u8> {
-    let Some(mut reader) = reader else {
-        return Vec::new();
-    };
-    let mut kept = Vec::new();
-    let mut buffer = [0; READ_CHUNK];
-    while let Ok(count) = reader.read(&mut buffer).await {
-        if count == 0 {
-            break;
-        }
-        kept.extend_from_slice(&buffer[..count]);
-        if kept.len() > KEPT_BYTES {
-            kept.drain(..kept.len() - KEPT_BYTES);
-        }
-    }
-    kept
-}
-
 /// The sign-in behind `login claude-agent` for any interface: run `claude auth login`, give
 /// `show` the URL it prints once it has opened the browser, and write a code arriving on
 /// `pasted` to its input. It ends when Claude Code exits, signed in or with its error, or
@@ -180,33 +158,28 @@ pub async fn login_with(
     };
     let mut input = child.stdin().take().expect("stdin is piped");
     let stdout = child.stdout().take().expect("stdout is piped");
-    let stderr = child.stderr().take();
+    let stderr = child.stderr().take().expect("stderr is piped");
     let signing_in = async {
-        let mut reader = BufReader::new(stdout);
-        let mut bytes = Vec::new();
-        let mut said = Vec::new();
+        let mut lines = ProgramLines::new(BufReader::new(stdout), KEPT_BYTES);
+        let mut said = String::new();
         let mut show = Some(show);
         // The URL comes first; what follows is kept for the error Claude Code may end with.
-        while reader
-            .read_until(b'\n', &mut bytes)
-            .await
-            .map_err(|error| format!("Cannot read Claude Code's sign-in output: {error}."))?
-            > 0
-        {
-            let line = crate::platform::output_line(&bytes);
-            let text = crate::platform::output_text(line);
-            if let Some(url) = url_in(&text)
+        while let Some(line) = lines.next_line().await.map_err(|error| match error {
+            ProgramLineError::Read(error) => {
+                format!("Cannot read Claude Code's sign-in output: {error}.")
+            }
+            ProgramLineError::TooLong => "Claude Code wrote an oversized sign-in line.".into(),
+        })? {
+            if let Some(url) = url_in(&line)
                 && let Some(show) = show.take()
             {
                 show(&Prompt { url });
             } else {
-                said.extend_from_slice(line);
-                said.push(b'\n');
+                said.push_str(&line);
                 if said.len() > KEPT_BYTES {
-                    said.drain(..said.len() - KEPT_BYTES);
+                    said.drain(..said.ceil_char_boundary(said.len() - KEPT_BYTES));
                 }
             }
-            bytes.clear();
         }
         Ok(said)
     };
@@ -230,7 +203,7 @@ pub async fn login_with(
     let (said, errors, exited) = tokio::select! {
         biased;
         ended = async {
-            tokio::try_join!(signing_in, async { Ok(tail(stderr).await) }, async {
+            tokio::try_join!(signing_in, async { Ok(platform::output_end(stderr, KEPT_BYTES).await) }, async {
                 child.wait_leader().await.map_err(|error| format!("Cannot wait for Claude Code: {error}."))
             })
         } => ended?,
@@ -246,7 +219,7 @@ pub async fn login_with(
     if exited.success() {
         Ok(())
     } else {
-        Err(CLI.said("could not sign in", &said, &errors, &exited))
+        Err(CLI.said("could not sign in", said.as_bytes(), &errors, &exited))
     }
 }
 
