@@ -12,6 +12,7 @@ fn node(text: &str, light: monitor::Light) -> monitor::GraphNode {
         light,
         tally: None,
         parts: Vec::new(),
+        hidden: Vec::new(),
     }
 }
 
@@ -149,6 +150,7 @@ fn current_neighbours_keep_would_run_and_checking_ahead_of_blocked_and_waiting()
         reason: String::new(),
         evals: Vec::new(),
         parts: Vec::new(),
+        hidden: Vec::new(),
     };
     let waiting: Vec<_> = (0..NEAR).map(|at| format!("waiting-{at:02}")).collect();
     let users: Vec<_> = waiting

@@ -302,9 +302,20 @@ fn installed_html_plugin_supplies_its_toolset_and_removed_plugin_does_not() {
     assert_eq!(project.cli(&["config", "check"]).status.code(), Some(2));
     let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/plugins/html");
     let added = project.json(&["plugin", "add", example.to_str().unwrap(), "--json"], 0);
+    // `origin` depends on the checkout these tests run from.
     assert_eq!(
-        added,
-        serde_json::json!({"namespace":"html","title":"HTML Viewer","viewer":true,"builtin":false})
+        [
+            &added["namespace"],
+            &added["title"],
+            &added["viewer"],
+            &added["builtin"]
+        ],
+        [
+            &serde_json::json!("html"),
+            &serde_json::json!("HTML Viewer"),
+            &serde_json::json!(true),
+            &serde_json::json!(false)
+        ]
     );
     assert!(project.cli(&["config", "check"]).status.success());
     let plugins = project.json(&["plugin", "list", "--json"], 0);

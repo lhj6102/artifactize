@@ -29,7 +29,7 @@ pub(super) fn graph(view: &artifactize_core::query::GraphView<'_>) -> io::Result
             let artifact = view.artifacts[id];
             writeln!(
                 out,
-                "    Artifact {id}{}{}{} ({})",
+                "    Artifact {id}{}{}{}{} ({})",
                 tags(&artifact.tags),
                 if artifact.kind() == artifactize_core::config::ArtifactKind::File {
                     " [file]"
@@ -42,6 +42,13 @@ pub(super) fn graph(view: &artifactize_core::query::GraphView<'_>) -> io::Result
                     " [basis]"
                 } else {
                     ""
+                },
+                match &artifact.member {
+                    Some(member) if member.input.is_some() =>
+                        format!(" [input of {}]", member.call),
+                    Some(member) if member.output => format!(" [output of {}]", member.call),
+                    Some(member) => format!(" [inside {}]", member.call),
+                    None => String::new(),
                 },
                 if artifact
                     .path
@@ -72,6 +79,7 @@ pub(super) fn graph(view: &artifactize_core::query::GraphView<'_>) -> io::Result
         use artifactize_core::scope::RelationKind;
         let detail = match &edge.relation.kind {
             RelationKind::Part => "part".into(),
+            RelationKind::Link => "content".into(),
             RelationKind::Instruction { eval_id, name } => {
                 format!("instruction eval={eval_id} name={name}")
             }

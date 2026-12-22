@@ -49,6 +49,8 @@ Use `parts = [combat, physics]` to make those Artifacts part of a whole. For exa
 - **Reuse**: each Artifact's own `artifactsum` excludes the files of its declared `parts` (folder, file, and aspect parts alike), while a whole's eval reuse keys include all of its parts' fingerprints; see [Fingerprints and Reuse](reuse.md#the-reuse-key).
 - **Tool visibility**: built-in file tools on a whole pass over folder `parts` unless the eval also names the part; see [Built-in tools](../guides/tools.md#builtin-tools) for how dynamic and fixed-path tools scope folder, file, and aspect parts.
 
+A [graph call](../guides/shared-graphs.md#call-a-graph) such as `artf hero = character!(…)` binds a whole whose parts are the Artifacts it makes.
+
 ## Basis Artifacts, definitions, and tags
 
 - **`basis = true`**: marks an Artifact that owns no evals and is accepted as-is (such as an external requirement list or lockfile). Its fingerprint still participates in the reuse keys of evals that name it.

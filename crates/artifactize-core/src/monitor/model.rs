@@ -447,6 +447,8 @@ pub fn run_node(run: &RunView) -> Node {
         upstream: Vec::new(),
         held: false,
         parts: Vec::new(),
+        hidden: Vec::new(),
+        link: None,
         children: Vec::new(),
     }
 }
@@ -591,6 +593,7 @@ fn relation_kind(relation: &crate::store::definitions::Relation) -> String {
     let kind = match &relation.kind {
         RelationKind::Unknown { .. } => serde_json::to_string(relation).unwrap_or_default(),
         RelationKind::Part => "part".into(),
+        RelationKind::Link => "content".into(),
         RelationKind::Child { path } => format!(
             "child {}",
             path.value().map_or("", crate::config::ChildPrefix::as_str)

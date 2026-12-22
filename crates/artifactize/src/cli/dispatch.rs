@@ -199,6 +199,9 @@ async fn execute_general(command: Option<Command>, context: Context) -> Result<u
             command: ConfigCommand::Symbols,
         }) => config::symbols(context),
         Some(Command::Config {
+            command: ConfigCommand::Tips { artifact },
+        }) => config::tips(context, artifact),
+        Some(Command::Config {
             command: ConfigCommand::Check,
         }) => config::check(context),
         Some(Command::Run {

@@ -39,6 +39,9 @@ export function topologyKey(graph: Shape, minimized: readonly string[]): string 
     for (const part of node.parts) {
       [a, b] = hashString(a, b, `p:${part}`);
     }
+    for (const part of node.hidden) {
+      [a, b] = hashString(a, b, `h:${part}`);
+    }
   }
   for (const edge of graph.edges) {
     [a, b] = hashString(a, b, `e:${edge.source}>${edge.target}`);

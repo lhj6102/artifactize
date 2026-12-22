@@ -53,6 +53,8 @@ pub(super) fn read_subset(
         crate::platform::canonicalize(repo).map_err(|error| ConfigError::new(repo, error))?;
     let sources = files
         .iter()
+        // The catalog reads every plugin's files.
+        .filter(|path| !super::plugins::installed(path))
         .map(|path| {
             if !path.starts_with(DEFINITION_DIR)
                 || !path
@@ -162,9 +164,7 @@ fn program_with(
             origin: lang::Origin::Project,
         });
     }
-    for plugin in catalog.values() {
-        files.extend(plugin.source_files());
-    }
+    files.extend(super::plugins::source_files(catalog));
     lang::read_selected(files, environment, names).map_err(|(sources, error)| {
         let mut located = sources.error(error);
         located.path = root.join(&located.path);
@@ -361,9 +361,10 @@ fn artifact(
         }
         (kind, _) => kind,
     };
-    let definitions = target
-        .local()
-        .is_some_and(|local| local.starts_with(DEFINITION_DIR));
+    // What a plugin ships is content like any other, though it lies under `.artifactize/`.
+    let definitions = target.local().is_some_and(|local| {
+        local.starts_with(DEFINITION_DIR) && !super::plugins::installed(local)
+    });
     let fingerprint_span = lowered.fingerprint.1.unwrap_or(lowered.binding);
     let fingerprint = match &lowered.fingerprint.0 {
         LoweredFingerprint::Disabled => None,
@@ -499,6 +500,16 @@ fn artifact(
         }),
         basis: lowered.basis,
         fingerprint,
+        tips: lowered
+            .tips
+            .iter()
+            .map(|tip| (tip.name.clone(), PathBuf::from(&tip.path)))
+            .collect(),
+        member: lowered.member.clone(),
+        link: lowered
+            .link
+            .as_ref()
+            .map(|(source, _)| source.parse().expect("a declared Artifact name")),
     })
 }
 
@@ -644,9 +655,7 @@ fn shown_path(artifact: &Artifact, sub: &str) -> String {
 
 pub(super) fn inspect_targets(config: &mut RepoConfig) {
     for artifact in config.artifacts.values_mut() {
-        artifact.target_error = crate::scope::validate_file_target(&config.root, artifact)
-            .err()
-            .map(|error| error.to_string());
+        artifact.target_error = crate::scope::target_error(&config.root, artifact);
     }
 }
 

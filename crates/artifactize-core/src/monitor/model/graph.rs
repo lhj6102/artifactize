@@ -90,9 +90,11 @@ pub struct GraphNode {
     pub tally: Option<Tally>,
     /// The Artifacts of the graph it is made of directly, by name.
     pub parts: Vec<ArtifactName>,
+    /// Those of `parts` that a graph's call hides: neither its inputs nor its outputs.
+    pub hidden: Vec<ArtifactName>,
 }
 
-/// `to`'s evals depend on `from`.
+/// `to`'s evals depend on `from`, or `to` takes its content from it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GraphEdge {
     pub from: ArtifactName,
@@ -115,11 +117,9 @@ impl Graph {
     pub fn same_shape(&self, other: &Self) -> bool {
         self.nodes.len() == other.nodes.len()
             && self.edges.len() == other.edges.len()
-            && self
-                .nodes
-                .iter()
-                .zip(&other.nodes)
-                .all(|(one, other)| one.id == other.id && one.parts == other.parts)
+            && self.nodes.iter().zip(&other.nodes).all(|(one, other)| {
+                one.id == other.id && one.parts == other.parts && one.hidden == other.hidden
+            })
             && self
                 .edges
                 .iter()
@@ -174,6 +174,7 @@ pub fn graph(tree: &[Node]) -> Graph {
             .children
             .iter()
             .flat_map(|eval| eval.upstream.iter().map(|dependency| &dependency.artifact))
+            .chain(&node.link)
             .collect();
         for from in upstream {
             let Some(&own) = lights.get(from).filter(|_| from != name) else {
@@ -190,17 +191,22 @@ pub fn graph(tree: &[Node]) -> Graph {
     Graph {
         nodes: artifacts
             .into_iter()
-            .map(|(name, node, _)| GraphNode {
-                id: node.id.clone(),
-                light: lights[&name],
-                tally: node.tally,
-                parts: node
-                    .parts
-                    .iter()
-                    .filter(|part| lights.contains_key(*part))
-                    .cloned()
-                    .collect(),
-                name,
+            .map(|(name, node, _)| {
+                let present = |parts: &[ArtifactName]| {
+                    parts
+                        .iter()
+                        .filter(|part| lights.contains_key(*part))
+                        .cloned()
+                        .collect()
+                };
+                GraphNode {
+                    id: node.id.clone(),
+                    light: lights[&name],
+                    tally: node.tally,
+                    parts: present(&node.parts),
+                    hidden: present(&node.hidden),
+                    name,
+                }
             })
             .collect(),
         edges,

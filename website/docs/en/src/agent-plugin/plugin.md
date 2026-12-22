@@ -35,6 +35,7 @@ The examples use the Claude Code plugin. In Codex, select `$artifactize:hey-arti
 ```text
 /artifactize:hey-arti Explain Artifactize and tell me how we could apply it to this project
 /artifactize:hey-arti Help me move our existing tests and reviews into Artifactize
+/artifactize:hey-arti Use the graph at https://github.com/OWNER/REPO for my next character
 ```
 
 How Arti works with you:
@@ -44,7 +45,7 @@ How Arti works with you:
 3. **Applies and validates.** Once you agree, Arti writes the definitions, checks them with `config check` (MCP: `config_check`), uses `status` to preview which evals verification would run or reuse, and submits a Run with `verify`.
 4. **Respects human authority.** Arti marks an Artifact `basis = true` only when your team agrees nobody reviews it, never claims or submits a Human sign-off, and hands waiting sign-offs over to you as described in [Working toward YELLOW](#working-toward-yellow).
 
-Arti also helps **adopt Artifactize gradually** in a large repo (starting with the single area that hurts most), **audit an existing setup** (`config check` and `config graph`), and **diagnose why checks re-ran** using `status`.
+Arti also helps **adopt Artifactize gradually** in a large repo (starting with the single area that hurts most), **audit an existing setup** (`config check` and `config graph`), and **diagnose why checks re-ran** using `status`. Give Arti a link to a [shared evaluation graph](../guides/shared-graphs.md) and it installs the package, asks for the graph's inputs and writes the call; it also helps you turn a piece you made well into a graph others can use.
 
 ## Verify and Review in your browser {#browser}
 

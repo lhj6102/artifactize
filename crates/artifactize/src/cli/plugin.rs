@@ -22,9 +22,13 @@ pub(super) fn execute(context: Context, command: PluginCommand) -> Result<u8, St
     let repo = context.repo.unwrap_or_else(|| PathBuf::from("."));
     let describe = |info: &plugins::PluginInfo| {
         let source = if info.builtin { "built-in" } else { "project" };
+        let origin = info
+            .origin
+            .as_ref()
+            .map_or(String::new(), |origin| format!("\t{origin}"));
         writeln!(
             io::stdout().lock(),
-            "{}\t{}\t{source}",
+            "{}\t{}\t{source}{origin}",
             info.name,
             info.title
         )

@@ -169,8 +169,8 @@ function backend(launch: LaunchView, snapshot: () => BrowseView, steps: { view: 
             update: {
               kind: "shape",
               nodes: [
-                { id: "a:app", name: "app", light: "reused", tally: { passed: 1, of: 1 }, note: "reused", parts: [] },
-                { id: "a:graph", name: "graph", light: "run", tally: { passed: 0, of: 1 }, note: "would run (1 eval)", parts: [] },
+                { id: "a:app", name: "app", light: "reused", tally: { passed: 1, of: 1 }, note: "reused", parts: [], hidden: [] },
+                { id: "a:graph", name: "graph", light: "run", tally: { passed: 0, of: 1 }, note: "would run (1 eval)", parts: [], hidden: [] },
               ],
               edges: [{ source: "a:app", target: "a:graph", light: "reused" }],
             },

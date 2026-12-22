@@ -1,0 +1,63 @@
+// A translated Markdown document, its criteria and how to make it.
+
+artf rules : files = { path = "rules/", basis = true }
+artf checks = { path = "checks/", basis = true }
+
+// One document in one language. `reviewer` is the profile that reads both texts.
+artf! document(reviewer) = {
+  outputs = [translation, glossary]
+
+  input source : files = {
+    path = "source.md"
+    description = "The finished Markdown document to translate, in its original language."
+  }
+
+  // One line per term, `original = translation`, agreed on before the text is written.
+  artf glossary : files = {
+    path = "glossary.txt"
+    tip translating = "tips/translating/"
+
+    eval complete : runtime(
+      command = "python3",
+      args = ["@{path checks/check.py}", "glossary", "@{path source}", "@{path self}"],
+      timeout_ms = 10000,
+    ) = {
+      title = "Every term is in the source and has one translation"
+    }
+  }
+
+  artf translation : files = {
+    path = "translation.md"
+    tip translating = "tips/translating/"
+
+    eval same-structure : runtime(
+      command = "python3",
+      args = ["@{path checks/check.py}", "structure", "@{path source}", "@{path self}"],
+      timeout_ms = 10000,
+    ) = {
+      title = "The headings, code and links match the source"
+    }
+
+    eval uses-glossary : runtime(
+      command = "python3",
+      args = ["@{path checks/check.py}", "terms", "@{path source}", "@{path glossary}", "@{path self}"],
+      timeout_ms = 10000,
+    ) = {
+      title = "The translation uses the glossary's words"
+    }
+
+    eval faithful : reviewer = {
+      title = "The translation says what the source says"
+      red_at = "P1"
+      instruction = """
+        Read @{artf source} and @{artf self} side by side, by the rules in @{artf rules}.
+        Report every sentence whose meaning was changed, added or dropped, quoting both.
+      """
+    }
+
+    eval reads-well : human = {
+      title = "The translation reads naturally"
+      instruction = "Read @{artf self} as someone who has never seen the original. Approve it, or point at the sentences that read like a translation."
+    }
+  }
+}

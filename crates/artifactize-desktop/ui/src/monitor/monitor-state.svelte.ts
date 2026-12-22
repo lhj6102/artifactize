@@ -1,6 +1,6 @@
 // What Verify holds of its own: where focus is, the Pane's selected entry, what the Main area
 // shows, the open Detail with its tab and width, whether the notice shows in full, and the
-// wholes minimized on each branch's graphs. One owner, kept in the AppState; the snapshot it
+// wholes turned on each branch's graphs. One owner, kept in the AppState; the snapshot it
 // shows is the Browse.
 import { SvelteMap, SvelteSet } from "svelte/reactivity";
 import type { BranchKey, Chip, Source } from "../ipc/client";
@@ -52,9 +52,10 @@ export class MonitorState extends GraphWorkspace {
   noticeOpen = $state(false);
   /** What the launch asked for was opened: only the first snapshot opens it. */
   started = $state(false);
-  /** The wholes minimized on each branch's graphs, its Runs' and its Current, by the branch's
-   * key: their tree ids, kept while the app runs. */
-  readonly minimized = new SvelteMap<string, readonly string[]>();
+  /** The wholes the person turned on each branch's graphs, its Runs' and its Current, by the
+   * branch's key: a graph's call is minimized at first and expanded once turned, any other whole
+   * the other way round (parts.ts). Their tree ids, kept while the app runs. */
+  readonly turned = new SvelteMap<string, readonly string[]>();
   /** The view each Run was left in, by its ID, while the app runs; Graph until Code is chosen. */
   readonly views = new SvelteMap<string, RunViewName>();
 
@@ -63,18 +64,18 @@ export class MonitorState extends GraphWorkspace {
     return this.views.get(run) ?? "graph";
   }
 
-  /** The wholes minimized on `branch`'s graphs. */
-  minimizedOn(branch: BranchKey): readonly string[] {
-    return this.minimized.get(keyOf(branch)) ?? NONE;
+  /** The wholes turned on `branch`'s graphs. */
+  turnedOn(branch: BranchKey): readonly string[] {
+    return this.turned.get(keyOf(branch)) ?? NONE;
   }
 
-  /** Minimize the whole `id` on `branch`'s graphs, or expand it. */
-  minimize(branch: BranchKey, id: string, minimized: boolean) {
+  /** Turn the whole `id` on `branch`'s graphs, or leave it as it is at first. */
+  turn(branch: BranchKey, id: string, turned: boolean) {
     // A new list, never changed: a graph laid out for the one before keeps it.
-    const others = this.minimizedOn(branch).filter((each) => each !== id);
-    this.minimized.set(keyOf(branch), minimized ? [...others, id] : others);
+    const others = this.turnedOn(branch).filter((each) => each !== id);
+    this.turned.set(keyOf(branch), turned ? [...others, id] : others);
   }
 }
 
-/** No whole minimized. */
+/** No whole turned. */
 const NONE: readonly string[] = [];

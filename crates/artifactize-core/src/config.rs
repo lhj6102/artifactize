@@ -26,6 +26,7 @@ pub mod rename;
 mod schemas;
 mod site;
 mod stored;
+pub mod tips;
 mod tools;
 pub(crate) mod validation;
 mod workspace;
@@ -40,10 +41,10 @@ pub use eval::{
     Audience, EvalDeclaration, EvalPayload, InstructionSlot, LocalEvalId, Priority, Slot,
 };
 pub use identities::{
-    ChildPrefix, EndpointId, ExecutionPinName, HubEpoch, LogicalPath, ModelId, PluginName,
-    ProfileName, ReferenceName, ToolFqn, ToolName,
+    ChildPrefix, EndpointId, ExecutionPinName, HubEpoch, LogicalPath, ModelId, PluginId,
+    PluginName, ProfileName, ReferenceName, ToolFqn, ToolName,
 };
-pub use lang::Symbol;
+pub use lang::{Member, Symbol};
 pub use mutex::MutexTag;
 pub use profile::{Profile, ProfileKind, Reasoning};
 pub use site::{DeclarationScope, ScopeReadError, Site, SiteIndex, read_sites};

@@ -61,7 +61,7 @@ artf cli = rust-crate!(
 |---|---|
 | `artf NAME : TOOLSETS = { … }` | eval을 담은 Artifact. `: TOOLSETS`는 선택입니다. |
 | `artf NAME = macro!(…)` | `artf!` 매크로로 만드는 Artifact. |
-| `artf! macro(params) : TOOLSETS = { … }` | Artifact를 만드는 매크로. |
+| `artf! macro(params) : TOOLSETS = { … }` | Artifact 하나, 또는 Artifact 여러 개로 된 [그래프](#graphs)를 만드는 매크로. |
 | `tool NAME = { … }` | toolset. 이름이 곧 namespace입니다. |
 | `profile NAME : agent = …` | `.artfprofiles` 파일에 쓰는 Agent profile([Agent profile](#project-settings)). |
 
@@ -89,6 +89,7 @@ artf app : files & html = {
 | `basis` | 선택. 불리언입니다. `true`는 이 Artifact 자신의 리뷰만 면제하고, eval이 있으면 쓸 수 없습니다. |
 | `tags` | 선택. 비어 있지 않은 표시용 문자열 목록으로, `status`와 `config graph`에 나옵니다. |
 | `fingerprint` | 선택:<br>• **폴더**: 생략하면 기본 `artifactsum`입니다. `{ files? = [...], ignore? = [...] }`(`files` 기본값 `["."]`, `ignore` 기본값 `[]`), `script(command = "...", args = [...], files? = [...], timeout_ms? = N)`, `false`를 쓸 수 있습니다.<br>• **Aspect**: 생략하면 `select`에 대한 기본 `artifactsum`입니다. `{ files = [...], ignore? = [...] }`(`files`는 필수이고 `select` 안에 있어야 함), `script(…)`, `false`를 쓸 수 있습니다.<br>• **파일**: 생략하거나 `{ files = ["<대상 파일 이름>"] }`(`ignore` 없음), `script(…)`, `false`를 씁니다.<br>• **Live**: 생략(스냅샷 없음), `script(…)`, `false`를 씁니다.<br>• **정의**(`.artifactize/` 안의 폴더나 파일): 생략하면 의미 기반 정의 fingerprint를 씁니다.<br>[Fingerprint와 재사용](../concepts/reuse.md#fingerprints-artifactsum-script-false)을 보세요. |
+| `tip NAME = "PATH"` | 선택. Artifact를 만들기 전에 읽을 텍스트 파일이나 `SKILL.md`가 있는 폴더입니다([팁](../guides/shared-graphs.md#tips)). fingerprint, 재사용 키, 리뷰에는 들어가지 않습니다. |
 | `eval ID …` | 이 Artifact의 eval로, 쓴 순서를 지킵니다([eval 필드](#eval-fields-evalsid)). `...block`은 매크로 매개변수 같은 `eval` 선언 블록을 펼쳐 넣습니다. |
 
 ## eval 필드 {#eval-fields-evalsid}
@@ -163,7 +164,21 @@ profile translator : agent = { backend = "codex", model = "gpt-6-luna" }
 
 매크로는 무엇을 검사할지 바꾸는 값만 받습니다. 경로, 패키지, 한도, 추가 eval이 그런 값입니다. title, instruction, 도구 설명은 매크로 안에 그대로 적고 매개변수로 채우지 않습니다. 그래야 매크로를 어디서 부르든 같은 글로 읽힙니다.
 
-매크로는 정적으로 펼쳐지고, 직접이든 다른 매크로를 거쳐서든 자기 자신을 부를 수 없습니다. `artifactize config expand ARTIFACT`는 바인딩이 만드는 선언을 모든 매개변수를 채워 보여 주고, `artifactize config symbols`는 모든 전역 이름과 매크로 시그니처를 나열합니다.
+매크로는 정적으로 펼쳐지고, 직접이든 다른 매크로를 거쳐서든 자기 자신을 부를 수 없습니다. `artifactize config expand ARTIFACT`는 바인딩이 만드는 선언을 모든 매개변수를 채워 보여 주고, `artifactize config symbols`는 모든 전역 이름과 매크로 시그니처를 나열합니다. 설치한 플러그인의 매크로는 `studio.character!(…)`처럼 namespace를 붙여 부릅니다.
+
+### 그래프 {#graphs}
+
+본문에서 Artifact를 선언하는 매크로는 그 Artifact들로 이루어진 그래프를 만듭니다([평가 그래프 공유하기](../guides/shared-graphs.md)). 이때 `artf NAME = macro!(…)`는 그 Artifact들을 `parts`로 둔 전체를 `NAME`에 바인딩합니다. 그래프는 프로젝트의 바인딩에서만 부를 수 있고, 그래프 안에서 다른 그래프를 부를 수는 없습니다.
+
+| 매크로 본문 | 규칙 |
+|---|---|
+| `input NAME : TOOLSETS = { … }` | 호출하는 쪽에서 준비하는 Artifact. `path`와, 무엇을 넣어야 하는지 적은 `description`(**필수**), 그 밖의 Artifact 필드를 씁니다. eval이 없으면 `basis`가 됩니다. |
+| `artf NAME : TOOLSETS = { … }` | 그래프가 만드는 Artifact. 필드는 일반 Artifact와 같습니다. `path`를 생략하면 `NAME/` 폴더입니다. |
+| `outputs = [NAME, …]` | 선택. 호출 자체 외에 그래프 밖의 선언에서 가리킬 수 있는 Artifact 목록입니다. |
+
+- **이름**: 매개변수, 입력, Artifact의 이름은 서로 겹칠 수 없고 `path`는 쓸 수 없습니다. 본문 안에서는 안쪽 이름이 이번 호출의 Artifact를 가리키고, 밖에서는 `호출 이름-안쪽 이름`으로 씁니다.
+- **인자**: 호출할 때는 매크로 매개변수와 호출 폴더 `path`(기본값 `호출 이름/`)를 넘길 수 있습니다. 입력이나 Artifact의 이름으로는 경로를 넘깁니다. 이 경로는 프로젝트 루트 기준이고, 파일인지 폴더인지는 그래프의 선언과 같아야 합니다. 입력에는 다른 Artifact의 이름도 넘길 수 있고, 그러면 입력이 그 Artifact의 내용을 읽습니다.
+- **경로**: 본문에 쓴 경로는 호출 폴더를 기준으로 합니다.
 
 ## 결과 {#owner-result-schemas}
 
@@ -176,7 +191,7 @@ profile translator : agent = { backend = "codex", model = "gpt-6-luna" }
 ## 정의 마이그레이션과 이름 바꾸기 {#upgrading-an-in-tree-project}
 
 - **`artifactize config migrate [--repo PATH]`**: 예전 정의를 `.artf` 언어로 바꿉니다. 트리 안의 `index.artf`, 사이드카 `.artf`, 루트 `.artf` 파일, TOML로 쓴 `.artifactize/<name>.artf` 파일, `.artifactize/settings.toml`의 profile이 대상이고, profile은 `profiles.artfprofiles`로 옮깁니다. 내용이 같은 도구 테이블은 어떤 Artifact와도 이름이 겹치지 않는 공유 toolset 하나가 되고, `type = "…"`은 조합한 toolset이 됩니다. `{name}` 참조는 slot이 됩니다. runtime eval의 참조는 `@{path …}` 인자나 `deps`가 되고, instruction은 `//` 주석이 됩니다. 주석은 그대로 옮깁니다. `pass_schema`/`fail_schema`는 안내와 함께 빠집니다. 이제 사람은 `GREEN`으로, 또는 issue를 적어 `RED`로 답하기 때문입니다. 저장된 결과는 이어지지 않으므로 모든 eval이 새 재사용 키로 한 번 더 실행됩니다.
-- **`artifactize config rename OLD NEW`**: 프로젝트를 검사한 뒤, 코드에서 그 Artifact를 가리키는 모든 곳의 이름을 바꿉니다. 바인딩, `parts` 목록, slot, `deps`가 모두 대상입니다. 그 Artifact 하나만 바인딩하고 이름도 같은 파일은 파일 이름도 함께 바뀝니다.
+- **`artifactize config rename OLD NEW`**: 프로젝트를 검사한 뒤, 코드에서 그 Artifact를 가리키는 모든 곳의 이름을 바꿉니다. 바인딩, `parts` 목록, slot, `deps`가 모두 대상입니다. 그 Artifact 하나만 바인딩하고 이름도 같은 파일은 파일 이름도 함께 바뀝니다. 그래프를 호출한 이름을 바꾸면 그 호출로 생긴 Artifact의 이름도 모두 바뀝니다. 그중 하나만 따로 바꿀 수는 없습니다.
 
 ## 운영체제 규칙 {#operating-systems}
 

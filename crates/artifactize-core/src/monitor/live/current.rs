@@ -157,6 +157,8 @@ pub struct CurrentArtifact {
     pub evals: Vec<CurrentEval>,
     /// The Artifacts it is made of directly, in name order.
     pub parts: Vec<ArtifactName>,
+    /// Those of `parts` that a graph's call hides: neither its inputs nor its outputs.
+    pub hidden: Vec<ArtifactName>,
 }
 
 /// `to`'s evals use `from`, lit by `from`'s plan; a part is no edge but drawn in its whole.
@@ -265,11 +267,11 @@ impl Current {
     pub fn same_shape(&self, other: &Self) -> bool {
         self.artifacts
             .iter()
-            .map(|artifact| (&artifact.name, &artifact.parts))
+            .map(|artifact| (&artifact.name, &artifact.parts, &artifact.hidden))
             .eq(other
                 .artifacts
                 .iter()
-                .map(|artifact| (&artifact.name, &artifact.parts)))
+                .map(|artifact| (&artifact.name, &artifact.parts, &artifact.hidden)))
             && self
                 .edges
                 .iter()
@@ -457,6 +459,17 @@ fn declared(config: &RepoConfig) -> Current {
             reason: UNCHECKED.into(),
             evals: evals.remove(&artifact.name).unwrap_or_default(),
             parts: artifact.parts.iter().cloned().collect(),
+            hidden: artifact
+                .parts
+                .iter()
+                .filter(|part| {
+                    config.artifacts[*part]
+                        .member
+                        .as_ref()
+                        .is_some_and(|part| part.call == artifact.name.as_str() && part.hidden())
+                })
+                .cloned()
+                .collect(),
         })
         .collect();
     let edges = config

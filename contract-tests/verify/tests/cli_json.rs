@@ -244,6 +244,9 @@ fn config_and_diagnostic_reports(project: &Project, reports: &mut Reports) {
             .iter()
             .any(|symbol| symbol["name"] == "reviewer")
     );
+    let tips = reports.json(project, &["config", "tips", "runtime-check"]);
+    assert_eq!(tips[0]["artifact"], "runtime-check");
+    assert_eq!(tips[0]["tips"], json!([]));
     let renamed = reports.json(
         project,
         &["config", "rename", "runtime-check", "machine-check"],

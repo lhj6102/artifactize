@@ -2077,8 +2077,8 @@ fn the_run_graph_lights_artifacts_and_edges_and_follows_a_submission() {
     assert_eq!(
         before["nodes"],
         json!([
-            {"id": "a:release", "name": "release", "light": "active", "tally": {"passed": 0, "of": 1}, "note": null, "parts": []},
-            {"id": "a:ship", "name": "ship", "light": "waiting", "tally": {"passed": 0, "of": 1}, "note": null, "parts": []},
+            {"id": "a:release", "name": "release", "light": "active", "tally": {"passed": 0, "of": 1}, "note": null, "parts": [], "hidden": []},
+            {"id": "a:ship", "name": "ship", "light": "waiting", "tally": {"passed": 0, "of": 1}, "note": null, "parts": [], "hidden": []},
         ])
     );
     assert_eq!(
@@ -2696,9 +2696,9 @@ fn a_current_scans_the_worktree_as_it_is_now_with_what_verify_would_do() {
     assert_eq!(
         graph["nodes"],
         json!([
-            {"id": "a:app", "name": "app", "light": "reused", "tally": null, "note": "reused", "parts": ["a:lib"]},
-            {"id": "a:graph", "name": "graph", "light": "run", "tally": {"passed": 0, "of": 1}, "note": "would run (1 eval)", "parts": []},
-            {"id": "a:lib", "name": "lib", "light": "reused", "tally": null, "note": "reused", "parts": []},
+            {"id": "a:app", "name": "app", "light": "reused", "tally": null, "note": "reused", "parts": ["a:lib"], "hidden": []},
+            {"id": "a:graph", "name": "graph", "light": "run", "tally": {"passed": 0, "of": 1}, "note": "would run (1 eval)", "parts": [], "hidden": []},
+            {"id": "a:lib", "name": "lib", "light": "reused", "tally": null, "note": "reused", "parts": [], "hidden": []},
         ])
     );
     assert_eq!(

@@ -20,11 +20,13 @@
 // the copies drawn directly in it, a whole among them as large as its box, and the edges
 // between them, an edge between parts of different copies standing for the copies that hold
 // them. The graph around is then laid out with each box as one Artifact of its size. A
-// minimized whole is one Artifact of a node's size, its edges those of the Artifacts it hides.
+// minimized whole is one Artifact of a node's size, its edges those of the Artifacts it hides; a
+// call's box holds its inputs and outputs, with an edge where one reaches another through what
+// the box hides.
 // A graph without parts is laid out as one, as before.
 import type { Shape } from "../ipc/client";
 import { NODE, type Point } from "./graph";
-import { BOX, around, copies, drawings, type Copy } from "./parts";
+import { BOX, around, copies, drawings, through, type Copy } from "./parts";
 
 export { NODE };
 /** The most Artifacts ELK lays out, in about half a second for a real graph this size. A larger
@@ -102,6 +104,10 @@ async function nest(graph: Shape, drawn: Copy[], flat: (level: Level) => Promise
         edges.set(level, pairs);
       }
     }
+  }
+  for (const { source, target } of through(graph, drawn)) {
+    const level = byKey.get(source)!.parent;
+    edges.set(level, (edges.get(level) ?? new Set<string>()).add(`${source}\n${target}`));
   }
   // Each box's parts by their place in it, its top-left corner at (0, 0); and its size.
   const inside = new Map<string, Map<string, Point>>();

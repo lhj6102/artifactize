@@ -28,6 +28,16 @@ the actual `verify_url` in the conversation and link each waiting request to its
 or CLI `verify … --json` and `run show RUN_ID --json`. Read the Run again for fresh links
 if needed; never invent one.
 
+## Before you make or change an Artifact
+
+Read its tips first: `config_tips` with `{"artifact": "hero-rig"}` (CLI: `artifactize config
+tips hero-rig --json`). They are the author's advice on making that Artifact well, often a
+whole skill, and nothing in a Run tells you about them. `text` is the advice, `file` where it
+lies, with the files it mentions beside it, and `names` what a tip of a shared graph calls
+each Artifact here (`mesh` is `hero-mesh`) and where that one belongs. Without an argument,
+the command lists the Artifacts that have tips. Tips are not criteria: when one and an
+eval disagree, the eval decides.
+
 ## Observe a Run without waiting on a person
 
 **CLI:** Start `artifactize verify SELECTOR` without `--wait` or `--watch`. It prints the

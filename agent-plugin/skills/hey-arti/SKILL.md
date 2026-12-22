@@ -108,6 +108,48 @@ for `config_check`, `config graph` for `config_graph` and `status` for `status`.
 declare only it, and leave the rest undeclared rather than covering it with one broad
 review. Add the next area once the first one's verdicts are trusted.
 
+**Someone else worked out how to make it: using a shared graph.** The developer has a link to
+an evaluation graph (a character from its sheet, a translation of a document) and wants the
+same quality for their own piece. It is like calling a function: they bring the input, the
+graph brings the Artifacts, evals and tips
+([Shared Evaluation Graphs](https://artifactize.dev/docs/guides/shared-graphs.html)).
+
+1. Clone the repository outside the project and read the package: what its commands run, what
+   it asks for and what it makes. Tell the developer what it will run on their computer, and
+   install it with `plugin_add` once they agree.
+2. Read its inputs with `config_symbols`. For each one, look in the project for something that
+   fits its `description`; if there is nothing, or several, ask. Ask too who should
+   review: the graph takes the Agent profile as a parameter, and the choice costs their money.
+3. Agree on the name of the call and where the files go, then write it:
+   `artf hero = studio.character!(…)`. Give an input another Artifact's name when that
+   Artifact, such as another graph's output, already is the content.
+4. Run `config_check`; an input that is still missing says what it needs. Show what `verify`
+   of the call would review and where a person will be asked.
+5. Hand over to whoever builds. If that is you, because the developer asked you to make it,
+   follow the `focus-then-sweep` skill: read each Artifact's tips with `config_tips`, make it,
+   and verify the call until it is `GREEN` or only sign-offs remain.
+
+**Sharing what the developer worked out.** They made one piece well and want others, or
+themselves next time, to reach the same quality.
+
+1. Ask which Artifact would be different the next time. That is the **input**; write its
+   `description` as a request to a stranger. What the next person takes away is the
+   **outputs**; everything between stays inside.
+2. Read every eval and rule for what was true only of this piece (its colours, its name, its
+   file count) and move that into the input. Often the input deserves an eval of its own: is
+   the sheet complete enough to work from?
+3. Go through the Human evals together. Where the developer decided by taste, keep the person.
+   Where they applied expertise, ask what they looked at, and write it as an Agent eval or as a
+   comparison with reference pieces the package ships.
+4. Ask what they knew while making it that no eval says. Those are the **tips**; attach an
+   existing skill to the Artifact it is about as it is, `tip rigging = "skills/rigging/"`.
+5. Write the graph as an `artf!` macro, the profile among its parameters. For their own project
+   that is enough. To publish it, put it in a plugin folder with the rules, checkers and
+   references its evals read as `basis` Artifacts, and any viewer it needs under `plugins/`.
+6. Recommend proving it before publishing: install the package in an empty project, call it on
+   the original piece and verify it to `GREEN`. An eval that fails there still knows
+   something about the first piece.
+
 **Auditing an existing setup**: run `config_check` and `config_graph`, then check the
 setup against section 4: reviews over the whole repository, consumers missing a
 reference, an eval that reads a part without naming it,
@@ -245,7 +287,8 @@ loops.
   rule documents), declare an `artf!` macro with its evals inside and bind each Artifact
   with a call; `config expand NAME` shows what a call makes. A macro takes only what
   changes what is checked (a path, a package, a limit); titles and instructions are written
-  out. Declare how Agent evals run once, in a `.artfprofiles` file (`profile reviewer :
+  out. When what repeats is a whole set of Artifacts made from one input, let the macro
+  declare them all: one call then makes the set. Declare how Agent evals run once, in a `.artfprofiles` file (`profile reviewer :
   agent = { … }`), and name the profile in evals; `match REVIEW_TIER { default => { … },
   heavy => { … } }` lets an environment variable choose a profile's setting for a Run.
 - **Live observations.** Use a URI target for external state you need to observe, not
@@ -292,6 +335,7 @@ Point the user at the example that matches their situation:
 | An Agent review with composed toolsets of built-in and declared tools returning prioritized issues, and a person's sign-off | [examples/agent-tools](https://github.com/lhj6102/artifactize/tree/main/examples/agent-tools) |
 | A read-only availability check on a URI target that runs every verify | [examples/live](https://github.com/lhj6102/artifactize/tree/main/examples/live) |
 | Many files reviewed one by one, made by one macro, with a shared checker | [examples/posts](https://github.com/lhj6102/artifactize/tree/main/examples/posts) |
+| A whole graph made from one input, shipped as a plugin with its rules, checker and a tip | [examples/plugins/translate](https://github.com/lhj6102/artifactize/tree/main/examples/plugins/translate) |
 | A consumer checked against what it uses (a web page against the style tokens it uses) and independent parts that reuse | [website/demo/shop](https://github.com/lhj6102/artifactize/tree/main/website/demo/shop) |
 | An asset with a person's sign-off, embedded by a page that references it | [website/demo/brand](https://github.com/lhj6102/artifactize/tree/main/website/demo/brand) |
 | Rule documents with a person's sign-off, read by the evals of the code they govern; an app whose eval runs its E2E suite | [artifactize's own repository](https://github.com/lhj6102/artifactize) (`project-rules/`, `crates/artifactize-desktop/`) |

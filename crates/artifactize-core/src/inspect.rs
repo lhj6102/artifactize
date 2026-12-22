@@ -23,11 +23,7 @@ pub fn config_check(repo: &Path) -> Result<ConfigCheck, String> {
         notes: config
             .artifacts
             .values()
-            .filter_map(|artifact| {
-                crate::scope::validate_file_target(&config.root, artifact)
-                    .err()
-                    .map(|error| error.to_string())
-            })
+            .filter_map(|artifact| crate::scope::target_error(&config.root, artifact))
             .collect(),
         ok: true,
         artifacts: config.artifacts.len(),

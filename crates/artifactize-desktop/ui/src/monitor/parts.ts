@@ -9,6 +9,11 @@
 // it hides, so their edges meet it, those between the same two copies joined into one, lit by
 // the library's precedence of lights.
 //
+// A graph's call is a whole that names the parts it hides (the backend's `hidden`), those that
+// are neither its inputs nor its outputs. It is minimized until it is expanded, and minimized it
+// is still a box, around its inputs and outputs alone: an output that an input reaches through
+// what the box hides has an edge from it, and no edge joins the box to a part of its own.
+//
 // The layout places only the copies that are no boxes; a box is where its parts are, with room
 // around them and above them for its name.
 import type { GraphNode, Light, Shape } from "../ipc/client";
@@ -22,8 +27,9 @@ export type Rect = { x: number; y: number; width: number; height: number };
 
 /** One drawing of an Artifact: its key, its node, the key of the box it is drawn in, if any,
  * and the keys of its parts' copies inside it, if it is a whole drawn as a box. A minimized
- * whole draws none of its parts: `hides` names every Artifact inside it, as deep as its parts
- * go; `count` is how many parts a whole has, drawn or not. */
+ * whole draws none of its parts, or a call's inputs and outputs: `hides` names every other
+ * Artifact inside it, as deep as its parts go; `count` is how many parts a whole has, drawn or
+ * not. */
 export type Copy = { key: string; node: GraphNode; parent: string | null; parts: string[]; minimized: boolean; count: number; hides: string[] };
 
 /** Every copy of `graph`, each whole before its parts and the parts in the whole's order, the
@@ -38,9 +44,9 @@ export function copies(graph: Shape, minimized: readonly string[] = []): Copy[] 
   /** The parts of `node` the graph has that close no cycle. */
   const inside = (node: GraphNode) => node.parts.flatMap((id) => (byId.has(id) && !around.has(id) ? [byId.get(id)!] : []));
   /** Every Artifact inside `node`, as deep as its parts go, added to `found`. */
-  const hidden = (node: GraphNode, found: Set<string>) => {
+  const hidden = (node: GraphNode, found: Set<string>, parts = inside(node)) => {
     around.add(node.id);
-    for (const part of inside(node)) {
+    for (const part of parts) {
       found.add(part.id);
       hidden(part, found);
     }
@@ -59,22 +65,37 @@ export function copies(graph: Shape, minimized: readonly string[] = []): Copy[] 
     };
     parent?.parts.push(copy.key);
     drawn.push(copy);
+    const shown = own.filter((part) => !copy.minimized || (node.hidden.length > 0 && !node.hidden.includes(part.id)));
     if (copy.minimized) {
       const found = new Set<string>();
-      hidden(node, found);
+      hidden(node, found, own.filter((part) => !shown.includes(part)));
       copy.hides = [...found];
-      return;
     }
     around.add(node.id);
-    for (const part of own) draw(part, copy);
+    for (const part of shown) draw(part, copy);
     around.delete(node.id);
   };
   for (const node of graph.nodes) if (!parts.has(node.id)) draw(node, null);
   return drawn;
 }
 
-/** How many parts a minimized whole says it has. */
-export const partsCount = (count: number): string => (count === 1 ? "1 part" : `${count} parts`);
+/** How many parts a minimized whole says it has, or how many more a call's box has than it
+ * draws; nothing for a whole that is not minimized. */
+export function partsCount({ minimized, count, parts }: Pick<Copy, "minimized" | "count" | "parts">): string {
+  if (!minimized) return "";
+  const left = count - parts.length;
+  return `${left}${parts.length > 0 ? " more" : ""} part${left === 1 ? "" : "s"}`;
+}
+
+/** The wholes of `graph` that are minimized, by tree id: its calls at first and no other, and
+ * the other way round for those the person `turned`. */
+export function minimizedOf(graph: Shape, turned: readonly string[]): string[] {
+  const other = new Set(turned);
+  return graph.nodes.filter((node) => node.parts.length > 0 && other.has(node.id) !== isCall(node)).map((node) => node.id);
+}
+
+/** Whether `node` is a graph's call that hides some of its parts. */
+export const isCall = (node: GraphNode): boolean => node.hidden.length > 0;
 
 /** The wholes of `graph` that `minimized` names, in the graph's order: those its copies draw
  * as nodes. */
@@ -141,15 +162,56 @@ export type CopyEdge = { source: string; target: string; edge: Shape["edges"][nu
 export function copyEdges(graph: Shape, drawn: Copy[], order: readonly Light[]): CopyEdge[] {
   const keys = drawings(drawn);
   const joined = new Map<string, CopyEdge>();
+  const join = (found: CopyEdge) => {
+    const pair = `${found.source}>${found.target}`;
+    const known = joined.get(pair);
+    if (!known || order.indexOf(found.edge.light) < order.indexOf(known.edge.light)) joined.set(pair, found);
+  };
+  const minimized = new Set(drawn.filter((copy) => copy.minimized).map((copy) => copy.key));
+  const holds = (box: string, key: string) => minimized.has(box) && key.startsWith(`${box}/`);
   for (const edge of graph.edges) {
     for (const source of keys.get(edge.source) ?? []) {
       for (const target of keys.get(edge.target) ?? []) {
-        if (source === target) continue;
-        const pair = `${source}>${target}`;
-        const known = joined.get(pair);
-        if (!known || order.indexOf(edge.light) < order.indexOf(known.edge.light)) joined.set(pair, { source, target, edge });
+        if (source !== target && !holds(source, target) && !holds(target, source)) join({ source, target, edge });
       }
     }
   }
+  for (const found of through(graph, drawn)) join(found);
   return [...joined.values()];
+}
+
+/** For every call drawn with its inputs and outputs alone, an edge between two of them where one
+ * reaches the other through what the call hides, lit as the last edge on the way: the one that
+ * holds the output. */
+export function through(graph: Shape, drawn: Copy[]): CopyEdge[] {
+  const calls = drawn.filter((copy) => copy.minimized && copy.parts.length > 0);
+  if (calls.length === 0) return [];
+  const leaving = new Map<string, Shape["edges"]>();
+  for (const edge of graph.edges) {
+    const known = leaving.get(edge.source);
+    if (known) known.push(edge);
+    else leaving.set(edge.source, [edge]);
+  }
+  const byKey = new Map(drawn.map((copy) => [copy.key, copy]));
+  return calls.flatMap((call) => {
+    const hides = new Set(call.hides);
+    const shown = new Map(call.parts.map((key) => [byKey.get(key)!.node.id, key]));
+    return [...shown].flatMap(([from, source]) => {
+      const found: CopyEdge[] = [];
+      const passed = new Set<string>();
+      const pending = [from];
+      for (let at = pending.pop(); at !== undefined; at = pending.pop()) {
+        for (const edge of leaving.get(at) ?? []) {
+          const target = shown.get(edge.target);
+          if (hides.has(edge.target) && !passed.has(edge.target)) {
+            passed.add(edge.target);
+            pending.push(edge.target);
+          } else if (at !== from && target !== undefined && target !== source) {
+            found.push({ source, target, edge });
+          }
+        }
+      }
+      return found;
+    });
+  });
 }

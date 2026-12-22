@@ -35,6 +35,7 @@ Artifactize Chat에서는 [Chat용 MCP 플러그인을 설정하세요](../guide
 ```text
 /artifactize:hey-arti Artifactize를 설명하고 이 프로젝트에 어떻게 적용할 수 있을지 알려 줘
 /artifactize:hey-arti 기존 테스트와 리뷰 절차를 Artifactize로 옮기는 것을 도와줘
+/artifactize:hey-arti https://github.com/OWNER/REPO 에 있는 그래프로 다음 캐릭터를 만들고 싶어
 ```
 
 Arti와 함께 작업하는 순서:
@@ -44,7 +45,7 @@ Arti와 함께 작업하는 순서:
 3. **선언 작성 및 검증**: 동의한 내용을 바탕으로 선언을 작성하고 `config check`(MCP에서는 `config_check`)로 문법을 확인합니다. 이어서 `status`로 실행할 eval과 재사용할 결과를 확인한 뒤 `verify`로 Run을 제출합니다.
 4. **사람의 권한 존중**: Arti는 팀이 리뷰하지 않기로 합의한 입력에만 `basis = true`를 씁니다. 사람 대신 Human 승인 요청을 맡거나 판정을 제출하지는 않습니다. 대기 중인 승인 요청은 [자동 검증을 마치고 승인 요청 넘기기(`YELLOW`)](#working-toward-yellow)에 따라 사람에게 넘깁니다.
 
-그 밖에도 큰 저장소에 **단계적으로 도입**하거나, 기존 선언을 **점검(`config check`, `config graph`)**하거나, `status`로 **eval이 왜 다시 실행됐는지 알아볼 때** Arti에게 요청할 수 있습니다.
+그 밖에도 큰 저장소에 **단계적으로 도입**하거나, 기존 선언을 **점검(`config check`, `config graph`)**하거나, `status`로 **eval이 왜 다시 실행됐는지 알아볼 때** Arti에게 요청할 수 있습니다. [공유된 평가 그래프](../guides/shared-graphs.md)의 링크를 주면 Arti가 패키지를 설치하고, 필요한 입력을 물어본 뒤 호출하는 코드를 작성합니다. 잘 만든 작업을 다른 사람도 쓸 수 있는 그래프로 정리할 때도 도와줍니다.
 
 ## 브라우저에서 Verify와 Review 사용하기 {#browser}
 

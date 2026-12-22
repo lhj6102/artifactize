@@ -63,6 +63,14 @@ pub struct Artifact {
     pub binding: Option<Binding>,
     pub basis: Option<bool>,
     pub fingerprint: Option<Fingerprint>,
+    /// What to read before making it: files, or folders with a SKILL.md, by name. They are
+    /// advice for its builder: no evaluator sees them, no fingerprint covers them and no Run
+    /// saves them.
+    pub tips: BTreeMap<String, PathBuf>,
+    /// The graph call that made it; none for a declaration of its own.
+    pub member: Option<crate::config::Member>,
+    /// The Artifact this input takes its content from.
+    pub link: Option<ArtifactName>,
 }
 
 impl serde::Serialize for Artifact {
@@ -94,6 +102,12 @@ impl serde::Serialize for Artifact {
         }
         map.serialize_entry("basis", &self.basis)?;
         map.serialize_entry("fingerprint", &self.fingerprint)?;
+        if let Some(member) = &self.member {
+            map.serialize_entry("member", member)?;
+        }
+        if let Some(source) = &self.link {
+            map.serialize_entry("link", source)?;
+        }
         map.end()
     }
 }

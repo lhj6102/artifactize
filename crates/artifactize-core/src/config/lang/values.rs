@@ -103,7 +103,7 @@ impl<'a> Expander<'a> {
                                 SlotKind::Artf => {
                                     let (target, target_span) = word(0);
                                     pieces.push(Piece::Slot(SlotRef::Artf {
-                                        target: self.slot_target(&target, target_span)?,
+                                        target: self.slot_target(&target, target_span, &env)?,
                                         span,
                                     }));
                                 }
@@ -129,7 +129,7 @@ impl<'a> Expander<'a> {
                                     let name_span =
                                         Span::new(target_span.file, start..start + target.len());
                                     pieces.push(Piece::Slot(SlotRef::Path {
-                                        target: self.slot_target(target, name_span)?,
+                                        target: self.slot_target(target, name_span, &env)?,
                                         path: path.to_owned(),
                                         span,
                                     }));
@@ -197,14 +197,17 @@ impl<'a> Expander<'a> {
         }
     }
 
-    fn slot_target(&self, word: &str, span: Span) -> Result<SlotTarget, LangError> {
+    fn slot_target(&self, word: &str, span: Span, env: &Env<'a>) -> Result<SlotTarget, LangError> {
         if word == "self" {
             return Ok(SlotTarget::SelfRef);
         }
         crate::config::validation::artifact_name(word, "An Artifact name")
             .map_err(|message| self.error(span, message))?;
-        self.names.borrow_mut().insert((span, word.to_owned()));
-        Ok(SlotTarget::Named(word.to_owned(), span))
+        // A name nothing declares is reported where the slot's Artifact is looked up.
+        let name = self
+            .lookup(word, span, env)?
+            .unwrap_or_else(|| word.to_owned());
+        Ok(SlotTarget::Named(name, span))
     }
 
     /// A span inside a string literal: the slot's own range in the literal's file.
@@ -291,27 +294,19 @@ impl<'a> Expander<'a> {
         self.list(expr, env, what)?
             .into_iter()
             .map(|(item, env)| {
-                let (item, _) = self.chase(item, env)?;
+                let (item, env) = self.chase(item, env)?;
                 match item {
                     Expr::Ident(name) if !name.text.contains('.') => {
                         // A partial expansion may not include the targets of evals its caller
                         // will discard. Validate names here, and resolve retained parts and evals
                         // against the loaded declarations before returning a config.
-                        crate::config::artifact_name(&name.text, "An Artifact name").map_err(|message| self.error(name.span, message))?;
-                        if !self.scoped && !self.globals.artf.concrete.contains_key(name.text.as_str()) {
-                            let mut error = self.error(name.span, format!("Unknown Artifact `{}`.", name.text));
-                            if self.globals.artf.macros.contains_key(name.text.as_str()) {
-                                error = error.note(
-                                    self.globals.artf.macros[name.text.as_str()].item.name.span,
-                                    format!("`{}` is an `artf!` macro; bind an Artifact with `artf NAME = {}!(…)`", name.text, name.text),
-                                );
-                            }
-                            return Err(error);
-                        }
-                        self.names.borrow_mut().insert((name.span, name.text.clone()));
-                        Ok((name.text.clone(), name.span))
+                        crate::config::artifact_name(&name.text, "An Artifact name")
+                            .map_err(|message| self.error(name.span, message))?;
+                        Ok((self.resolve(&name.text, name.span, &env)?, name.span))
                     }
-                    other => Err(self.error(other.span(), format!("{what} lists Artifacts by name."))),
+                    other => {
+                        Err(self.error(other.span(), format!("{what} lists Artifacts by name.")))
+                    }
                 }
             })
             .collect()

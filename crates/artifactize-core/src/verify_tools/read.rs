@@ -49,6 +49,9 @@ pub(super) async fn inspect(
             &config::expand::expand(repo, args.artifact.as_ref()).map_err(Error::Config)?,
         )?,
         Read::Symbols => to_string(&config::expand::symbols(repo).map_err(Error::Config)?)?,
+        Read::Tips(args) => {
+            to_string(&config::tips::read(repo, args.artifact.as_ref()).map_err(Error::Config)?)?
+        }
         Read::Runs(args) => to_string(
             &runs::links::list(
                 context.state(),

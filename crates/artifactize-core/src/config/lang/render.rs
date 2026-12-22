@@ -14,6 +14,9 @@ pub(crate) fn artifact(artifact: &LoweredArtifact) -> String {
         write!(out, " : {}", artifact.toolsets.join(" & ")).expect("write to String");
     }
     out.push_str(" = {\n");
+    if let Some((source, _)) = &artifact.link {
+        writeln!(out, "{INDENT}// The content of {source}.").expect("write to String");
+    }
     field(&mut out, 1, "path", &quote(&artifact.path.0));
     if let Some(basis) = artifact.basis {
         field(&mut out, 1, "basis", &basis.to_string());
@@ -38,6 +41,9 @@ pub(crate) fn artifact(artifact: &LoweredArtifact) -> String {
     }
     if !artifact.tags.is_empty() {
         field(&mut out, 1, "tags", &strings(&artifact.tags));
+    }
+    for tip in &artifact.tips {
+        writeln!(out, "{INDENT}tip {} = {}", tip.name, quote(&tip.path)).expect("write to String");
     }
     for eval in &artifact.evals {
         out.push('\n');

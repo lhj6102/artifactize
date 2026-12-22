@@ -61,7 +61,7 @@ artf cli = rust-crate!(
 |---|---|
 | `artf NAME : TOOLSETS = { … }` | An Artifact with its evals; `: TOOLSETS` is optional. |
 | `artf NAME = macro!(…)` | An Artifact made by an `artf!` macro. |
-| `artf! macro(params) : TOOLSETS = { … }` | A macro that makes Artifacts. |
+| `artf! macro(params) : TOOLSETS = { … }` | A macro that makes one Artifact, or a [graph](#graphs) of them. |
 | `tool NAME = { … }` | A toolset; its name is its namespace. |
 | `profile NAME : agent = …` | An Agent profile, in a `.artfprofiles` file ([Agent profiles](#project-settings)). |
 
@@ -89,6 +89,7 @@ artf app : files & html = {
 | `basis` | Optional boolean (`true` waives only this Artifact's own reviews; prohibited when it has evals). |
 | `tags` | Optional list of nonblank display strings (shown in `status` and `config graph`). |
 | `fingerprint` | Optional:<br>• **Folder**: omit for default `artifactsum`, `{ files? = [...], ignore? = [...] }` (`files` defaults to `["."]` and `ignore` to `[]`), `script(command = "...", args = [...], files? = [...], timeout_ms? = N)`, or `false`.<br>• **Aspect**: omit for default `artifactsum` over `select`, `{ files = [...], ignore? = [...] }` (`files` required and within `select`), `script(…)`, or `false`.<br>• **File**: omit or `{ files = ["<target-filename>"] }` (no `ignore`), `script(…)`, or `false`.<br>• **Live**: omit (no snapshot), `script(…)`, or `false`.<br>• **Definitions** (a folder or file target under `.artifactize/`): omit for the semantic definitions fingerprint.<br>See [Fingerprints and Reuse](../concepts/reuse.md#fingerprints-artifactsum-script-false). |
+| `tip NAME = "PATH"` | Optional: a text file, or a folder with a `SKILL.md`, to read before making the Artifact ([Tips](../guides/shared-graphs.md#tips)). Not part of any fingerprint, reuse key or review. |
 | `eval ID …` | Its evals, in the order written ([Eval fields](#eval-fields-evalsid)). `...block` spreads a block of `eval` declarations, such as a macro parameter's. |
 
 ## Eval fields {#eval-fields-evalsid}
@@ -163,7 +164,21 @@ profile translator : agent = { backend = "codex", model = "gpt-6-luna" }
 
 A macro takes only what changes what is checked: a path, a package, a limit, extra evals. Titles, instructions and tool descriptions are written out in the macro, never filled from a parameter, so each reads the same wherever the macro is called.
 
-Macros expand statically and never call themselves, directly or through another macro. `artifactize config expand ARTIFACT` prints the declaration a binding makes, every parameter filled in, and `artifactize config symbols` lists every global name and macro signature.
+Macros expand statically and never call themselves, directly or through another macro. `artifactize config expand ARTIFACT` prints the declaration a binding makes, every parameter filled in, and `artifactize config symbols` lists every global name and macro signature. Call an installed plugin's macro with its namespace: `studio.character!(…)`.
+
+### Graphs {#graphs}
+
+A macro whose body declares Artifacts makes a graph of them ([Shared Evaluation Graphs](../guides/shared-graphs.md)). `artf NAME = macro!(…)` then binds `NAME` to a whole with those Artifacts as its `parts`. Only the project's own bindings call a graph; a graph can't call another.
+
+| In the macro's body | Rules |
+|---|---|
+| `input NAME : TOOLSETS = { … }` | An Artifact the caller provides. Takes `path`, a **required** `description` of what belongs there, and the other Artifact fields. Without evals it is a `basis`. |
+| `artf NAME : TOOLSETS = { … }` | An Artifact the graph makes, with the usual fields. Without `path` it is the folder `NAME/`. |
+| `outputs = [NAME, …]` | Optional: the Artifacts that declarations outside the graph may name, besides the call itself. |
+
+- **Names**: parameters, inputs and Artifacts share one set of names, without `path`. Inside the body, an inner name means the call's Artifact; outside, it is `CALL-NAME`.
+- **Arguments**: a call passes the macro's parameters; `path`, the call's folder (default `CALL/`); and, by name, a path for any input or Artifact, from the project root and of the kind the graph declares. An input also takes an Artifact's name and then reads that Artifact's content.
+- **Paths** in the body are relative to the call's folder.
 
 ## Results {#owner-result-schemas}
 
@@ -176,7 +191,7 @@ Every eval's result has one shape: `{ verdict, kind, issues }`, with `kind` one 
 ## Migrating and renaming definitions {#upgrading-an-in-tree-project}
 
 - **`artifactize config migrate [--repo PATH]`**: converts older definitions into the `.artf` language: in-tree `index.artf`, sidecar `.artf` and root `.artf` files, TOML `.artifactize/<name>.artf` files, and `.artifactize/settings.toml` profiles, which go to `profiles.artfprofiles`. Identical tool tables become one shared toolset, named apart from every Artifact, `type = "…"` becomes the composed toolset, `{name}` references become slots (a runtime eval's become `@{path …}` arguments or `deps`, and its instruction a `//` comment), comments are kept, and `pass_schema`/`fail_schema` are dropped with a note: a person now answers `GREEN`, or `RED` with issues. Saved results do not carry over; every eval runs once more under the new reuse keys.
-- **`artifactize config rename OLD NEW`**: validates the project and renames the Artifact wherever the code names it: its binding, `parts` lists, slots and `deps`. A file named after the one Artifact it binds is renamed with it.
+- **`artifactize config rename OLD NEW`**: validates the project and renames the Artifact wherever the code names it: its binding, `parts` lists, slots and `deps`. A file named after the one Artifact it binds is renamed with it. Renaming a graph's call renames its Artifacts too; one of them alone keeps the name its graph gives it.
 
 ## Operating system rules {#operating-systems}
 

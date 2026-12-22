@@ -96,10 +96,10 @@ function setup(tab: string | null = null, drawn: { wholes: string[]; copies: num
       // The backend cut two more Artifacts that use `app`.
       return { moreUses: 0, moreUsedBy: 2, ...drawn, shape: {
         nodes: [
-          { id: "a:core", name: "core", light: "green", tally: null, note: null, parts: [] },
-          { id: "a:app", name: "app", light: "red", tally: null, note: null, parts: [] },
-          { id: "a:docs", name: "docs", light: "green", tally: null, note: null, parts: [] },
-          { id: "a:far", name: "far", light: "green", tally: null, note: null, parts: [] },
+          { id: "a:core", name: "core", light: "green", tally: null, note: null, parts: [], hidden: [] },
+          { id: "a:app", name: "app", light: "red", tally: null, note: null, parts: [], hidden: [] },
+          { id: "a:docs", name: "docs", light: "green", tally: null, note: null, parts: [], hidden: [] },
+          { id: "a:far", name: "far", light: "green", tally: null, note: null, parts: [], hidden: [] },
         ],
         edges: [
           { source: "a:core", target: "a:app", light: "green" },
@@ -351,7 +351,7 @@ it("shows an Artifact without evals or neighbours with no chips, no Evals and no
     if (command === "neighbours") {
       // An otherwise isolated Artifact starts drawn twice, then only once.
       return { moreUses: 0, moreUsedBy: 0, wholes: [], copies, shape: {
-        nodes: [{ id: "a:lone", name: "lone", light: "green", tally: null, note: null, parts: [] }], edges: [],
+        nodes: [{ id: "a:lone", name: "lone", light: "green", tally: null, note: null, parts: [], hidden: [] }], edges: [],
       } };
     }
     return command === "detail" ? view("a:lone", "Artifact lone") : null;

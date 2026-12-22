@@ -170,12 +170,14 @@
     const keep = kept === null ? null : new Set(kept === "" ? [] : kept.split(",").flatMap((number) => holding(laid.ids[Number(number)])));
     return drawn
       .filter((copy) => rects.has(copy.key) && (keep === null || keep.has(copy.key)))
-      .map(({ key, node, parent, parts, minimized: folded, count }) => {
+      .map((copy) => {
+        const { key, node, parent, parts, minimized: folded } = copy;
+        const count = partsCount(copy);
         const [at, around] = [rects.get(key)!, parent === null ? null : rects.get(parent)!];
-        const box = parts.length > 0 && !folded;
+        const box = parts.length > 0;
         return {
           id: key,
-          type: folded ? "minimized" : box ? "whole" : "artifact",
+          type: box ? "whole" : folded ? "minimized" : "artifact",
           // A part's place is from its whole's corner.
           position: around ? { x: at.x - around.x, y: at.y - around.y } : { x: at.x, y: at.y },
           parentId: parent ?? undefined,
@@ -195,12 +197,13 @@
             outward: ported.outward.has(key),
             artifact: node.id,
             count,
+            minimized: folded,
             onminimize: () => void minimize(key, !folded),
             onpan: (event: PointerEvent) => pan(event),
           },
           draggable: false,
           connectable: false,
-          ariaLabel: `${node.name}: ${node.note ?? (current ? currentWords(node.light) : `${WORDS[node.light]}${tallyWords(node.tally)}`)}${folded ? `, minimized, ${partsCount(count)}` : ""}`,
+          ariaLabel: `${node.name}: ${node.note ?? (current ? currentWords(node.light) : `${WORDS[node.light]}${tallyWords(node.tally)}`)}${folded ? `, minimized, ${count}` : ""}`,
           domAttributes: { "data-light": node.light, "data-artifact": node.id },
         };
       });
@@ -325,8 +328,8 @@
     void flow.setViewport({ x: visible / 2 - point.x * zoom, y: v.area.height / 2 - point.y * zoom, zoom }, { duration: 0 });
   }
 
-  /** The minimized wholes by key, with how many parts each holds. */
-  const hidden = $derived(new Map(drawn.filter((copy) => copy.minimized).map((copy) => [copy.key, copy.count])));
+  /** The minimized wholes drawn as nodes by key, with what each says of its parts. */
+  const hidden = $derived(new Map(drawn.filter((copy) => copy.minimized && copy.parts.length === 0).map((copy) => [copy.key, partsCount(copy)])));
   /** The graph the large graph's picture paints: its edges between copies. */
   const picturing = $derived({ nodes: graph.nodes, edges: lines });
   /** The large graph's picture, painted around the view and moved as the camera pans. */

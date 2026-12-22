@@ -258,12 +258,25 @@ impl<'a> Index<'a> {
                     matches!(profile.known, crate::config::StoredProfile::Human { .. })
                 }),
         };
+        let links = saved
+            .definitions()
+            .into_iter()
+            .flat_map(|graph| graph.relations())
+            .filter(|relation| {
+                matches!(relation.kind, crate::store::definitions::RelationKind::Link)
+            })
+            .map(|relation| (&relation.target, &relation.source))
+            .collect();
         let schedule =
             crate::graph::schedule::Schedule::new(targets.iter().map(|(&eval, &target)| {
                 crate::graph::schedule::Input {
                     id: eval,
                     target,
-                    deps: inputs[eval].clone(),
+                    deps: crate::graph::schedule::linked(
+                        target,
+                        inputs[eval].iter().copied(),
+                        &links,
+                    ),
                     human: human(eval),
                 }
             }));

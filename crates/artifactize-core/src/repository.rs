@@ -53,6 +53,51 @@ pub fn has_remote(path: &Path) -> bool {
     git(path, &["remote"]).is_some_and(|output| !output.trim_ascii().is_empty())
 }
 
+/// Where a folder of a Git checkout was cloned from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Upstream {
+    pub url: String,
+    /// The commit checked out; none while the folder differs from it.
+    pub commit: Option<String>,
+    /// The folder inside the repository; empty for its root.
+    pub path: String,
+}
+
+/// The `origin` remote of the checkout holding `folder`; none without one, or when it is a
+/// path of this machine.
+pub(crate) fn upstream(folder: &Path) -> Option<Upstream> {
+    let line = |args: &[&str]| {
+        let bytes = git(folder, args)?;
+        let line = crate::platform::fingerprint_line_ending(&bytes).0;
+        Some(crate::platform::output_text(line).into_owned())
+    };
+    let url = public_url(&line(&["remote", "get-url", "origin"])?)?;
+    let clean = git(folder, &["status", "--porcelain", "--ignored", "--", "."])
+        .is_some_and(|changes| changes.is_empty());
+    Some(Upstream {
+        url,
+        commit: clean.then(|| line(&["rev-parse", "HEAD"])).flatten(),
+        path: line(&["rev-parse", "--show-prefix"])?
+            .trim_end_matches('/')
+            .to_owned(),
+    })
+}
+
+/// A remote's address without the credentials it may carry; none for a local path.
+fn public_url(remote: &str) -> Option<String> {
+    let Some((scheme, rest)) = remote.split_once("://") else {
+        // `git@github.com:owner/repo`, which holds no password, not `C:\repo` or `../repo`.
+        let (host, _) = remote.split_once(':')?;
+        return (host.contains('@') && !host.contains('/')).then(|| remote.to_owned());
+    };
+    if scheme == "file" {
+        return None;
+    }
+    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let host = authority.rsplit('@').next().expect("a split yields a part");
+    Some(format!("{scheme}://{host}/{path}"))
+}
+
 /// Missing paths and non-Git workspaces have no inferred Git identity.
 pub fn identify(path: &Path) -> Identity {
     let common_dir = git_path(path, "--git-common-dir");

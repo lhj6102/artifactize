@@ -243,7 +243,7 @@ pub struct HumanViewerTool {
     pub description: String,
     /// The plugin whose viewer it opens; its page stays in the plugin, never in a saved
     /// declaration.
-    pub plugin: super::PluginName,
+    pub plugin: super::PluginId,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

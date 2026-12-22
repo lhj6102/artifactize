@@ -65,7 +65,7 @@ pub struct Line {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Declares {
     /// An `artf` binding: its node's light and tally; a macro call's line also lists the evals
-    /// the call expands to, which are written in the macro.
+    /// the call expands to, which are written in the macro, a graph's of every Artifact in it.
     Artifact {
         name: ArtifactName,
         light: Option<Light>,
@@ -168,6 +168,9 @@ pub fn code(
     // Where the code binds them, so a macro's evals list its calls in the order written.
     let mut artifacts: Vec<_> = program.artifacts.iter().collect();
     artifacts.sort_by_cached_key(|artifact| at(artifact.binding));
+    // A graph's call is one line: it lists the evals of every Artifact the call made.
+    let mut calls: BTreeMap<&str, Vec<EvalId>> = BTreeMap::new();
+    let mut declared = Vec::new();
     for artifact in artifacts {
         let name: ArtifactName = artifact.name.parse()?;
         let ids = artifact
@@ -181,6 +184,14 @@ pub fn code(
             site.0 |= made;
             site.1.push(id.clone());
         }
+        match &artifact.member {
+            Some(member) => calls.entry(&member.call).or_default().extend(ids),
+            None => declared.push((artifact, name, ids)),
+        }
+    }
+    for (artifact, name, mut ids) in declared {
+        ids.extend(calls.remove(artifact.name.as_str()).unwrap_or_default());
+        let made = artifact.macro_name.is_some();
         let (light, tally) = nodes.get(&name).copied().unzip();
         let (path, number) = at(artifact.binding);
         lines.entry(path).or_default().push(Line {
@@ -484,6 +495,22 @@ mod tests {
                 ),
             })
             .collect()
+    }
+
+    #[test]
+    fn a_graph_s_call_is_one_line_with_every_eval_in_it() {
+        let graph = "artf! character() = {\n  outputs = [rig]\n  artf mesh = {\n    eval closed : runtime(command = \"true\", args = []) = { title = \"Closed\" }\n  }\n  artf rig = {\n    eval bends : runtime(command = \"true\", args = []) = { title = \"Bends\" }\n  }\n}\nartf hero = character!()\n";
+        let now = OffsetDateTime::UNIX_EPOCH;
+        let sources = [source(".artifactize/character.artf", graph)];
+        let code = code(&sources, &BTreeMap::new(), &[], now).unwrap();
+        assert_eq!(
+            shown(&code.files[0]),
+            [
+                "4 shared - - [hero-mesh/closed:-]",
+                "7 shared - - [hero-rig/bends:-]",
+                "10 artf hero - - [hero-mesh/closed:-,hero-rig/bends:-]",
+            ]
+        );
     }
 
     #[test]
