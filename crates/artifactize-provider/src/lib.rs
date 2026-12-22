@@ -6,6 +6,8 @@ pub mod auth;
 pub mod claude_stream;
 #[doc(hidden)]
 pub mod json;
+#[doc(hidden)]
+pub mod json_lines;
 pub mod llm;
 pub mod names;
 mod platform;

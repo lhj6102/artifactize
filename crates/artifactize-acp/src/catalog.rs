@@ -29,7 +29,9 @@ use crate::{
     storage::{Storage, Tokens},
 };
 
-use artifactize_provider::agents::{self, Agent, Chat, SignIn};
+use artifactize_provider::agents::{
+    self, ANTIGRAVITY_ALTERNATE_AUTH, ANTIGRAVITY_ENVIRONMENT, Agent, Chat, SignIn,
+};
 
 use super::{
     AgentId, ConfigOption, Inventory, Problem,
@@ -61,14 +63,6 @@ const MAX_REGISTRY_ARTIFACT_BYTES: usize = 256 * 1024 * 1024;
 const MAX_REGISTRY_FEED_BYTES: usize = 8 * 1024 * 1024;
 /// Antigravity minimum CLI version for ACP model support.
 pub const ANTIGRAVITY_MINIMUM: semver::Version = semver::Version::new(1, 5, 1);
-
-/// Alternate Google auth env vars removed for Antigravity so its own Google login is used.
-pub(crate) const ANTIGRAVITY_ALTERNATE_AUTH: &[&str] = &[
-    "GEMINI_API_KEY",
-    "GOOGLE_API_KEY",
-    "GOOGLE_APPLICATION_CREDENTIALS",
-    "GOOGLE_GENAI_USE_VERTEXAI",
-];
 
 static AUTH_GENERATION: AtomicU64 = AtomicU64::new(1);
 
@@ -127,7 +121,7 @@ pub const PRESETS: &[Preset] = &[
         version_args: &["--version"],
         minimum_version: Some(ANTIGRAVITY_MINIMUM),
         env_denylist: ANTIGRAVITY_ALTERNATE_AUTH,
-        extra_env: &[("AGY_CLI_DISABLE_AUTO_UPDATE", "true")],
+        extra_env: ANTIGRAVITY_ENVIRONMENT,
         supports_same_child_load: true,
         can_disable_project_config: true,
         native_sandbox_note: "Runs natively in the worktree via `agy acp`; ACP client fs/terminal callbacks are disabled (not an OS sandbox).",

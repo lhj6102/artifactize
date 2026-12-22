@@ -212,6 +212,18 @@ pub const AGENTS: &[Agent] = &[
     },
 ];
 
+/// Alternate Google credentials, taken out of the Antigravity CLI's environment so that Chat
+/// and Review use its own Google sign-in.
+pub const ANTIGRAVITY_ALTERNATE_AUTH: &[&str] = &[
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "GOOGLE_GENAI_USE_VERTEXAI",
+];
+
+/// Set for every Antigravity CLI artifactize starts: it never updates itself meanwhile.
+pub const ANTIGRAVITY_ENVIRONMENT: &[(&str, &str)] = &[("AGY_CLI_DISABLE_AUTO_UPDATE", "true")];
+
 /// Earlier names of built-in agents, still accepted where a saved name or a declaration
 /// carries one: an eval's `backend = "claude-agent"` and Chat's retired ACP preset IDs.
 const FORMER_IDS: &[(&str, &str)] = &[

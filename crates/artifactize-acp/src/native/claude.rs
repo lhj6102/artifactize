@@ -19,7 +19,7 @@ use std::{path::PathBuf, time::Duration};
 
 use artifactize_provider::claude_stream::{
     self as wire, AssistantError, Channel, ChannelError, ClaudeRequestId, CompactTrigger,
-    ControlRequest, ControlResponse, LimitStatus, Line, RateLimit, System, TurnResult,
+    ControlRequest, ControlResponse, LimitStatus, Line, Problem, RateLimit, System, TurnResult,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -566,9 +566,9 @@ impl Reply {
 
 fn channel_error(error: ChannelError) -> Error {
     // A deserialization error can quote a malformed value supplied by the CLI.
-    match error {
-        ChannelError::Parse(_) => "Claude Code wrote malformed stream JSON.".into(),
-        other => other.to_string().into(),
+    match error.problem {
+        Problem::Parse(_) => "Claude Code wrote malformed stream JSON.".into(),
+        _ => error.to_string().into(),
     }
 }
 
