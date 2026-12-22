@@ -64,6 +64,7 @@ What to expect:
 - **Quota**: reviews count against your Google plan's quota. Artifactize never lets a review spend AI credits you bought; when the plan's quota runs out, the review ends in `ERROR`.
 - **Long results**: the reviewer reads long files and tool results in parts, so a review of large files takes more steps.
 - **Your Antigravity setup**: the reviewer gets only the eval's tools, not your rules or MCP servers. Your global Antigravity hooks still run, though, and your global MCP servers start for each review.
+- **Transcripts**: Artifactize deletes each review's conversation from Antigravity when it ends, but `agy` 1.6.2 leaves transcript files, with the project content the reviewer read, under `~/.gemini/antigravity-cli/brain/`.
 - **Model**: `agy` doesn't report which model answered, so Artifactize can't tell you if it wasn't the one you named.
 
 ## Human evals {#human-reviews}

@@ -64,6 +64,7 @@ profile gemini_reviewer : agent = { backend = "antigravity", model = "gemini-4-h
 - **할당량**: 리뷰는 Google 요금제의 할당량을 씁니다. 따로 구매한 AI 크레딧은 쓰지 않습니다. 요금제 할당량이 떨어지면 리뷰는 `ERROR`로 끝납니다.
 - **긴 결과**: 긴 파일과 도구 결과는 여러 번에 나눠 읽습니다. 그래서 큰 파일을 리뷰할 때는 단계가 더 늘어납니다.
 - **내 Antigravity 설정**: 리뷰에는 eval에 지정된 도구만 쓰고, 내 규칙이나 MCP 서버는 쓰지 않습니다. 다만 전역으로 설정한 Antigravity 훅은 리뷰 중에도 실행되고, 전역 MCP 서버도 리뷰마다 시작됩니다.
+- **대화 기록 파일**: 리뷰가 끝나면 Artifactize가 Antigravity에서 해당 대화를 삭제합니다. 하지만 `agy` 1.6.2는 대화 기록 파일을 `~/.gemini/antigravity-cli/brain/`에 남깁니다. 이 파일에는 리뷰하면서 읽은 프로젝트 내용도 들어 있습니다.
 - **모델**: `agy`는 어떤 모델이 답했는지 알려 주지 않습니다. 지정한 모델과 다른 모델이 답해도 Artifactize는 알 수 없습니다.
 
 ## Human eval {#human-reviews}
