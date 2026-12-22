@@ -65,6 +65,19 @@ pub enum Harness {
     ClaudeCode,
     /// The provider's turn driver over the Codex API, with the Codex CLI's own sign-in.
     Codex,
+    /// The Antigravity CLI in headless stream-json mode, isolated, under its own sign-in.
+    Antigravity,
+}
+
+impl Harness {
+    /// Whether reviews on this harness are still an experiment: its limits are measured on
+    /// the CLI rather than documented by its vendor, so they can change under it.
+    pub const fn experimental(self) -> bool {
+        match self {
+            Self::ClaudeCode | Self::Codex => false,
+            Self::Antigravity => true,
+        }
+    }
 }
 
 /// The built-in agents, in the order Settings lists them.
@@ -113,9 +126,7 @@ pub const AGENTS: &[Agent] = &[
             login: &["acp", "--login"],
         },
         chat: Chat::Native { args: &["acp"] },
-        review: Review::ChatOnly {
-            reason: "Antigravity allows no third-party harness.",
-        },
+        review: Review::Harness(Harness::Antigravity),
     },
     Agent {
         id: "opencode",

@@ -477,7 +477,7 @@ fn prv_agent_catalog_prv_no_process_one_static_list_of_agents_and_api_providers(
             }
         }
         // Each reviewer harness belongs to an agent of the list.
-        for harness in [Harness::ClaudeCode, Harness::Codex] {
+        for harness in [Harness::ClaudeCode, Harness::Codex, Harness::Antigravity] {
             assert!(ids.contains(&agents::reviewer(harness).id));
         }
         assert!(!API_PROVIDERS.is_empty());
