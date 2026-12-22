@@ -32,7 +32,28 @@ pub fn share(path: &Path) {
         ALL_FILE_ACCESS
     };
     fs::set_permissions(path, Permissions::from_mode(mode)).unwrap();
+    grant_acl(path);
 }
+
+// macOS access rules add to the mode bits: `create` with mode 0700 still inherits them.
+#[cfg(target_os = "macos")]
+fn grant_acl(path: &Path) {
+    let grant = if path.is_dir() {
+        "everyone allow list,search,file_inherit,directory_inherit"
+    } else {
+        "everyone allow read"
+    };
+    let output = std::process::Command::new("/bin/chmod")
+        .args(["+a", grant])
+        .arg(path)
+        .output()
+        .expect("run macOS ACL fixture setup");
+    assert!(output.status.success(), "chmod +a: {output:?}");
+}
+
+// Linux access rules add nothing to the mode bits: see `assert_no_acl_grant`.
+#[cfg(target_os = "linux")]
+fn grant_acl(_: &Path) {}
 
 // Windows uses inheritable access rules to expose a private-create regression.
 #[cfg(windows)]
@@ -67,7 +88,8 @@ pub fn share_executable(path: &Path) {
     share(path);
 }
 
-// Unix has group/other mode bits; independent Windows ACL checks are below.
+// Unix has group/other mode bits, and on macOS access rules beside them; the Windows ACL
+// check is below.
 #[cfg(unix)]
 pub fn assert_owner_only(path: &Path) {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -92,7 +114,30 @@ pub fn assert_owner_only(path: &Path) {
     let mode = metadata.permissions().mode();
     assert_eq!(mode & owner_access, owner_access, "{path:?}");
     assert_eq!(mode & other_access, 0, "{path:?}");
+    assert_no_acl_grant(path);
 }
+
+// macOS evaluates access rules before the mode bits, so a rule can give another user access
+// to a path whose mode is 0600 or 0700. `ls -le` lists each rule on a line of its own.
+#[cfg(target_os = "macos")]
+fn assert_no_acl_grant(path: &Path) {
+    let output = std::process::Command::new("/bin/ls")
+        .arg("-lde")
+        .arg(path)
+        .output()
+        .expect("read the native macOS ACL");
+    assert!(output.status.success(), "{path:?}: {output:?}");
+    let listed = String::from_utf8_lossy(&output.stdout);
+    let granted = listed.lines().skip(1).any(|rule| rule.contains(" allow "));
+    assert!(!granted, "{path:?}: {listed}");
+}
+
+// The mode bits already answer for Linux access rules. Under a POSIX ACL the group bits of
+// the mode are the ACL's mask, which limits every named user and group and the owning group
+// (acl(5), "Correspondence between ACL entries and file permission bits"). With the group
+// and other bits checked clear above, no access rule can give another user access.
+#[cfg(target_os = "linux")]
+fn assert_no_acl_grant(_: &Path) {}
 
 // Windows permissions are access rules, not mode bits; inspect the ACL independently of Base.
 #[cfg(windows)]
@@ -266,6 +311,7 @@ pub fn user_environment(command: &mut std::process::Command, home: &Path) {
 pub fn share_scratch(path: &Path) {
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(path, fs::Permissions::from_mode(0o1777)).unwrap();
+    grant_acl(path);
 }
 
 // Windows accepts writable scratch parents by denying delete sharing at native creation.

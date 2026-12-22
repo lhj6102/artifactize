@@ -437,23 +437,55 @@ fn prv_owns_prv_credential_use_prv_no_process_prv_scrub_codex_uses_the_codex_cli
 #[test]
 fn prv_agent_catalog_prv_no_process_one_static_list_of_agents_and_api_providers() {
     if child_root().is_some() {
-        assert!(!AGENTS.is_empty());
-        let mut ids = Vec::new();
-        for agent in AGENTS {
-            for field in [agent.id, agent.name, agent.program, agent.kept_by] {
-                assert!(!field.trim().is_empty(), "{agent:?}");
-            }
-            assert!(agent.install_url.starts_with("https://"), "{agent:?}");
-            assert!(
-                !ids.contains(&agent.id),
-                "one entry per agent: {}",
-                agent.id
-            );
-            ids.push(agent.id);
-            assert_eq!(
-                agents::agent(agent.id).map(|found| found.id),
-                Some(agent.id)
-            );
+        // Each CLI's program, its self-update command and, where it speaks ACP itself, the
+        // arguments that start that; the others chat through the adapter artifactize builds
+        // in. Written out here, so that a wrong or missing entry fails.
+        const BUILT_IN_ADAPTER: Chat = Chat::Bundled;
+        const DOCUMENTED: &[(&str, &str, &[&str], Chat)] = &[
+            ("claude", "claude", &["update"], BUILT_IN_ADAPTER),
+            ("codex", "codex", &["update"], BUILT_IN_ADAPTER),
+            (
+                "antigravity",
+                "agy",
+                &["update"],
+                Chat::Native { args: &["acp"] },
+            ),
+            (
+                "opencode",
+                "opencode",
+                &["upgrade"],
+                Chat::Native { args: &["acp"] },
+            ),
+            (
+                "copilot",
+                "copilot",
+                &["update"],
+                Chat::Native { args: &["--acp"] },
+            ),
+            (
+                "cursor",
+                "cursor-agent",
+                &["update"],
+                Chat::Native { args: &["acp"] },
+            ),
+            (
+                "goose",
+                "goose",
+                &["update"],
+                Chat::Native { args: &["acp"] },
+            ),
+            ("pi", "pi", &["update", "--self"], BUILT_IN_ADAPTER),
+        ];
+        let ids: Vec<&str> = AGENTS.iter().map(|agent| agent.id).collect();
+        let documented: Vec<&str> = DOCUMENTED.iter().map(|(id, ..)| *id).collect();
+        assert_eq!(ids, documented, "one entry per agent");
+        for (agent, &(_, program, update, chat)) in AGENTS.iter().zip(DOCUMENTED) {
+            assert_eq!(agent.program, program, "{agent:?}");
+            assert_eq!(agent.update, Some(update), "{agent:?}");
+            assert_eq!(agent.chat, chat, "{agent:?}");
+            // One list for both stacks: Chat finds an agent by its ID and Review by its
+            // harness, below, and both ways lead to this same entry.
+            assert_eq!(agents::agent(agent.id), Some(agent));
             match agent.sign_in {
                 SignIn::Commands {
                     status,
@@ -468,11 +500,8 @@ fn prv_agent_catalog_prv_no_process_one_static_list_of_agents_and_api_providers(
                 SignIn::Acp { login } => assert!(!login.is_empty(), "{agent:?}"),
                 SignIn::Terminal { command } => assert!(!command.trim().is_empty(), "{agent:?}"),
             }
-            if let Chat::Native { args } = agent.chat {
-                assert!(!args.is_empty(), "{agent:?}");
-            }
             match agent.review {
-                Review::Harness(harness) => assert_eq!(agents::reviewer(harness).id, agent.id),
+                Review::Harness(harness) => assert_eq!(agents::reviewer(harness), agent),
                 Review::ChatOnly { reason } => assert!(!reason.trim().is_empty(), "{agent:?}"),
             }
         }
@@ -480,17 +509,16 @@ fn prv_agent_catalog_prv_no_process_one_static_list_of_agents_and_api_providers(
         for harness in [Harness::ClaudeCode, Harness::Codex, Harness::Antigravity] {
             assert!(ids.contains(&agents::reviewer(harness).id));
         }
-        assert!(!API_PROVIDERS.is_empty());
-        for provider in API_PROVIDERS {
-            assert!(!provider.name.trim().is_empty(), "{provider:?}");
-            assert!(
-                API_PROVIDERS
-                    .iter()
-                    .filter(|other| other.provider == provider.provider)
-                    .count()
-                    == 1
-            );
-        }
+        // The providers artifactize calls itself, each once.
+        let providers: Vec<_> = API_PROVIDERS.iter().map(|api| api.provider).collect();
+        assert_eq!(
+            providers,
+            [
+                HttpProvider::Openai,
+                HttpProvider::Anthropic,
+                HttpProvider::Gemini
+            ]
+        );
         return;
     }
 
