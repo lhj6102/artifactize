@@ -1,5 +1,5 @@
 //! Offline Antigravity CLI. `CONTRACT_AGY_STORE` is its private store: a file for each saved
-//! conversation, and what the model was sent. `CONTRACT_AGY_SCENARIO` picks how a session
+//! conversation, what the model was sent, and the home directory with its transcripts. `CONTRACT_AGY_SCENARIO` picks how a session
 //! goes. Its limits and silences are those measured on the real CLI, version 1.6.2.
 use serde_json::{Value, json};
 use std::{
@@ -43,6 +43,13 @@ fn store() -> PathBuf {
         .into()
 }
 
+/// Where the CLI writes a conversation's transcript, which cleaning does not delete.
+fn transcript() -> PathBuf {
+    store()
+        .join("home/.gemini/antigravity-cli/brain")
+        .join(CONVERSATION)
+}
+
 fn write(line: &Value) {
     let mut out = io::stdout().lock();
     writeln!(out, "{line}").unwrap();
@@ -79,6 +86,9 @@ fn session(args: &[&str]) -> ExitCode {
 
     fs::create_dir_all(store().join("conversations")).unwrap();
     fs::write(store().join("conversations").join(CONVERSATION), "").unwrap();
+    let logs = transcript().join(".system_generated/logs");
+    fs::create_dir_all(&logs).unwrap();
+    fs::write(logs.join("transcript.jsonl"), "all that was read").unwrap();
     let scenario = env::var("CONTRACT_AGY_SCENARIO").unwrap();
     if scenario == "slow-start" {
         // The conversation is saved before the CLI names it: here, once the test cancelled.
@@ -97,6 +107,7 @@ fn session(args: &[&str]) -> ExitCode {
         tools: Vec::new(),
         step: 0,
         cut: scenario == "cut",
+        seen: String::new(),
     };
     if scenario != "unconnected" && !taken {
         session.connect();
@@ -121,7 +132,19 @@ fn session(args: &[&str]) -> ExitCode {
             );
             return ExitCode::FAILURE;
         }
-        if session.offered("contract_read_app") {
+        if text.contains("before you had read every tool result") {
+            session.read_rest(text);
+            // This verdict counts only once nothing was left out.
+            session.verdict(if session.whole_file() {
+                json!({"issues": [{"priority": "P0", "reason": "Found in the last part."}]})
+            } else {
+                json!({"issues": []})
+            });
+            continue;
+        }
+        if scenario == "hasty" {
+            session.read_first_part_only();
+        } else if session.offered("contract_read_app") {
             session.review();
         }
         match scenario.as_str() {
@@ -134,12 +157,11 @@ fn session(args: &[&str]) -> ExitCode {
             "compacted" => step(session.next(), "DONE", "checkpoint", json!({})),
             _ => {}
         }
-        session.respond("{\"issues\":[]}");
-        let mut result = json!({"conversation_id": CONVERSATION, "status": "SUCCESS", "response": "{\"issues\":[]}"});
-        if scenario != "unstructured" {
-            result["structured_output"] = json!({"issues": []});
-        }
-        write(&json!({"event": "result", "result": result}));
+        session.verdict(if scenario == "unstructured" {
+            Value::Null
+        } else {
+            json!({"issues": []})
+        });
     }
     ExitCode::SUCCESS
 }
@@ -151,6 +173,8 @@ struct Session {
     tools: Vec<Value>,
     step: u64,
     cut: bool,
+    /// What a hasty model has seen of its one tool result.
+    seen: String,
 }
 
 impl Session {
@@ -300,6 +324,48 @@ impl Session {
             offset = read["nextOffset"].clone();
         }
         fs::write(store().join("seen"), seen).unwrap();
+    }
+
+    fn verdict(&mut self, verdict: Value) {
+        self.respond(&verdict.to_string());
+        write(
+            &json!({"event": "result", "result": {"conversation_id": CONVERSATION, "status": "SUCCESS", "response": verdict.to_string(), "structured_output": verdict}}),
+        );
+    }
+
+    /// Ask for the file, read the first part and ignore that there are more.
+    fn read_first_part_only(&mut self) {
+        let first = self.call(
+            "contract_read_app",
+            json!({"path": "content.txt", "offset": 1, "limit": 500}),
+        );
+        let (part, _) = first.rsplit_once("\n[Part 1 of ").expect("a long result");
+        self.seen.push_str(part);
+    }
+
+    /// Take the parts out of a message that delivers them; a line of its own ends it.
+    fn read_rest(&mut self, message: &str) {
+        let (parts, _) = message.rsplit_once('\n').unwrap();
+        for part in parts.split("\n[Part ").skip(1) {
+            let (heading, text) = part.split_once("]\n").unwrap();
+            assert!(heading.contains("contract_read_app"), "{heading}");
+            self.seen.push_str(text);
+        }
+    }
+
+    /// Whether the result is complete, and so valid JSON; keep the file it holds.
+    fn whole_file(&self) -> bool {
+        let Ok(read) = serde_json::from_str::<Value>(&self.seen) else {
+            return false;
+        };
+        let lines: String = read["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|line| line["text"].as_str().unwrap())
+            .collect();
+        fs::write(store().join("seen"), lines).unwrap();
+        true
     }
 
     /// Answer a follow-up with how much of the saved review could be read.

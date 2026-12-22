@@ -1011,6 +1011,10 @@ struct Antigravity {
     store: PathBuf,
 }
 
+/// Where the CLI keeps its transcripts, in the home directory.
+const TRANSCRIPTS: &str = ".gemini/antigravity-cli/brain";
+const OTHER_CONVERSATION: &str = "4cb9f585-6087-403c-ac4e-bb49b64d9d0c";
+
 /// More than the CLI passes on in one tool result, and in one message.
 const LONG_LINES: usize = 2000;
 
@@ -1022,7 +1026,14 @@ impl Antigravity {
         let outside = project.repo.parent().unwrap();
         let (programs, store) = (outside.join("bin"), outside.join("agy-store"));
         fs::create_dir(&programs).unwrap();
-        fs::create_dir(&store).unwrap();
+        // Another conversation's transcript, which is none of a review's business.
+        fs::create_dir_all(
+            store
+                .join("home")
+                .join(TRANSCRIPTS)
+                .join(OTHER_CONVERSATION),
+        )
+        .unwrap();
         platform::program_alias(
             Path::new(env!("CARGO_BIN_EXE_verify-contract-fixture")),
             &programs,
@@ -1039,6 +1050,8 @@ impl Antigravity {
         let mut command = self.project.command();
         command
             .env("PATH", &self.programs)
+            .env("HOME", self.store.join("home"))
+            .env("USERPROFILE", self.store.join("home"))
             .env("GEMINI_API_KEY", "never-used")
             .env("CONTRACT_AGY_STORE", &self.store)
             .env("CONTRACT_AGY_SCENARIO", scenario);
@@ -1062,6 +1075,15 @@ impl Antigravity {
                 .count(),
             0,
             "VE-ANTIGRAVITY-WHOLE: a review that ends as {scenario:?} leaves no conversation"
+        );
+        let transcripts: Vec<_> = fs::read_dir(self.store.join("home").join(TRANSCRIPTS))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            transcripts,
+            [OTHER_CONVERSATION],
+            "VE-ANTIGRAVITY-WHOLE: {scenario:?} removes its own transcript and no other"
         );
     }
 }
@@ -1111,6 +1133,54 @@ async fn antigravity_reads_a_long_result_whole_and_its_follow_up_the_whole_revie
         );
     }
     review.assert_deleted("follow-up");
+}
+
+#[tokio::test]
+async fn an_antigravity_verdict_counts_only_once_every_part_was_delivered() {
+    let review = Antigravity::new();
+    let content: String = (0..500)
+        .map(|line| format!("line {line}: {}\n", "evidence ".repeat(8)))
+        .collect();
+    fs::write(review.project.repo.join("target/content.txt"), &content).unwrap();
+
+    let request = review.review("hasty");
+    assert_eq!(
+        (
+            &request["status"],
+            &request["result"]["issues"][0]["reason"]
+        ),
+        (&json!("RED"), &json!("Found in the last part.")),
+        "VE-ANTIGRAVITY-WHOLE: the verdict on the whole result is recorded: {request}"
+    );
+    assert_eq!(
+        fs::read_to_string(review.store.join("seen")).unwrap(),
+        content,
+        "VE-ANTIGRAVITY-WHOLE: the model gets what it left unread"
+    );
+    let host = Host::start(review.project.command(), false, None).await;
+    let id = request["id"].as_str().unwrap();
+    let session = read_verify_session(&review.project, &host, id).await;
+    assert!(
+        session.to_string().contains("line 499: "),
+        "VE-OWN-RECORDS: the saved conversation shows what was delivered"
+    );
+    host.close().await;
+    review.assert_deleted("hasty");
+}
+
+#[test]
+fn an_antigravity_transcript_behind_a_link_is_left_alone_and_the_verdict_stands() {
+    let review = Antigravity::new();
+    let transcripts = review.store.join("home").join(TRANSCRIPTS);
+    let elsewhere = review.store.join("elsewhere");
+    fs::rename(&transcripts, &elsewhere).unwrap();
+    platform::folder_link(&elsewhere, &transcripts);
+    assert_eq!(review.review("complete")["status"], "GREEN");
+    assert_eq!(
+        fs::read_dir(&elsewhere).unwrap().count(),
+        2,
+        "VE-ANTIGRAVITY-WHOLE: only the CLI's own directory layout is touched"
+    );
 }
 
 #[test]

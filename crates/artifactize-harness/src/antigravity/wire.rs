@@ -16,7 +16,20 @@ impl ConversationId {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// The ID if it is a UUID, which names one thing only, also as a file name.
+    pub fn uuid(&self) -> Option<&str> {
+        let groups: Vec<&str> = self.0.split('-').collect();
+        (groups.iter().map(|group| group.len()).eq(UUID_GROUPS)
+            && groups
+                .iter()
+                .all(|group| group.bytes().all(|byte| byte.is_ascii_hexdigit())))
+        .then_some(&self.0)
+    }
 }
+
+/// The digits of a UUID's groups (RFC 9562, section 4).
+const UUID_GROUPS: [usize; 5] = [8, 4, 4, 4, 12];
 
 /// The CLI writes a UUID. The ID goes back to it as an argument, so nothing that could be
 /// read as an option or a pattern is taken for one.

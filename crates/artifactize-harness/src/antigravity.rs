@@ -15,6 +15,7 @@ mod conversation;
 mod names;
 mod parts;
 mod server;
+mod transcript;
 mod wire;
 
 use std::time::Duration;
@@ -167,7 +168,13 @@ impl<'a, I: Io> Session<'a, I> {
         }
         let result = cli::after_cleanup(result, stopped);
         match id {
-            Some(id) => cli::after_cleanup(result, delete(host, &id).await),
+            Some(id) => {
+                let deleted = delete(host, &id).await;
+                if deleted.is_ok() {
+                    transcript::remove(&host.environment, &id).await;
+                }
+                cli::after_cleanup(result, deleted)
+            }
             None => result,
         }
     }

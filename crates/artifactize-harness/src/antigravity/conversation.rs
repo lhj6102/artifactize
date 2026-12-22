@@ -15,9 +15,11 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 use super::{
     Question, Turn,
-    parts::Parts,
+    parts::{Parts, Rest},
     server::{Call, Server},
-    wire::{self, ConversationId, Event as Line, State, Status, Step, StepType, ToolInfo},
+    wire::{
+        self, ConversationId, Event as Line, State, Status, Step, StepType, ToolInfo, TurnResult,
+    },
 };
 use crate::{
     Content, Event, ImageMime, Io, ToolOutput,
@@ -91,9 +93,49 @@ pub(super) struct Conversation<'a, I, R, W> {
 }
 
 impl<I: Io, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Exchange for Conversation<'_, I, R, W> {
-    /// Send one user message and follow the conversation to its answer: the structured
-    /// verdict, or the text.
+    /// Send one user message and follow the conversation to its answer: the text, or the
+    /// structured verdict the model gives once it has all of every result it asked for.
     async fn ask(&mut self, text: &str) -> Result<String, Failure> {
+        let mut answer = self.exchange(text).await?;
+        if !self.structured {
+            return Ok(answer.response);
+        }
+        while let Some(rest) = self.parts.rest(MESSAGE_BYTES) {
+            match rest {
+                Rest::Message(text) => {
+                    self.record.message(&text, false);
+                    answer = self.exchange(&text).await?;
+                }
+                Rest::Image(call) => {
+                    return Err(Failure::new(
+                        Code::ProviderError,
+                        format!(
+                            "The evaluator gave its verdict without an image {call} returned in a later part, and the Antigravity CLI takes no images in a message."
+                        ),
+                    ));
+                }
+            }
+        }
+        answer
+            .structured_output
+            .map(|output| output.to_string())
+            .ok_or_else(|| {
+                Failure::new(
+                    Code::InvalidResult,
+                    "The Antigravity CLI ended the review without a structured verdict.",
+                )
+            })
+    }
+
+    fn repair(&mut self, prompt: &str) {
+        self.record.message(prompt, true);
+        self.calls.close();
+    }
+}
+
+impl<I: Io, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Conversation<'_, I, R, W> {
+    /// Send one user message and follow the turn it starts to its end.
+    async fn exchange(&mut self, text: &str) -> Result<TurnResult, Failure> {
         if text.len() > MESSAGE_BYTES {
             return Err(Failure::new(
                 Code::AgentError,
@@ -127,19 +169,10 @@ impl<I: Io, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Exchange for Conversati
                     "The Antigravity CLI exited before it answered.",
                 ));
             };
-            if let Some(answer) = self.line(line)? {
-                return Ok(answer);
+            if let Some(result) = self.line(line)? {
+                return Ok(result);
             }
         }
-    }
-
-    fn repair(&mut self, prompt: &str) {
-        self.record.io.event(Event::Message {
-            turn: self.record.turn + 1,
-            message: &Message::user(prompt),
-            repair: true,
-        });
-        self.calls.close();
     }
 }
 
@@ -239,7 +272,7 @@ impl<'a, I: Io, R, W> Conversation<'a, I, R, W> {
             self.calls
                 .run(self.record.io, &name, arguments.clone())
                 .await
-                .map(|output| self.parts.first(output))
+                .map(|output| self.parts.first(format!("{name} {arguments}"), output))
         };
         match output {
             Ok(output) => {
@@ -259,8 +292,8 @@ impl<'a, I: Io, R, W> Conversation<'a, I, R, W> {
         }
     }
 
-    /// Handle one line; the answer once the turn ended.
-    fn line(&mut self, line: Line) -> Result<Option<String>, Failure> {
+    /// Handle one line; the turn's result once it ended.
+    fn line(&mut self, line: Line) -> Result<Option<TurnResult>, Failure> {
         match line {
             Line::Init { conversation_id } => self.id = Some(conversation_id),
             Line::StepUpdate { step_update: step } => match step.step_type {
@@ -281,19 +314,7 @@ impl<'a, I: Io, R, W> Conversation<'a, I, R, W> {
                     return Err(wire::failure(result.error.as_deref()));
                 }
                 self.check_connected()?;
-                return if self.structured {
-                    result
-                        .structured_output
-                        .map(|output| Some(output.to_string()))
-                        .ok_or_else(|| {
-                            Failure::new(
-                                Code::InvalidResult,
-                                "The Antigravity CLI ended the review without a structured verdict.",
-                            )
-                        })
-                } else {
-                    Ok(Some(result.response))
-                };
+                return Ok(Some(result));
             }
             Line::Other => {}
         }
@@ -416,6 +437,15 @@ impl<'a, I: Io, R, W> Conversation<'a, I, R, W> {
 }
 
 impl<I: Io> Record<'_, I> {
+    /// Record a message about to be sent to the model.
+    fn message(&mut self, text: &str, repair: bool) {
+        self.io.event(Event::Message {
+            turn: self.turn + 1,
+            message: &Message::user(text),
+            repair,
+        });
+    }
+
     /// Record the answer being received, its tool results and its attempt.
     fn end_response(&mut self, failure: Option<&Failure>) {
         let Some(response) = self.response.take() else {

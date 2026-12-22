@@ -5,7 +5,7 @@ use std::{
     collections::BTreeMap,
     ffi::{OsStr, OsString},
     io,
-    path::Path,
+    path::{Path, PathBuf},
     process::Stdio,
 };
 
@@ -38,6 +38,19 @@ pub fn remove(environment: &mut Environment, name: &OsStr) {
 pub fn set(environment: &mut Environment, name: &str, value: impl Into<OsString>) {
     remove(environment, OsStr::new(name));
     environment.insert(name.into(), value.into());
+}
+
+/// The home directory a program with this environment uses.
+pub fn home(environment: &Environment) -> Option<PathBuf> {
+    #[cfg(unix)]
+    const HOME: &str = "HOME";
+    #[cfg(windows)]
+    const HOME: &str = "USERPROFILE";
+    environment
+        .iter()
+        .find(|(name, _)| same_name(name, OsStr::new(HOME)))
+        .map(|(_, value)| PathBuf::from(value))
+        .filter(|home| home.is_absolute())
 }
 
 #[cfg(unix)]
