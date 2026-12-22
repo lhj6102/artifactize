@@ -10,7 +10,7 @@ fn usage_keeps_each_counters_highest_report_and_counts_cache_as_input() {
         json!({"input_tokens": 2, "output_tokens": 212, "cache_read_input_tokens": 1214, "cache_creation_input_tokens": 93,
                "cache_creation": {"ephemeral_1h_input_tokens": 93}, "output_tokens_details": {"thinking_tokens": 38}}),
     ] {
-        counters.merge(&serde_json::from_value(usage).unwrap());
+        merge(&mut counters, &serde_json::from_value(usage).unwrap());
     }
     assert_eq!(counters.total(), 2 + 1214 + 93 + 212);
     assert_eq!(

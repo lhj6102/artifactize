@@ -71,13 +71,14 @@ Runtime and Human evals need no model service, so you can go straight to [First 
 |---|---|---|
 | `claude` | Sign in to Claude Code 2.1.248+: `claude auth login` | `artifactize models claude` |
 | `codex` | Sign in to the Codex CLI: `codex login` (artifactize reads that sign-in and refreshes it there when it expires) | `artifactize models codex` |
+| `antigravity` ([experimental](../concepts/evals.md#antigravity)) | Sign in to Google's Antigravity CLI (`agy` 1.6.2+): `agy login` | `artifactize models antigravity` |
 | `openai` | Set `OPENAI_API_KEY` | `artifactize models openai` |
 | `anthropic` | Set `ANTHROPIC_API_KEY` | `artifactize models anthropic` |
 | `gemini` | Set `GEMINI_API_KEY` | `artifactize models gemini` |
 
 Run `artifactize doctor` at any time to check your state directory, these sign-ins and keys, your desktop app, and whether a newer release is available. See [Agent evals](../concepts/evals.md#agent-evals) for custom providers.
 
-To set up Chat, including Antigravity, see [Chat from the terminal](../guides/interfaces.md#chat-from-the-terminal). `artifactize doctor` does not check Chat.
+To set up Chat, see [Chat from the terminal](../guides/interfaces.md#chat-from-the-terminal). `artifactize doctor` does not check Chat.
 
 ## Update and uninstall {#3-update-and-uninstall}
 

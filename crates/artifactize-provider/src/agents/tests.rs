@@ -21,21 +21,24 @@ fn former_names_reach_the_agent_they_became() {
 }
 
 #[test]
-fn only_claude_and_codex_review_and_antigravity_says_why_it_cannot() {
+fn claude_codex_and_experimental_antigravity_review_and_the_others_say_why_not() {
     let reviewers = AGENTS
         .iter()
-        .filter(|agent| matches!(agent.review, Review::Harness(_)))
-        .map(|agent| agent.id)
+        .filter_map(|agent| match agent.review {
+            Review::Harness(harness) => Some((agent.id, harness.experimental())),
+            Review::ChatOnly { reason } => {
+                assert!(reason.contains(agent.name), "{reason}");
+                None
+            }
+        })
         .collect::<Vec<_>>();
-    assert_eq!(reviewers, ["claude", "codex"]);
+    assert_eq!(
+        reviewers,
+        [("claude", false), ("codex", false), ("antigravity", true)]
+    );
     assert_eq!(reviewer(Harness::ClaudeCode).id, "claude");
     assert_eq!(reviewer(Harness::Codex).id, "codex");
-    assert_eq!(
-        agent("antigravity").map(|agent| agent.review),
-        Some(Review::ChatOnly {
-            reason: "Antigravity allows no third-party harness."
-        })
-    );
+    assert_eq!(reviewer(Harness::Antigravity).id, "antigravity");
 }
 
 #[test]

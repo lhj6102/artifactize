@@ -62,7 +62,7 @@
         <dd>ACP · {info.chat.kind === "native" ? info.chat.command : "built into artifactize"}</dd>
         <dt>Review</dt>
         {#if info.review.kind === "harness"}
-          <dd>artifactize harness</dd>
+          <dd>artifactize harness{info.review.experimental ? " · experimental" : ""}{status.reviewNeeds ? `; needs ${status.reviewNeeds}` : ""}</dd>
         {:else}
           <dd class="muted-text">Chat only. {info.review.reason}</dd>
         {/if}

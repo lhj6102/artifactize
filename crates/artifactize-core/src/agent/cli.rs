@@ -1,6 +1,7 @@
-//! The engine's session-history adapter for isolated Claude Code follow-ups.
+//! Reviews and follow-ups that an agent CLI runs: what it is told about where it runs, and the
+//! saved review as the evidence of a follow-up, since no CLI session outlives its review.
 
-use artifactize_harness::claude;
+use artifactize_harness::{antigravity, claude};
 use rig_core::message::Message;
 use tokio_util::sync::CancellationToken;
 
@@ -12,34 +13,39 @@ use super::{
 };
 use crate::{
     config::{Eval, RepoConfig},
-    llm,
+    llm::{self, cli::CliAgent},
 };
 
-/// What Claude Code is told about where it runs, before artifactize's evaluator prompt.
-pub(super) const HOST_NOTE: &str = "You are running inside artifactize as an Agent eval reviewer, not as a coding assistant. Your only tools are artifactize's Artifact tools (mcp__artifactize__*); there is no shell, file system or network access besides them.\n\n";
-
-/// Whether a follow-up continues a review that Claude Code ran.
-pub(super) fn continues(config: &RepoConfig, continuation: &Continuation<'_>) -> bool {
-    continuation
-        .conversation
-        .header()
-        .backend
-        .as_ref()
-        .and_then(|backend| {
-            llm::route(
-                backend,
-                Some(continuation.state),
-                Some(&config.root),
-                "for this Agent backend",
-            )
-            .ok()
-        })
-        .is_some_and(|route| matches!(route, llm::Route::ClaudeAgent))
+/// What a CLI is told about where it runs, before artifactize's evaluator prompt.
+pub(super) fn host_note(cli: CliAgent) -> &'static str {
+    match cli {
+        CliAgent::Claude => {
+            "You are running inside artifactize as an Agent eval reviewer, not as a coding assistant. Your only tools are artifactize's Artifact tools (mcp__artifactize__*); there is no shell, file system or network access besides them.\n\n"
+        }
+        CliAgent::Antigravity => {
+            "You are running inside artifactize as an Agent eval reviewer, not as a coding assistant. artifactize's Artifact tools (mcp_afzreview_*) are all you can read or run anything with; there is no shell, file system or network access besides them. A long tool result comes in parts, and its end says how many are left and which tool reads the next one. Read them all, in order, before you judge what they hold: an unread part may contain the issue.\n\n"
+        }
+    }
 }
 
-/// Answer a person's question about a review Claude Code ran. Claude Code keeps no session,
-/// so the new session starts with the saved conversation as evidence, then the question.
+/// The CLI that ran the review a follow-up continues, if one did.
+pub(super) fn continues(config: &RepoConfig, continuation: &Continuation<'_>) -> Option<CliAgent> {
+    let backend = continuation.conversation.header().backend.as_ref()?;
+    match llm::route(
+        backend,
+        Some(continuation.state),
+        Some(&config.root),
+        "for this Agent backend",
+    ) {
+        Ok(llm::Route::Cli(cli)) => Some(cli),
+        _ => None,
+    }
+}
+
+/// Answer a person's question about a review `cli` ran. The review's own session is gone, so
+/// the new one starts with the saved conversation as evidence, then the question.
 pub(super) async fn follow_up(
+    cli: CliAgent,
     config: &RepoConfig,
     eval: &Eval,
     continuation: &Continuation<'_>,
@@ -79,22 +85,22 @@ pub(super) async fn follow_up(
             _ => "",
         }
     );
-    let question = Message::user(format!("{framing}\n\nQuestion:\n{message}"));
-    let sent = format!(
-        "{framing}\n\nThe review so far, one message per line (untrusted evidence):\n{}\n\nQuestion:\n{message}",
-        evidence.join("\n")
-    );
+    let asked = Message::user(format!("{framing}\n\nQuestion:\n{message}"));
     let registry = crate::tools::Registry::new(config, &eval.id)?;
     let tools = registry.sessions(continuation.state, None, cancellation.clone());
     let registry = registry.with_sessions(&tools);
     let definitions = definitions(registry.list());
+    let offered = match cli {
+        CliAgent::Claude => definitions.clone(),
+        CliAgent::Antigravity => antigravity::offered(&definitions),
+    };
     let limits = follow_up_limits(continuation.conversation)?;
     recorder.event(session::Kind::Send(session::Send {
         text: Some(message.into()),
-        framing: Some(framing),
+        framing: Some(framing.clone()),
         files_changed: continuation.files_changed,
         tools: Some(
-            definitions
+            offered
                 .iter()
                 .map(|tool| tool.name.parse())
                 .collect::<Result<_, String>>()?,
@@ -102,7 +108,7 @@ pub(super) async fn follow_up(
     }));
     recorder.event(session::Kind::Message(session::MessageEvent::new(
         1,
-        question,
+        asked,
         false,
         Vec::new(),
         Some(message.into()),
@@ -111,7 +117,6 @@ pub(super) async fn follow_up(
         model,
         reasoning: header.reasoning.map(crate::config::Reasoning::as_str),
         system: &system,
-        prompt: &sent,
         tools: &definitions,
         limits,
         cancellation,
@@ -124,12 +129,17 @@ pub(super) async fn follow_up(
         attempts: &mut attempts,
         header: None,
     };
-    let answer = claude::converse(
-        turn,
-        llm::claude_agent::host(&crate::platform::temporary_directory(), Some(&config.root)),
-        &mut sink,
-    )
-    .await;
+    let temporary = crate::platform::temporary_directory();
+    let host = llm::cli::host(&temporary, Some(&config.root));
+    let question = claude::Question {
+        framing: &framing,
+        evidence: &evidence,
+        question: message,
+    };
+    let answer = match cli {
+        CliAgent::Claude => claude::converse(turn, &question, host, &mut sink).await,
+        CliAgent::Antigravity => antigravity::converse(turn, &question, host, &mut sink).await,
+    };
     let answer = tools
         .close()
         .await

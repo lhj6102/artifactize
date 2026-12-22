@@ -2,7 +2,9 @@ use std::path::Path;
 
 use serde::Serialize;
 
+use super::cli::CliAgent;
 use crate::config::Backend;
+use artifactize_provider::agents;
 
 pub use artifactize_provider::llm::models::ListedModel;
 
@@ -47,7 +49,7 @@ pub async fn availability(
     repo: Option<&Path>,
 ) -> Availability {
     use super::Route;
-    use crate::auth::{claude_agent, codex};
+    use crate::auth::codex;
     use Availability::*;
     let route = match super::route(&backend, state, repo, "to list models") {
         Ok(route) => route,
@@ -63,37 +65,7 @@ pub async fn availability(
         }
     };
     match route {
-        Route::ClaudeAgent => {
-            let minimum = super::claude_agent::MINIMUM_VERSION;
-            match claude_agent::cli_version().await {
-                Ok(None) => {
-                    return CliMissing {
-                        reason: "Install Claude Code (claude).".into(),
-                    };
-                }
-                Ok(Some(version)) if version < minimum => {
-                    return CliTooOld {
-                        error: format!("Update Claude Code to {minimum} or newer."),
-                        version,
-                        required_version: minimum,
-                    };
-                }
-                Err(error) => return Failed { error },
-                Ok(Some(_)) => {}
-            }
-            match claude_agent::status().await {
-                claude_agent::Status::Missing => CliMissing {
-                    reason: "Install Claude Code (claude).".into(),
-                },
-                claude_agent::Status::SignedOut => NotSetUp {
-                    reason: "Sign in to Claude Code.".into(),
-                },
-                claude_agent::Status::Failed { error } => Failed { error },
-                claude_agent::Status::SignedIn { .. } => {
-                    Availability::listed(super::claude_agent::models().await)
-                }
-            }
-        }
+        Route::Cli(cli) => cli_availability(cli).await,
         Route::Http(route) => {
             if route.api() == artifactize_provider::llm::Api::Codex {
                 match codex::status() {
@@ -118,6 +90,75 @@ pub async fn availability(
     }
 }
 
+/// The same for an agent CLI: whether it is installed, new enough and signed in comes first.
+async fn cli_availability(cli: CliAgent) -> Availability {
+    use crate::auth::{antigravity, claude_agent};
+    use Availability::*;
+    let (installed, install, update) = match cli {
+        CliAgent::Claude => (
+            claude_agent::cli_version().await,
+            "Install Claude Code (claude).",
+            "Update Claude Code",
+        ),
+        CliAgent::Antigravity => (
+            antigravity::cli_version().await,
+            "Install the Antigravity CLI (agy).",
+            "Update the Antigravity CLI",
+        ),
+    };
+    let missing = || CliMissing {
+        reason: install.into(),
+    };
+    match installed {
+        Ok(None) => return missing(),
+        Ok(Some(version)) => {
+            if let Some(required_version) = cli.needs(&version) {
+                return CliTooOld {
+                    error: format!("{update} to {required_version} or newer."),
+                    version,
+                    required_version,
+                };
+            }
+        }
+        Err(error) => return Failed { error },
+    }
+    match cli {
+        CliAgent::Claude => match claude_agent::status().await {
+            claude_agent::Status::Missing => missing(),
+            claude_agent::Status::SignedOut => NotSetUp {
+                reason: "Sign in to Claude Code.".into(),
+            },
+            claude_agent::Status::Failed { error } => Failed { error },
+            claude_agent::Status::SignedIn { .. } => {
+                Availability::listed(super::claude_agent::models().await)
+            }
+        },
+        CliAgent::Antigravity => match antigravity::status().await {
+            antigravity::Status::Missing => missing(),
+            antigravity::Status::SignedOut => NotSetUp {
+                reason: "Sign in with `agy login`.".into(),
+            },
+            antigravity::Status::Failed { error } => Failed { error },
+            antigravity::Status::SignedIn => {
+                Availability::listed(super::antigravity::models().await)
+            }
+        },
+    }
+}
+
+/// The CLI version a Review with `agent` needs, when `installed` is older than it.
+pub fn review_needs(agent: &agents::Agent, installed: &str) -> Option<semver::Version> {
+    let cli = match agent.review {
+        agents::Review::Harness(agents::Harness::ClaudeCode) => CliAgent::Claude,
+        agents::Review::Harness(agents::Harness::Antigravity) => CliAgent::Antigravity,
+        // Codex reviews use only the CLI's sign-in.
+        agents::Review::Harness(agents::Harness::Codex) | agents::Review::ChatOnly { .. } => {
+            return None;
+        }
+    };
+    cli.needs(&installed.parse().ok()?)
+}
+
 /// `state` holds saved keys, custom providers and Codex credentials; `repo` keeps them
 /// outside the reviewed repository.
 pub async fn list(
@@ -128,7 +169,8 @@ pub async fn list(
     let route =
         super::route(&backend, state, repo, "to list models").map_err(|failure| failure.message)?;
     let models = match route {
-        super::Route::ClaudeAgent => super::claude_agent::models().await?,
+        super::Route::Cli(CliAgent::Claude) => super::claude_agent::models().await?,
+        super::Route::Cli(CliAgent::Antigravity) => super::antigravity::models().await?,
         super::Route::Http(route) => {
             let location = model_credentials(&route, state, repo);
             artifactize_provider::llm::models::list(

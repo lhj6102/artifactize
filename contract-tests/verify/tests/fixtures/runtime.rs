@@ -1,5 +1,6 @@
 //! Tiny cross-platform runtime eval; the test controls its continuation with files.
 mod acp_agent;
+mod antigravity_agent;
 mod native_agent;
 use std::{
     env, fs,
@@ -21,6 +22,9 @@ fn main() -> ExitCode {
     if executable.file_stem().and_then(|name| name.to_str()) == Some("opencode") {
         acp_agent::run(&executable);
         return ExitCode::SUCCESS;
+    }
+    if executable.file_stem().and_then(|name| name.to_str()) == Some("agy") {
+        return antigravity_agent::run();
     }
     let action = env::args().nth(1).expect("fixture action");
     match action.as_str() {

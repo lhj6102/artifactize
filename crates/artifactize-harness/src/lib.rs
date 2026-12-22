@@ -1,13 +1,16 @@
 //! Agent eval policy and execution, independent of project declarations and session storage.
 
+pub mod antigravity;
 pub mod api;
 pub mod backend;
 pub mod budgets;
 pub mod claude;
+mod cli;
 pub mod error;
 mod http;
+mod mcp;
 mod platform;
-mod stdio_mcp;
+mod usage;
 pub mod verdict;
 
 use std::future::Future;
@@ -21,6 +24,7 @@ use budgets::Limits;
 use error::Attempt;
 use verdict::Priority;
 
+pub use cli::CommandHost;
 pub use http::{FollowUp, follow_up as follow_up_http, review as review_http};
 
 /// The prepared inputs for a review. The engine builds the prompt and tool definitions.
@@ -68,7 +72,8 @@ pub trait Io: Send {
     ) -> impl Future<Output = ToolOutput> + Send;
 }
 
-/// A tool result in the shared input vocabulary of the two eval adapters.
+/// A tool result in the shared input vocabulary of the eval adapters.
+#[derive(Clone)]
 pub struct ToolOutput {
     pub failed: bool,
     pub content: Vec<Content>,
@@ -83,6 +88,7 @@ impl ToolOutput {
     }
 }
 
+#[derive(Clone)]
 pub enum Content {
     Text(String),
     Json(Value),

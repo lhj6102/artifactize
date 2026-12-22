@@ -6,11 +6,20 @@ use std::collections::BTreeMap;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::io::{AsyncRead, AsyncWrite};
 
-use crate::names::ModelId;
+use crate::{json_lines, names::ModelId};
 
-mod channel;
-pub use channel::{Channel, ChannelError};
+pub use crate::json_lines::{ChannelError, Problem};
+
+/// Claude Code's stream.
+pub type Channel<R, W> = json_lines::Channel<R, W, Line>;
+
+impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Channel<R, W> {
+    pub fn new(reader: R, writer: W) -> Self {
+        Self::of("Claude Code", reader, writer)
+    }
+}
 
 /// One line from Claude Code.
 #[derive(Debug, Deserialize)]

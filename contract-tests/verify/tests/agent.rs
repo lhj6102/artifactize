@@ -10,7 +10,12 @@ use artifactize_core::{
     types::{FailureCode, RequestStatus},
 };
 use serde_json::{Value, json};
-use std::{env, fs, path::Path, process::Command};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    process::Command,
+    time::Duration,
+};
 use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
 
@@ -782,7 +787,7 @@ async fn agent_budget_stops_a_second_tool_invocation() {
 }
 
 // A real non-eval backend name that is otherwise a syntactically valid identifier.
-const NON_EVAL_BACKEND: &str = "antigravity";
+const NON_EVAL_BACKEND: &str = "cursor";
 
 fn assert_config_rejects_backend(project: &Project, seam: &str) {
     let output = project.run(&["config", "check", "--json"]);
@@ -1009,4 +1014,245 @@ async fn cli_native_eval_invokes_its_declared_tool() {
         "GREEN"
     );
     host.close().await;
+}
+
+/// A project whose reviews run through the offline Antigravity CLI.
+struct Antigravity {
+    project: Project,
+    programs: PathBuf,
+    store: PathBuf,
+}
+
+/// Where the CLI keeps its transcripts, in the home directory.
+const TRANSCRIPTS: &str = ".gemini/antigravity-cli/brain";
+const OTHER_CONVERSATION: &str = "4cb9f585-6087-403c-ac4e-bb49b64d9d0c";
+
+/// More than the CLI passes on in one tool result, and in one message.
+const LONG_LINES: usize = 2000;
+
+impl Antigravity {
+    fn new() -> Self {
+        let project = Project::new();
+        // Four runs of the declared tool read the long file; reading parts is not a run.
+        agent_project(&project, "antigravity", 4);
+        let outside = project.repo.parent().unwrap();
+        let (programs, store) = (outside.join("bin"), outside.join("agy-store"));
+        fs::create_dir(&programs).unwrap();
+        // Another conversation's transcript, which is none of a review's business.
+        fs::create_dir_all(
+            store
+                .join("home")
+                .join(TRANSCRIPTS)
+                .join(OTHER_CONVERSATION),
+        )
+        .unwrap();
+        platform::program_alias(
+            Path::new(env!("CARGO_BIN_EXE_verify-contract-fixture")),
+            &programs,
+            "agy",
+        );
+        Self {
+            project,
+            programs,
+            store,
+        }
+    }
+
+    fn command(&self, scenario: &str) -> Command {
+        let mut command = self.project.command();
+        command
+            .env("PATH", &self.programs)
+            .env("HOME", self.store.join("home"))
+            .env("USERPROFILE", self.store.join("home"))
+            .env("GEMINI_API_KEY", "never-used")
+            .env("CONTRACT_AGY_STORE", &self.store)
+            .env("CONTRACT_AGY_SCENARIO", scenario);
+        command
+    }
+
+    /// The one request of a review that goes as `scenario` says.
+    fn review(&self, scenario: &str) -> Value {
+        let output = checked_output(
+            self.command(scenario)
+                .args(["verify", "--all", "--force", "--wait", "--json"]),
+        );
+        let run = json_output(&output);
+        run["requests"][0].clone()
+    }
+
+    fn assert_deleted(&self, scenario: &str) {
+        assert_eq!(
+            fs::read_dir(self.store.join("conversations"))
+                .unwrap()
+                .count(),
+            0,
+            "VE-ANTIGRAVITY-WHOLE: a review that ends as {scenario:?} leaves no conversation"
+        );
+        let transcripts: Vec<_> = fs::read_dir(self.store.join("home").join(TRANSCRIPTS))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            transcripts,
+            [OTHER_CONVERSATION],
+            "VE-ANTIGRAVITY-WHOLE: {scenario:?} removes its own transcript and no other"
+        );
+    }
+}
+
+#[tokio::test]
+async fn antigravity_reads_a_long_result_whole_and_its_follow_up_the_whole_review() {
+    let review = Antigravity::new();
+    let content: String = (0..LONG_LINES)
+        .map(|line| format!("line {line}: 근거 {}\n", "evidence ".repeat(8)))
+        .collect();
+    fs::write(review.project.repo.join("target/content.txt"), &content).unwrap();
+
+    let request = review.review("complete");
+    assert_eq!(
+        request["status"], "GREEN",
+        "VE-ANTIGRAVITY-WHOLE: {request}"
+    );
+    assert_eq!(
+        fs::read_to_string(review.store.join("seen")).unwrap(),
+        content,
+        "VE-ANTIGRAVITY-WHOLE: the model gets every byte of a long tool result, in order"
+    );
+    assert_eq!(
+        request["usage"][0]["usage"]["inputTokens"], 1100,
+        "VE-OWN-RECORDS: input tokens include those read from the provider's cache"
+    );
+    review.assert_deleted("complete");
+
+    let id = request["id"].as_str().unwrap();
+    let output = checked_output(review.command("complete").args([
+        "session",
+        "send",
+        id,
+        "What did you read?",
+        "--json",
+    ]));
+    assert_eq!(
+        json_output(&output)["answer"],
+        "I read it all.",
+        "{output:?}"
+    );
+    let evidence = fs::read_to_string(review.store.join("evidence")).unwrap();
+    for line in [0, LONG_LINES / 2, LONG_LINES - 1] {
+        assert!(
+            evidence.contains(&format!("line {line}: 근거")),
+            "VE-ANTIGRAVITY-WHOLE: a follow-up reaches line {line} of the saved review"
+        );
+    }
+    review.assert_deleted("follow-up");
+}
+
+#[tokio::test]
+async fn an_antigravity_verdict_counts_only_once_every_part_was_delivered() {
+    let review = Antigravity::new();
+    let content: String = (0..500)
+        .map(|line| format!("line {line}: {}\n", "evidence ".repeat(8)))
+        .collect();
+    fs::write(review.project.repo.join("target/content.txt"), &content).unwrap();
+
+    let request = review.review("hasty");
+    assert_eq!(
+        (
+            &request["status"],
+            &request["result"]["issues"][0]["reason"]
+        ),
+        (&json!("RED"), &json!("Found in the last part.")),
+        "VE-ANTIGRAVITY-WHOLE: the verdict on the whole result is recorded: {request}"
+    );
+    assert_eq!(
+        fs::read_to_string(review.store.join("seen")).unwrap(),
+        content,
+        "VE-ANTIGRAVITY-WHOLE: the model gets what it left unread"
+    );
+    let host = Host::start(review.project.command(), false, None).await;
+    let id = request["id"].as_str().unwrap();
+    let session = read_verify_session(&review.project, &host, id).await;
+    assert!(
+        session.to_string().contains("line 499: "),
+        "VE-OWN-RECORDS: the saved conversation shows what was delivered"
+    );
+    host.close().await;
+    review.assert_deleted("hasty");
+}
+
+#[test]
+fn an_antigravity_transcript_behind_a_link_is_left_alone_and_the_verdict_stands() {
+    let review = Antigravity::new();
+    let transcripts = review.store.join("home").join(TRANSCRIPTS);
+    let elsewhere = review.store.join("elsewhere");
+    fs::rename(&transcripts, &elsewhere).unwrap();
+    platform::folder_link(&elsewhere, &transcripts);
+    assert_eq!(review.review("complete")["status"], "GREEN");
+    assert_eq!(
+        fs::read_dir(&elsewhere).unwrap().count(),
+        2,
+        "VE-ANTIGRAVITY-WHOLE: only the CLI's own directory layout is touched"
+    );
+}
+
+#[test]
+fn antigravity_reviews_on_missing_evidence_fail_and_leave_no_conversation() {
+    let review = Antigravity::new();
+    for (scenario, code, reason) in [
+        ("unconnected", "PROVIDER_ERROR", "did not connect"),
+        ("unstructured", "INVALID_RESULT", "structured verdict"),
+        ("cut", "PROVIDER_ERROR", "cut the result"),
+        ("compacted", "PROVIDER_ERROR", "summarized the conversation"),
+        ("quota", "QUOTA", "Resets in 3h."),
+    ] {
+        let request = review.review(scenario);
+        assert_eq!(
+            (&request["status"], &request["errorCode"]),
+            (&json!("ERROR"), &json!(code)),
+            "VE-ANTIGRAVITY-WHOLE: {scenario}: {request}"
+        );
+        assert!(
+            request["error"]
+                .as_str()
+                .is_some_and(|error| error.contains(reason)),
+            "VE-ANTIGRAVITY-WHOLE: {scenario} says why: {request}"
+        );
+        review.assert_deleted(scenario);
+    }
+}
+
+#[tokio::test]
+async fn cancelling_an_antigravity_review_stops_it_and_deletes_its_conversation() {
+    // During the review, and before the CLI has named the conversation it saved.
+    for scenario in ["hang", "slow-start"] {
+        cancel_antigravity(scenario).await;
+    }
+}
+
+async fn cancel_antigravity(scenario: &str) {
+    let review = Antigravity::new();
+    let output = checked_output(review.command(scenario).args(["verify", "--all", "--json"]));
+    let run = json_output(&output)["run"].as_str().unwrap().to_owned();
+    let ready = review.store.join("ready");
+    tokio::time::timeout(WATCHDOG, async {
+        while !ready.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the CLI runs the review");
+    review
+        .project
+        .json("VE-ANTIGRAVITY-WHOLE", &["run", "cancel", &run]);
+    fs::write(review.store.join("cancelled"), "").unwrap();
+    let settled = runs::wait(
+        &review.project.context(),
+        &run.parse().unwrap(),
+        Some(WATCHDOG),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(settled.state, runs::State::Cancelled);
+    review.assert_deleted(scenario);
 }

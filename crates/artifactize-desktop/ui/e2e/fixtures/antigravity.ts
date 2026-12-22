@@ -5,7 +5,7 @@ import { folderHoldsCommand, nodeProgram, samePath, withPathFirst, writeNodeComm
 import { copyFile, makeDirectory, nativePath, readTextIfExists, suitePath, writeText, type NativePath } from "../portable.ts";
 import type { Fixture } from "./repo.ts";
 
-export { AGY_ANSWER, AGY_COMMAND, AGY_COMMAND_ANSWER, AGY_COMMAND_EXIT, AGY_COMMAND_OUTPUT, AGY_COMMAND_TITLE, AGY_MODELS, AGY_PARTIAL, AGY_PERMISSION_FILES, AGY_PERMISSION_OPTIONS, AGY_PERMISSION_PROMPT, AGY_PERMISSION_TITLE, AGY_PROMPT, agyChose, SIGN_IN_CODE, SIGN_IN_URL } from "./agy-protocol.ts";
+export { AGY_ANSWER, AGY_COMMAND, AGY_COMMAND_ANSWER, AGY_COMMAND_EXIT, AGY_COMMAND_OUTPUT, AGY_COMMAND_TITLE, AGY_MODELS, AGY_PARTIAL, AGY_PERMISSION_FILES, AGY_PERMISSION_OPTIONS, AGY_PERMISSION_PROMPT, AGY_PERMISSION_TITLE, AGY_PROMPT, AGY_REVIEW_MODEL, agyChose, SIGN_IN_CODE, SIGN_IN_URL } from "./agy-protocol.ts";
 import { SIGN_IN_URL } from "./agy-protocol.ts";
 
 /** The stand-in's own files, copied into `program`: an ACP preset runs no entry code held in a

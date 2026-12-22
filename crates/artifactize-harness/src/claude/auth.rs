@@ -7,37 +7,25 @@
 //! when the browser did not, and then waits until the browser returns to it or the code that
 //! URL's page shows is written to its input.
 
-use std::{io, path::Path, time::Duration};
+use std::{io, time::Duration};
 
 use serde::Deserialize;
 use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncWriteExt, BufReader},
     sync::oneshot,
     time::Instant,
 };
-use tokio_util::sync::CancellationToken;
 
-use super::{command, shown};
-use crate::platform::{self, Environment, ProcessOutcome};
+use super::command::CLI;
+pub use crate::cli::CommandHost as Host;
+use crate::platform::{self, ProcessOutcome, ProgramLineError, ProgramLines};
 
-/// Auth commands run outside the project with the same user environment as the eval.
-pub struct Host<'a> {
-    pub directory: &'a Path,
-    pub environment: Environment,
-}
-
-/// `claude auth status` reads local files and answers at once; a stalled one is stopped well
-/// before a person would give up on Settings.
-const ASK_TIMEOUT: Duration = Duration::from_secs(25);
 /// Give a person ten minutes to sign in, which on claude.ai may include a code sent by
 /// email, without leaving Claude Code waiting indefinitely.
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// Keep this much of what Claude Code writes, for the error it fails with; it writes a few
 /// lines.
 const KEPT_BYTES: usize = 16 * 1024;
-
-/// Read Claude Code's stderr a page at a time: it writes a few lines.
-const READ_CHUNK: usize = 4096;
 
 const MISSING: &str =
     "Claude Code (`claude`) is not on PATH; install it to use the claude backend.";
@@ -72,145 +60,14 @@ struct Reported {
     subscription_type: Option<String>,
 }
 
-struct Output {
-    status: ProcessOutcome,
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
-}
-
-/// A descendant outside the group may hold a pipe after cleanup. Keep the wait bounded.
-const OUTPUT_CLOSE_GRACE: Duration = Duration::from_secs(5);
-
-#[derive(Debug, thiserror::Error)]
-enum AskError {
-    #[error("process could not be spawned: {0}")]
-    Spawn(#[source] io::Error),
-    #[error("process supervision failed: {0}")]
-    Wait(#[source] io::Error),
-    #[error("process cleanup could not be confirmed: {0}")]
-    Cleanup(#[source] io::Error),
-    #[error("process timed out")]
-    Timeout,
-    #[error("process output could not be captured: {0}; the process had ended ({1})")]
-    Capture(String, ProcessOutcome),
-}
-
-impl Host<'_> {
-    fn command(self, args: &[&str], input: bool) -> io::Result<platform::Command> {
-        platform::command(
-            command::PROGRAM,
-            args,
-            self.directory,
-            &command::environment(self.environment),
-            input,
-        )
-    }
-}
-
-async fn prefix(
-    mut pipe: impl AsyncRead + Unpin,
-    name: &str,
-    gone: &CancellationToken,
-) -> Result<Vec<u8>, String> {
-    let mut output = Vec::new();
-    let mut buffer = [0; READ_CHUNK];
-    let mut grace = None;
-    loop {
-        let count = if let Some(deadline) = grace {
-            tokio::time::timeout_at(deadline, pipe.read(&mut buffer))
-                .await
-                .map_err(|_| format!("{name} was still open {}s after the process group was gone, so a process outside the group holds it", OUTPUT_CLOSE_GRACE.as_secs()))?
-        } else {
-            tokio::select! {
-                biased;
-                result = pipe.read(&mut buffer) => result,
-                _ = gone.cancelled() => {
-                    grace = Some(Instant::now() + OUTPUT_CLOSE_GRACE);
-                    continue;
-                }
-            }
-        }.map_err(|error| format!("{name} could not be read: {error}"))?;
-        if count == 0 {
-            return Ok(output);
-        }
-        output.extend_from_slice(&buffer[..count.min(KEPT_BYTES - output.len())]);
-    }
-}
-
-async fn capture(host: Host<'_>, args: &[&str]) -> Result<Output, AskError> {
-    let deadline = Instant::now() + ASK_TIMEOUT;
-    let command = host.command(args, false).map_err(AskError::Spawn)?;
-    let mut child = platform::spawn_now(command)
-        .await
-        .map_err(AskError::Spawn)?;
-    let stdout = child.stdout().take().expect("stdout is piped");
-    let stderr = child.stderr().take().expect("stderr is piped");
-    let gone = CancellationToken::new();
-    let wait = async {
-        let status = tokio::select! {
-            biased;
-            _ = tokio::time::sleep_until(deadline) => Err(AskError::Timeout),
-            status = child.wait() => status.map_err(AskError::Wait),
-        };
-        let cleanup = if status.is_err() {
-            platform::terminate(&mut child).await
-        } else {
-            child.cleanup().await.map(|_| ())
-        };
-        gone.cancel();
-        cleanup.map_err(AskError::Cleanup)?;
-        status
-    };
-    let (status, stdout, stderr) = tokio::join!(
-        wait,
-        prefix(stdout, "stdout", &gone),
-        prefix(stderr, "stderr", &gone)
-    );
-    let status = status?;
-    match (stdout, stderr) {
-        (Ok(stdout), Ok(stderr)) => Ok(Output {
-            status,
-            stdout,
-            stderr,
-        }),
-        (Err(error), Ok(_)) | (Ok(_), Err(error)) => Err(AskError::Capture(error, status)),
-        (Err(stdout), Err(stderr)) => Err(AskError::Capture(format!("{stdout}; {stderr}"), status)),
-    }
-}
-
-/// Run `claude` with `args` to its end; `None` when it is not on `PATH`.
-async fn ask(host: Host<'_>, args: &[&str]) -> Result<Option<Output>, String> {
-    match capture(host, args).await {
-        Ok(output) => Ok(Some(output)),
-        Err(AskError::Spawn(error)) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(AskError::Timeout) => Err(format!(
-            "Claude Code did not answer within {} seconds.",
-            ASK_TIMEOUT.as_secs()
-        )),
-        Err(error) => Err(format!("Cannot run Claude Code: {error}.")),
-    }
-}
-
 /// Identify the installed native executable without opening a session or signing in.
 pub async fn cli_version(host: Host<'_>) -> Result<Option<semver::Version>, String> {
-    let Some(output) = ask(host, &["--version"]).await? else {
-        return Ok(None);
-    };
-    output
-        .status
-        .success()
-        .then(|| platform::output_text(&output.stdout))
-        .and_then(|text| {
-            text.split_whitespace()
-                .find_map(|word| semver::Version::parse(word.trim_start_matches('v')).ok())
-        })
-        .map(Some)
-        .ok_or_else(|| "Cannot read the Claude Code version (`claude --version`).".into())
+    CLI.version(host).await
 }
 
 /// Ask Claude Code whether it is signed in (`claude auth status --json`).
 pub async fn status(host: Host<'_>) -> Status {
-    match ask(host, &["auth", "status", "--json"]).await {
+    match CLI.ask(host, &["auth", "status", "--json"]).await {
         Ok(None) => Status::Missing,
         Ok(Some(output)) => read_status(&output.stdout, &output.stderr, &output.status),
         Err(error) => Status::Failed { error },
@@ -230,31 +87,18 @@ fn read_status(stdout: &[u8], stderr: &[u8], ended: &ProcessOutcome) -> Status {
         },
         Ok(_) => Status::SignedOut,
         Err(_) => Status::Failed {
-            error: failure("could not report its sign-in", stdout, stderr, ended),
+            error: CLI.said("could not report its sign-in", stdout, stderr, ended),
         },
-    }
-}
-
-/// Why Claude Code failed to `doing`: what it wrote on stderr, else on stdout, else how it
-/// ended.
-fn failure(doing: &str, stdout: &[u8], stderr: &[u8], ended: &ProcessOutcome) -> String {
-    let said = [stderr, stdout]
-        .into_iter()
-        .map(|bytes| shown(&crate::platform::output_text(bytes)))
-        .find(|text| !text.is_empty());
-    match said {
-        Some(said) => format!("Claude Code {doing}: {said}"),
-        None => format!("Claude Code {doing}; it ended with {}.", ended),
     }
 }
 
 /// Sign Claude Code out (`claude auth logout`).
 pub async fn logout(host: Host<'_>) -> Result<(), String> {
-    let output = ask(host, &["auth", "logout"]).await?.ok_or(MISSING)?;
+    let output = CLI.ask(host, &["auth", "logout"]).await?.ok_or(MISSING)?;
     if output.status.success() {
         Ok(())
     } else {
-        Err(failure(
+        Err(CLI.said(
             "could not sign out",
             &output.stdout,
             &output.stderr,
@@ -287,25 +131,6 @@ fn url_in(line: &str) -> Option<url::Url> {
     line[start..].split_whitespace().next()?.parse().ok()
 }
 
-/// Read `reader` to its end, keeping its last [`KEPT_BYTES`].
-async fn tail(reader: Option<impl AsyncRead + Unpin>) -> Vec<u8> {
-    let Some(mut reader) = reader else {
-        return Vec::new();
-    };
-    let mut kept = Vec::new();
-    let mut buffer = [0; READ_CHUNK];
-    while let Ok(count) = reader.read(&mut buffer).await {
-        if count == 0 {
-            break;
-        }
-        kept.extend_from_slice(&buffer[..count]);
-        if kept.len() > KEPT_BYTES {
-            kept.drain(..kept.len() - KEPT_BYTES);
-        }
-    }
-    kept
-}
-
 /// The sign-in behind `login claude-agent` for any interface: run `claude auth login`, give
 /// `show` the URL it prints once it has opened the browser, and write a code arriving on
 /// `pasted` to its input. It ends when Claude Code exits, signed in or with its error, or
@@ -317,7 +142,7 @@ pub async fn login_with(
     show: impl FnOnce(&Prompt),
 ) -> Result<(), String> {
     let deadline = Instant::now() + LOGIN_TIMEOUT;
-    let command = host.command(&["auth", "login"], true);
+    let command = CLI.command(host, &["auth", "login"], true);
     let spawned = match command {
         Ok(command) => platform::spawn_windowless(command).await,
         Err(error) => Err(error),
@@ -333,33 +158,28 @@ pub async fn login_with(
     };
     let mut input = child.stdin().take().expect("stdin is piped");
     let stdout = child.stdout().take().expect("stdout is piped");
-    let stderr = child.stderr().take();
+    let stderr = child.stderr().take().expect("stderr is piped");
     let signing_in = async {
-        let mut reader = BufReader::new(stdout);
-        let mut bytes = Vec::new();
-        let mut said = Vec::new();
+        let mut lines = ProgramLines::new(BufReader::new(stdout), KEPT_BYTES);
+        let mut said = String::new();
         let mut show = Some(show);
         // The URL comes first; what follows is kept for the error Claude Code may end with.
-        while reader
-            .read_until(b'\n', &mut bytes)
-            .await
-            .map_err(|error| format!("Cannot read Claude Code's sign-in output: {error}."))?
-            > 0
-        {
-            let line = crate::platform::output_line(&bytes);
-            let text = crate::platform::output_text(line);
-            if let Some(url) = url_in(&text)
+        while let Some(line) = lines.next_line().await.map_err(|error| match error {
+            ProgramLineError::Read(error) => {
+                format!("Cannot read Claude Code's sign-in output: {error}.")
+            }
+            ProgramLineError::TooLong => "Claude Code wrote an oversized sign-in line.".into(),
+        })? {
+            if let Some(url) = url_in(&line)
                 && let Some(show) = show.take()
             {
                 show(&Prompt { url });
             } else {
-                said.extend_from_slice(line);
-                said.push(b'\n');
+                said.push_str(&line);
                 if said.len() > KEPT_BYTES {
-                    said.drain(..said.len() - KEPT_BYTES);
+                    said.drain(..said.ceil_char_boundary(said.len() - KEPT_BYTES));
                 }
             }
-            bytes.clear();
         }
         Ok(said)
     };
@@ -383,7 +203,7 @@ pub async fn login_with(
     let (said, errors, exited) = tokio::select! {
         biased;
         ended = async {
-            tokio::try_join!(signing_in, async { Ok(tail(stderr).await) }, async {
+            tokio::try_join!(signing_in, async { Ok(platform::output_end(stderr, KEPT_BYTES).await) }, async {
                 child.wait_leader().await.map_err(|error| format!("Cannot wait for Claude Code: {error}."))
             })
         } => ended?,
@@ -399,7 +219,7 @@ pub async fn login_with(
     if exited.success() {
         Ok(())
     } else {
-        Err(failure("could not sign in", &said, &errors, &exited))
+        Err(CLI.said("could not sign in", said.as_bytes(), &errors, &exited))
     }
 }
 

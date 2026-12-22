@@ -44,7 +44,7 @@ Most `artifactize` subcommands accept `--repo PATH`, `--state-dir PATH`, and `--
 | `cache show KEY` | `--history` | Prints cached record JSON for 64-hex `KEY`. | `0` (`4` missing) |
 | `cache rm KEY` | — | Deletes local cache records for `KEY`. | `0` |
 | `provider` | `list`, `add NAME (--alias P \| --api openai-responses\|openai-chat\|anthropic\|gemini --url URL [--key])`, `remove NAME` | Manages custom providers that Agent evals and direct Chat models can use. | `0` |
-| `models BACKEND` | `claude`, `codex`, an API provider or a custom provider | Lists available model IDs and display names from the backend. | `0` |
+| `models BACKEND` | `claude`, `codex`, `antigravity`, an API provider or a custom provider | Lists available model IDs and display names from the backend. | `0` |
 | `remote` | `login [--share summary\|full]`, `status`, `push [--dry-run]`, `logout`, `rm KEY` | Signs in with GitHub, checks status, previews or publishes eligible results, signs out, or deletes a record for the 64-hex `KEY` (owner only). See [Team Review Store and CI](../guides/team-and-ci.md). | `0` on success |
 | `remote team` | `create NAME`, `list`, `use NAME_OR_ID`, `join CODE`, `members`, `leave` | Creates or joins a team and selects it, lists or selects teams, lists members of the selected team, or leaves it. | `0` on success |
 | `remote team` (owner) | `delete NAME_OR_ID`, `invite`, `role LOGIN owner\|member`, `remove LOGIN [--purge]` | Deletes a team, issues a single-use invite, changes a member's role, or removes a member from the selected team. `--purge` also deletes records that member published. | `0` on success |

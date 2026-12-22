@@ -125,8 +125,8 @@ pub enum Details {
         #[serde(rename = "testAuthEndpoint", skip_serializing_if = "Option::is_none")]
         test_auth_endpoint: Option<llm::TestEndpoint>,
     },
-    /// Claude Code's executable on `PATH`, or `null` without one.
-    ClaudeAgent {
+    /// An agent CLI's executable on `PATH`, or `null` without one.
+    Cli {
         #[serde(with = "crate::platform::path_serde::option")]
         program: Option<PathBuf>,
     },
@@ -371,30 +371,48 @@ pub async fn doctor(state: Option<&Path>, repo: Option<&Path>) -> Result<DoctorR
     }
     let (status, message, details) = codex();
     report.add("codex", status, &message, details);
-    // Offline: only where `claude` is; its login and version are checked when a review or a
-    // model listing starts it.
-    match crate::platform::program::resolve(
-        std::path::Path::new(llm::claude_agent::command::PROGRAM),
-        &crate::platform::temporary_directory(),
-    ) {
-        Ok(program) => report.add(
-            "claude",
+    // Offline: only where these CLIs are; their login and version are checked when a review
+    // or a model listing starts them.
+    let on_path = |program: &str| {
+        crate::platform::program::resolve(
+            std::path::Path::new(program),
+            &crate::platform::temporary_directory(),
+        )
+        .ok()
+    };
+    let (status, message, program) = match on_path(llm::claude_agent::command::PROGRAM) {
+        Some(program) => (
             CheckStatus::Pass,
-            &format!(
+            format!(
                 "Claude Code is on PATH: {}; it signs in on its own (`claude auth status`).",
                 crate::platform::path_text(&program)
             ),
-            Details::ClaudeAgent {
-                program: Some(program),
-            },
+            Some(program),
         ),
-        Err(_) => report.add(
-            "claude",
+        None => (
             CheckStatus::Warn,
-            "Claude Code (`claude`) is not on PATH; the claude backend needs it, signed in with `claude auth login`.",
-            Details::ClaudeAgent { program: None },
+            "Claude Code (`claude`) is not on PATH; the claude backend needs it, signed in with `claude auth login`.".into(),
+            None,
         ),
-    }
+    };
+    report.add("claude", status, &message, Details::Cli { program });
+    let (status, message, program) = match on_path(llm::antigravity::PROGRAM) {
+        Some(program) => (
+            CheckStatus::Pass,
+            format!(
+                "The Antigravity CLI is on PATH: {}; it signs in on its own (`agy login`). The antigravity backend is experimental and needs version {} or newer.",
+                crate::platform::path_text(&program),
+                llm::antigravity::MINIMUM_VERSION
+            ),
+            Some(program),
+        ),
+        None => (
+            CheckStatus::Warn,
+            "The Antigravity CLI (`agy`) is not on PATH; only the experimental antigravity backend needs it, signed in with `agy login`.".into(),
+            None,
+        ),
+    };
+    report.add("antigravity", status, &message, Details::Cli { program });
     // Offline: configuration and token storage only; `remote status` checks reachability.
     match auth::remote::remote(Some(&state), repo) {
         Ok(None) => report.add(

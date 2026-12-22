@@ -10,8 +10,10 @@ pub enum Api {
     Anthropic,
     Gemini,
     Codex,
-    /// The user's own Claude Code, run as a subprocess (`llm::claude_agent`).
+    /// The user's own Claude Code, run as a subprocess (`claude`).
     ClaudeAgent,
+    /// The user's own Antigravity CLI, run as a subprocess (`antigravity`).
+    Antigravity,
 }
 
 impl From<Provider> for Api {
@@ -22,6 +24,7 @@ impl From<Provider> for Api {
             Provider::Gemini => Self::Gemini,
             Provider::Codex => Self::Codex,
             Provider::ClaudeAgent => Self::ClaudeAgent,
+            Provider::Antigravity => Self::Antigravity,
         }
     }
 }
@@ -56,7 +59,7 @@ impl Api {
             Self::Anthropic => HttpApi::Anthropic,
             Self::Gemini => HttpApi::Gemini,
             Self::Codex => HttpApi::Codex,
-            Self::ClaudeAgent => return None,
+            Self::ClaudeAgent | Self::Antigravity => return None,
         })
     }
 
@@ -88,7 +91,10 @@ pub fn parameters_unchecked(api: Api, reasoning: Option<&str>, session: &str) ->
     if let Some(api) = api.http() {
         return artifactize_provider::llm::Client::parameters_unchecked(api, reasoning, session);
     }
-    let mut value = json!({"thinking":"adaptive", "thinkingDisplay":"summarized"});
+    let mut value = match api {
+        Api::ClaudeAgent => json!({"thinking":"adaptive", "thinkingDisplay":"summarized"}),
+        _ => json!({}),
+    };
     if let Some(effort) = reasoning {
         value["effort"] = json!(effort);
     }

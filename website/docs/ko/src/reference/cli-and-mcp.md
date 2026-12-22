@@ -44,7 +44,7 @@ Verify와 Review에는 `artifactize`를, Chat에는 [`artifactize-chat`](#chat-c
 | `cache show KEY` | `--history` | 64자리 16진수 `KEY`의 캐시 기록을 JSON으로 출력합니다. | `0` (`4` 기록 없음) |
 | `cache rm KEY` | — | 해당 `KEY`의 로컬 캐시 기록을 삭제합니다. | `0` |
 | `provider` | `list`, `add NAME (--alias P \| --api openai-responses\|openai-chat\|anthropic\|gemini --url URL [--key])`, `remove NAME` | Agent eval과 Chat의 직접 연결에 쓸 사용자 지정 프로바이더를 관리합니다. | `0` |
-| `models BACKEND` | `claude`, `codex`, API 프로바이더나 사용자 지정 프로바이더 이름 | 해당 백엔드에서 사용할 수 있는 모델 ID와 표시 이름을 나열합니다. | `0` |
+| `models BACKEND` | `claude`, `codex`, `antigravity`, API 프로바이더나 사용자 지정 프로바이더 이름 | 해당 백엔드에서 사용할 수 있는 모델 ID와 표시 이름을 나열합니다. | `0` |
 | `remote` | `login [--share summary\|full]`, `status`, `push [--dry-run]`, `logout`, `rm KEY` | GitHub로 로그인하거나 로그아웃하고, 연결 상태를 확인하거나, 업로드할 결과를 미리 보고 올립니다. `rm`은 16진수 64자리 재사용 키 `KEY`의 기록을 삭제합니다(소유자만 가능). [팀 리뷰 저장소와 CI](../guides/team-and-ci.md)를 참고하세요. | 성공 시 `0` |
 | `remote team` | `create NAME`, `list`, `use NAME_OR_ID`, `join CODE`, `members`, `leave` | 팀을 만들거나 가입하면 그 팀을 사용합니다. 소속 팀 목록을 보거나 팀을 선택하고, 선택한 팀의 팀원 목록을 보거나 팀에서 나갈 수도 있습니다. | 성공 시 `0` |
 | `remote team` (소유자) | `delete NAME_OR_ID`, `invite`, `role LOGIN owner\|member`, `remove LOGIN [--purge]` | 팀을 삭제하거나, 선택한 팀의 일회용 초대를 발급하고 팀원 역할을 바꾸거나 팀원을 내보냅니다. `--purge`를 지정하면 해당 팀원이 올린 기록도 삭제합니다. | 성공 시 `0` |

@@ -6,13 +6,18 @@ use std::{collections::BTreeMap, ffi::OsString};
 
 use serde_json::{Value, json};
 
-use crate::platform;
+use crate::{cli::Cli, platform};
 
 /// Claude Code's executable, found on `PATH`.
 pub const PROGRAM: &str = "claude";
+pub(crate) const CLI: Cli = Cli {
+    program: PROGRAM,
+    name: "Claude Code",
+    environment,
+};
 /// The MCP server artifactize hosts in this process; Claude Code names its tools
 /// `mcp__artifactize__<tool>`.
-pub const SERVER: &str = crate::stdio_mcp::NAME;
+pub const SERVER: &str = crate::mcp::NAME;
 
 /// What one Claude Code session is started with. A probe sets no model and offers no tools.
 #[derive(Debug, Default)]

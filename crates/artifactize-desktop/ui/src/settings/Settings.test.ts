@@ -80,7 +80,7 @@ const AGENTS: AgentInfo[] = [
     installUrl: "https://docs.anthropic.com/en/docs/claude-code/setup",
     signIn: { kind: "commands" },
     chat: { kind: "bundled" },
-    review: { kind: "harness" },
+    review: { kind: "harness", experimental: false },
   },
   {
     id: "codex",
@@ -91,7 +91,18 @@ const AGENTS: AgentInfo[] = [
     installUrl: "https://developers.openai.com/codex/cli",
     signIn: { kind: "commands" },
     chat: { kind: "bundled" },
-    review: { kind: "harness" },
+    review: { kind: "harness", experimental: false },
+  },
+  {
+    id: "antigravity",
+    name: "Antigravity",
+    program: "agy",
+    keptBy: "Antigravity CLI",
+    supportsUpdate: true,
+    installUrl: "https://antigravity.google/",
+    signIn: { kind: "acp" },
+    chat: { kind: "native", command: "agy acp" },
+    review: { kind: "harness", experimental: true },
   },
   {
     id: "opencode",
@@ -135,7 +146,7 @@ const REGISTRY_SPEC: ChatRegistryInstallSpec = {
   buildScriptsAllowed: false,
 };
 
-const CLI = (program: string) => ({ path: `/fixture/bin/${program}`, version: "2.1.0", requiredVersion: null });
+const CLI = (program: string) => ({ path: `/fixture/bin/${program}`, version: "2.1.0", requiredVersion: null, reviewNeeds: null });
 
 type Calls = { cmd: string; args: Record<string, unknown> }[];
 
@@ -200,7 +211,8 @@ function backend(
   const statuses: Record<string, AgentStatus> = {
     claude: { ...CLI("claude"), state: "signedOut" },
     codex: { ...CLI("codex"), state: "signedIn", account: "a@example.com" },
-    opencode: { path: null, version: null, requiredVersion: null, state: "missing" },
+    antigravity: { path: null, version: null, requiredVersion: null, reviewNeeds: null, state: "missing" },
+    opencode: { path: null, version: null, requiredVersion: null, reviewNeeds: null, state: "missing" },
     ...options.statuses,
   };
   let installed: ChatAgentCatalogEntry | null = null;
@@ -288,6 +300,7 @@ function backend(
         return [
           entry("claude", "Claude", "claude"),
           entry("codex", "Codex", "codex"),
+          entry("antigravity", "Antigravity", "agy"),
           entry("opencode", "OpenCode", "opencode"),
           ...(installed ? [installed] : []),
         ];
@@ -295,7 +308,7 @@ function backend(
         return [];
       case "chat_agent_probe": {
         const agent = payload.agent as string;
-        if (agent === "opencode") return { kind: "missing", reason: "opencode is not installed." };
+        if (agent === "opencode" || (agent === "antigravity" && statuses[agent].state === "missing")) return { kind: "missing", reason: `${agent} is not installed.` };
         if (agent === installed?.id && options.acpSignIn && !acpSignedIn) {
           return {
             kind: "notSetUp", executable: "/fixture/bin/fixture-acp", version: "0.9.1", reason: "Sign in to Fixture ACP.", loginAction: "",
@@ -608,6 +621,21 @@ describe("Settings", () => {
     expect(screen.getByTestId("agent-state").textContent).toBe("Not signed in");
   });
 
+  it("marks an experimental Review, and keeps Chat ready while the CLI is too old for Review alone", async () => {
+    const signedIn = (version: string, reviewNeeds: string | null): AgentStatus => ({ ...CLI("agy"), version, reviewNeeds, state: "signedIn", account: null });
+    let status = signedIn("1.5.14", "1.6.2");
+    backend({ readStatus: (id, stored) => (id === "antigravity" ? status : stored) });
+    renderHosted(Settings, { active: true });
+    await choose("Antigravity");
+    await waitFor(() => expect(rowText("Antigravity")).toBe("Connected Antigravity Chat (Review)"));
+    expect(screen.getByTestId("agent-state").textContent).toBe("Signed in");
+    expect(fact("Review")).toBe("artifactize harness · experimental; needs 1.6.2");
+    status = signedIn("1.6.2", null);
+    await fireEvent.click(screen.getByRole("button", { name: "Check again" }));
+    await waitFor(() => expect(rowText("Antigravity")).toBe("Connected Antigravity Chat Review"));
+    expect(fact("Review")).toBe("artifactize harness · experimental");
+  });
+
   it("points a missing CLI to its install page and a terminal-only sign-in to its command", async () => {
     const calls = backend({ statuses: { opencode: { ...CLI("opencode"), state: "signedOut" } } });
     renderHosted(Settings, { active: true });
@@ -649,7 +677,7 @@ describe("Settings", () => {
   });
 
   it("signs a Registry agent in with the way it offers over ACP, then reads its Chat again", async () => {
-    const calls = backend({ acpSignIn: true, prompt: async () => ({ path: null, version: null, requiredVersion: null, state: "signedIn", account: null }) });
+    const calls = backend({ acpSignIn: true, prompt: async () => ({ path: null, version: null, requiredVersion: null, reviewNeeds: null, state: "signedIn", account: null }) });
     renderHosted(Settings, { active: true });
     await choose("Add from Registry");
     await fireEvent.click(await screen.findByRole("button", { name: /Fixture ACP/ }));

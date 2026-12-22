@@ -9,6 +9,8 @@ export const AGY_ANSWER = `${AGY_PARTIAL} over ACP.`;
 export const AGY_LINK = "https://example.com/fixture-models";
 export const AGY_IMAGE = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
 export const AGY_MODELS = [{ value: "fixture-flash", name: "Fixture Flash" }, { value: "fixture-pro", name: "Fixture Pro" }];
+/** The model `agy models` lists for Review, one line for each of its efforts. */
+export const AGY_REVIEW_MODEL = { value: "fixture-review", name: "Fixture Review", efforts: ["High", "Low"] };
 /** A prompt the stand-in answers only after asking to edit a file, as a tool call does. */
 export const AGY_PERMISSION_PROMPT = "Fix the release notes.";
 export const AGY_PERMISSION_TITLE = "Edit RELEASE.md";
