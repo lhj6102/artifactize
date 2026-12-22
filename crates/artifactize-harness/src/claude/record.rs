@@ -1,8 +1,6 @@
 //! Claude Code's messages as the saved conversation records them, its usage as attempt
 //! counters, and its failures as review failures: pure conversions of parsed lines.
 
-use std::collections::BTreeMap;
-
 use rig_core::message::{
     AssistantContent, CallId, ImageMediaType, Issuer, Message, Reasoning, ToolName,
     ToolResultContent, UserContent,
@@ -10,17 +8,16 @@ use rig_core::message::{
 
 use crate::{
     claude::{
-        command, shown,
+        command,
         wire::{
             AssistantError, Block, ClaudeMessageId, ClaudeToolUseId, LimitStatus, RateLimit,
             ResultBlock, ResultContent, TurnResult, Usage,
         },
     },
+    cli::shown,
     error::{Code, Failure},
+    usage::Counters,
 };
-
-/// JavaScript JSON clients can represent integers through 2^53 − 1 exactly.
-const MAX_SAFE_JSON_INTEGER: u64 = (1 << 53) - 1;
 
 /// Who issued the thinking a saved conversation keeps.
 const ISSUER: Issuer = Issuer::from_static("claude-agent");
@@ -96,76 +93,28 @@ pub fn tool_result(
     ))
 }
 
-/// One response's token counters. Claude Code reports a response's usage several times
-/// while it streams; each counter keeps its highest report.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Counters {
-    input: Option<u64>,
-    output: Option<u64>,
-    cache_read: Option<u64>,
-    cache_write: Option<u64>,
-    cache_write_1h: Option<u64>,
-    reasoning: Option<u64>,
-}
-
-impl Counters {
-    pub fn merge(&mut self, usage: &Usage) {
-        let highest = |kept: &mut Option<u64>, reported: Option<u64>| {
-            *kept = (*kept).max(reported);
-        };
-        highest(&mut self.input, usage.input_tokens);
-        highest(&mut self.output, usage.output_tokens);
-        highest(&mut self.cache_read, usage.cache_read_input_tokens);
-        highest(&mut self.cache_write, usage.cache_creation_input_tokens);
-        highest(
-            &mut self.cache_write_1h,
-            usage
-                .cache_creation
-                .and_then(|cache| cache.ephemeral_1h_input_tokens),
-        );
-        highest(
-            &mut self.reasoning,
-            usage
-                .output_tokens_details
-                .and_then(|details| details.thinking_tokens),
-        );
-    }
-
-    /// The input as other backends count it: uncached input with cache reads and writes.
-    fn input_total(&self) -> Option<u64> {
-        self.input.map(|uncached| {
-            uncached
-                .saturating_add(self.cache_read.unwrap_or(0))
-                .saturating_add(self.cache_write.unwrap_or(0))
-        })
-    }
-
-    /// Every token of the response, as `maxTokens` counts them.
-    pub fn total(&self) -> u64 {
-        self.input_total()
-            .unwrap_or(0)
-            .saturating_add(self.output.unwrap_or(0))
-    }
-
-    /// The counters an attempt records, named as for every backend.
-    pub fn usage(&self) -> BTreeMap<String, u64> {
-        [
-            ("inputTokens", self.input_total()),
-            ("outputTokens", self.output),
-            ("totalTokens", self.input.map(|_| self.total())),
-            ("cacheReadTokens", self.cache_read),
-            ("cacheWriteTokens", self.cache_write),
-            ("cacheWrite1hTokens", self.cache_write_1h),
-            ("reasoningTokens", self.reasoning),
-        ]
-        .into_iter()
-        .filter_map(|(name, value)| {
-            value
-                .filter(|value| *value <= MAX_SAFE_JSON_INTEGER)
-                .map(|value| (name.to_owned(), value))
-        })
-        .collect()
-    }
+/// Add a usage report. Claude Code reports a response's usage several times while it
+/// streams; each counter keeps its highest report.
+pub fn merge(counters: &mut Counters, usage: &Usage) {
+    let highest = |kept: &mut Option<u64>, reported: Option<u64>| {
+        *kept = (*kept).max(reported);
+    };
+    highest(&mut counters.input, usage.input_tokens);
+    highest(&mut counters.output, usage.output_tokens);
+    highest(&mut counters.cache_read, usage.cache_read_input_tokens);
+    highest(&mut counters.cache_write, usage.cache_creation_input_tokens);
+    highest(
+        &mut counters.cache_write_1h,
+        usage
+            .cache_creation
+            .and_then(|cache| cache.ephemeral_1h_input_tokens),
+    );
+    highest(
+        &mut counters.reasoning,
+        usage
+            .output_tokens_details
+            .and_then(|details| details.thinking_tokens),
+    );
 }
 
 /// Why Claude Code could not answer, with the text it wrote and the subscription limit it

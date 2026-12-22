@@ -11,10 +11,10 @@ use tokio_util::sync::CancellationToken;
 
 use super::*;
 use crate::{
-    Content,
+    Content, ToolOutput,
     budgets::Limits,
     claude::{Session, judge},
-    verdict::{Judgment, Priority},
+    verdict::{Issues, Judgment, Priority},
 };
 
 const MODEL: &str = "claude-opus-5-5";

@@ -1,17 +1,10 @@
 //! Claude Code sign-in using the engine's unbundled command environment.
 
-use artifactize_harness::claude::auth::{self, Host};
-use std::path::Path;
+use artifactize_harness::claude::auth;
 use tokio::sync::oneshot;
 
+use super::cli_host as host;
 pub use auth::{Prompt, Status};
-
-fn host(directory: &Path) -> Host<'_> {
-    Host {
-        directory,
-        environment: crate::platform::environment::for_command(),
-    }
-}
 
 pub(crate) async fn cli_version() -> Result<Option<semver::Version>, String> {
     auth::cli_version(host(&crate::platform::temporary_directory())).await

@@ -8,7 +8,7 @@ use std::{
     sync::Arc,
 };
 
-mod claude_agent;
+mod cli;
 pub mod error;
 pub mod session;
 pub mod verdict;
@@ -27,7 +27,7 @@ use crate::{
         session::{Conversation, Recorder},
     },
     config::{ArtifactName, Eval, Profile, RepoConfig},
-    llm::{self, Attempt, Client},
+    llm::{self, Attempt, Client, cli::CliAgent},
     scope::{self, InstructionPart},
     tools::{Content, Registry},
 };
@@ -123,34 +123,29 @@ pub(crate) async fn execute_with_env(
     let Profile::Agent { backend, model, .. } = eval.declaration.profile() else {
         unreachable!("Agent executor requires an Agent profile")
     };
-    let client = llm::route_with_env(
+    let route = llm::route_with_env(
         backend,
         Some(state),
         Some(&config.root),
         "for this Agent backend",
         caller_env.as_ref(),
-    )
-    .and_then(|route| match route {
-        llm::Route::ClaudeAgent => Ok(None),
-        llm::Route::Http(route) => Client::at(*route, model, state, &config.root).map(Some),
-    });
-    match client {
-        Ok(None) => {
+    );
+    let client;
+    let route = match route {
+        Ok(llm::Route::Cli(cli)) => Ok(ReviewBackend::Cli(cli)),
+        Ok(llm::Route::Http(route)) => match Client::at(*route, model, state, &config.root) {
+            Ok(opened) => {
+                client = opened;
+                Ok(ReviewBackend::Http(&client))
+            }
+            Err(error) => Err(error),
+        },
+        Err(error) => Err(error),
+    };
+    match route {
+        Ok(route) => {
             run_review(
-                ReviewBackend::Claude,
-                config,
-                eval,
-                output,
-                recorder,
-                cancellation,
-                tools,
-                caller_env,
-            )
-            .await
-        }
-        Ok(Some(client)) => {
-            run_review(
-                ReviewBackend::Http(&client),
+                route,
                 config,
                 eval,
                 output,
@@ -170,7 +165,7 @@ pub(crate) async fn execute_with_env(
 
 enum ReviewBackend<'a> {
     Http(&'a Client),
-    Claude,
+    Cli(CliAgent),
 }
 
 #[expect(
@@ -215,7 +210,7 @@ async fn run_review(
         let Prompt { system, text } = prompt_text(eval, &registry);
         let system = match route {
             ReviewBackend::Http(_) => system.to_owned(),
-            ReviewBackend::Claude => format!("{}{system}", claude_agent::HOST_NOTE),
+            ReviewBackend::Cli(cli) => format!("{}{system}", cli::host_note(cli)),
         };
         let id = recorder.id().clone();
         let review = harness::Review {
@@ -248,17 +243,19 @@ async fn run_review(
         };
         match route {
             ReviewBackend::Http(client) => harness::review_http(&client.0, review, &mut sink).await,
-            ReviewBackend::Claude => {
-                harness::claude::review(
-                    review,
-                    llm::claude_agent::host_with_env(
-                        &crate::platform::temporary_directory(),
-                        Some(registry.root()),
-                        caller_env.as_deref(),
-                    ),
-                    &mut sink,
-                )
-                .await
+            ReviewBackend::Cli(cli) => {
+                let temporary = crate::platform::temporary_directory();
+                let host = llm::cli::host_with_env(
+                    &temporary,
+                    Some(registry.root()),
+                    caller_env.as_deref(),
+                );
+                match cli {
+                    CliAgent::Claude => harness::claude::review(review, host, &mut sink).await,
+                    CliAgent::Antigravity => {
+                        harness::antigravity::review(review, host, &mut sink).await
+                    }
+                }
             }
         }
         .map(Into::into)
@@ -390,8 +387,9 @@ pub async fn follow_up(
     recorder: &mut Recorder,
     cancellation: CancellationToken,
 ) -> FollowUp {
-    let result = if claude_agent::continues(config, &continuation) {
-        claude_agent::follow_up(
+    let result = if let Some(cli) = cli::continues(config, &continuation) {
+        cli::follow_up(
+            cli,
             config,
             eval,
             &continuation,

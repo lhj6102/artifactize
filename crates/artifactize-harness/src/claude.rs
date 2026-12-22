@@ -8,48 +8,38 @@ mod channel;
 pub mod command;
 mod conversation;
 mod record;
-use crate::stdio_mcp as mcp;
+use crate::mcp;
 use artifactize_provider::claude_stream as wire;
 pub use wire::{Account, Model};
 
-use std::{path::Path, time::Duration};
+use std::time::Duration;
 
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 pub use channel::MINIMUM_VERSION;
 
-use artifactize_foundation::platform::{private::PrivateTempDir, probe};
 use artifactize_provider::{llm::models::ListedModel, names::ModelId};
-use rig_core::{completion::ToolDefinition, message::Message};
+use rig_core::completion::ToolDefinition;
 
+pub use crate::cli::{Host, Question, Turn};
 use crate::{
-    Event, Io, Review,
-    api::{self, Api},
+    Io, Review,
+    api::Api,
     budgets::Limits,
+    cli::{self, Exchange, Running, judge},
     error::{Code, Failure},
-    platform::Environment,
     verdict::{Issues, Judgment},
 };
-use channel::Running;
 use command::Launch;
 use conversation::Conversation;
 use mcp::Server;
 
-/// Bound one error text from Claude Code shown in output and saved records.
-const SHOWN_CHARS: usize = 2000;
 /// A probe starts a session and reads its `initialize` answer; Claude Code answers in a few
 /// seconds, so a stalled one stops well before the thirty seconds a model listing may take.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(25);
-
-/// Claude Code's text cleaned for a terminal and clipped.
-fn shown(text: &str) -> String {
-    let cleaned = crate::platform::output_text(text.trim().as_bytes());
-    match cleaned.char_indices().nth(SHOWN_CHARS) {
-        Some((end, _)) => format!("{}…", &cleaned[..end]),
-        None => cleaned.into_owned(),
-    }
-}
+/// Claude Code exits on its own once its input closes; past this it is stopped.
+const STOP_GRACE: Duration = Duration::from_secs(2);
 
 /// What a session's `initialize` reports, without sending a message: Claude Code's version,
 /// the signed-in account and the models it offers.
@@ -70,17 +60,20 @@ pub async fn probe(host: Host<'_>, cancellation: &CancellationToken) -> Result<P
                 format!("Cannot create isolated directory for Claude Code probe: {error}."),
             )
         })?;
-    let cli_host = host.cli();
+    let cli_host = host.commands();
     let (mut channel, running) =
-        channel::start(&Launch::default(), cwd_dir.path(), host.environment).await?;
-    let running = running.with_tempdir(cwd_dir);
+        channel::start(&Launch::default(), cwd_dir, host.environment).await?;
     let initialized = tokio::select! {
         biased;
         _ = cancellation.cancelled() => Err(Failure::cancelled()),
         _ = tokio::time::sleep_until(deadline) => Err(Failure::timeout()),
         initialized = channel.initialize(None) => initialized,
     };
-    let initialized = after_stop(initialized, running.stop(channel).await, with_stderr)?;
+    let initialized = after_stop(
+        initialized,
+        running.stop(channel, STOP_GRACE).await,
+        with_stderr,
+    )?;
     let version = tokio::select! {
         biased;
         _ = cancellation.cancelled() => Err(Failure::cancelled()),
@@ -167,34 +160,6 @@ pub(crate) fn with_stderr(failure: Failure, stderr: &str) -> Failure {
     }
 }
 
-/// Native inputs not owned by the harness. The engine knows its workspace markers and the
-/// unbundled environment; Foundation leases and validates the directory before Claude starts.
-pub struct Host<'a> {
-    pub environment: Environment,
-    pub temporary_parent: &'a Path,
-    pub workspace: Option<&'a Path>,
-    pub markers: probe::Markers<'a>,
-}
-
-impl<'a> Host<'a> {
-    /// Where `claude --version` runs, when a session's `initialize` leaves the version out.
-    fn cli(&self) -> auth::Host<'a> {
-        auth::Host {
-            directory: self.temporary_parent,
-            environment: self.environment.clone(),
-        }
-    }
-
-    fn directory(&self, prefix: &str) -> Result<PrivateTempDir, probe::Error> {
-        probe::directory(
-            prefix,
-            self.temporary_parent,
-            self.workspace.as_slice(),
-            &self.markers,
-        )
-    }
-}
-
 /// Run the supplied eval in a new isolated Claude Code session.
 pub async fn review(
     review: Review<'_>,
@@ -202,52 +167,23 @@ pub async fn review(
     io: &mut impl Io,
 ) -> Result<Judgment, Failure> {
     let issues = Issues::new(review.red_at);
-    let system = crate::verdict::review_system(review.system);
-    let mut parameters = api::parameters(Api::ClaudeAgent, review.reasoning, review.cache_key)?;
-    api::output_format(Api::ClaudeAgent, &mut parameters, issues.schema.clone());
-    io.event(Event::Started {
-        parameters,
-        tools: &review.tools,
-    });
-    io.event(Event::Message {
-        turn: 1,
-        message: &Message::system(system.clone()),
-        repair: false,
-    });
-    io.event(Event::Message {
-        turn: 1,
-        message: &Message::user(review.prompt.clone()),
-        repair: false,
-    });
-    let turn = Turn {
-        model: review.model,
-        reasoning: review.reasoning,
-        system: &system,
-        prompt: &review.prompt,
-        tools: &review.tools,
-        limits: review.limits,
-        cancellation: review.cancellation,
-    };
+    let system = cli::begin(Api::ClaudeAgent, &review, &issues, io)?;
+    let turn = Turn::of(&review, &system);
     let (mut conversation, running) = turn.open(host, Some(&issues.schema), io).await?;
-    let result = judge(&mut conversation, turn.prompt, &issues).await;
+    let result = judge(&mut conversation, &review.prompt, &issues).await;
     close(conversation, running, result).await
 }
 
-/// Inputs for one free-text exchange. The engine supplies its saved history as evidence
-/// in `prompt`; the harness does not load it or record the person's question.
-pub struct Turn<'a> {
-    pub model: &'a ModelId,
-    pub reasoning: Option<&'a str>,
-    pub system: &'a str,
-    pub prompt: &'a str,
-    pub tools: &'a [ToolDefinition],
-    pub limits: Limits,
-    pub cancellation: &'a CancellationToken,
-}
-
-pub async fn converse(turn: Turn<'_>, host: Host<'_>, io: &mut impl Io) -> Result<String, Failure> {
+/// Answer a question about a finished review in a new isolated session.
+pub async fn converse(
+    turn: Turn<'_>,
+    question: &Question<'_>,
+    host: Host<'_>,
+    io: &mut impl Io,
+) -> Result<String, Failure> {
     let (mut conversation, running) = turn.open(host, None, io).await?;
-    let answer = conversation.ask(turn.prompt).await;
+    let message = question.message(&question.evidence.join("\n"));
+    let answer = conversation.ask(&message).await;
     close(conversation, running, answer).await
 }
 
@@ -271,9 +207,8 @@ impl Turn<'_> {
             tools: self.tools.iter().map(|tool| tool.name.as_str()).collect(),
             schema,
         };
-        let cli_host = host.cli();
-        let (channel, running) = channel::start(&launch, cwd_dir.path(), host.environment).await?;
-        let running = running.with_tempdir(cwd_dir);
+        let cli_host = host.commands();
+        let (channel, running) = channel::start(&launch, cwd_dir, host.environment).await?;
         let session = Session {
             server: Server::new(self.tools),
             tools: self.tools,
@@ -303,32 +238,6 @@ struct Session<'a, I> {
 
 type Started<'a, I> = Conversation<'a, I, tokio::process::ChildStdout, tokio::process::ChildStdin>;
 
-/// Ask for the issues and validate them, with one format repair: tools are then refused.
-async fn judge<R, W>(
-    conversation: &mut Conversation<'_, impl Io, R, W>,
-    prompt: &str,
-    issues: &Issues,
-) -> Result<Judgment, Failure>
-where
-    R: tokio::io::AsyncRead + Unpin,
-    W: tokio::io::AsyncWrite + Unpin,
-{
-    let answer = conversation.ask(prompt).await?;
-    let error = match issues.parse_model(&answer) {
-        Ok(result) => return Ok(result),
-        Err(error) => error,
-    };
-    let repair = Issues::repair_prompt(error);
-    conversation.session.io.event(Event::Message {
-        turn: conversation.turn + 1,
-        message: &Message::user(repair.clone()),
-        repair: true,
-    });
-    conversation.tools_open = false;
-    let answer = conversation.ask(&repair).await?;
-    issues.parse_model(&answer).map_err(Issues::repair_failed)
-}
-
 /// Stop Claude Code after its conversation ends and include its stderr on process failures.
 async fn close<T, I: Io>(
     mut conversation: Started<'_, I>,
@@ -340,7 +249,7 @@ async fn close<T, I: Io>(
     }
     after_stop(
         result,
-        running.stop(conversation.channel).await,
+        running.stop(conversation.channel, STOP_GRACE).await,
         |failure, stderr| match failure.code {
             Code::ProviderError | Code::AgentError => with_stderr(failure, stderr),
             _ => failure,
@@ -348,20 +257,15 @@ async fn close<T, I: Io>(
     )
 }
 
-/// Keep a failure's classification, but do not report success if cleanup failed.
+/// The result with what Claude Code wrote on stderr, or why stopping it failed.
 fn after_stop<T>(
     result: Result<T, Failure>,
     stopped: Result<String, Failure>,
     output: impl FnOnce(Failure, &str) -> Failure,
 ) -> Result<T, Failure> {
-    match (result, stopped) {
-        (result, Ok(stderr)) => result.map_err(|failure| output(failure, &stderr)),
-        (Ok(_), Err(cleanup)) => Err(cleanup),
-        (Err(mut failure), Err(cleanup)) => {
-            failure.message.push(' ');
-            failure.message.push_str(&cleanup.message);
-            Err(failure)
-        }
+    match stopped {
+        Ok(stderr) => result.map_err(|failure| output(failure, &stderr)),
+        Err(cleanup) => cli::after_cleanup(result, Err(cleanup)),
     }
 }
 

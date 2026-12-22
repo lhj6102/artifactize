@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 use rig_core::message::{Message, UserContent};
 use tokio::io::{AsyncRead, AsyncWrite};
 
-use super::{Session, record, record::Counters};
+use super::{Session, record};
 use super::{
     channel::{self, Channel},
     command, mcp,
@@ -16,10 +16,10 @@ use super::{
     },
 };
 use crate::{
-    Event, Io, ToolOutput,
-    budgets::check_deadline,
+    Event, Io,
+    cli::{Calls, Exchange},
     error::{Attempt, Code, Failure},
-    verdict::Issues,
+    usage::Counters,
 };
 use artifactize_provider::{
     llm::delivery::{self, Block as DeliveryBlock, DeliveryKind, Sink},
@@ -46,11 +46,9 @@ struct Response {
 pub(super) struct Conversation<'a, I, R, W> {
     pub(super) session: Session<'a, I>,
     pub(super) channel: Channel<R, W>,
-    /// Whether tool calls run; the format repair refuses them.
-    pub(super) tools_open: bool,
     /// The responses so far: each is one provider request, a turn.
     pub(super) turn: usize,
-    calls: u64,
+    calls: Calls<'a>,
     names: HashMap<ClaudeToolUseId, String>,
     usage: BTreeMap<ClaudeMessageId, Counters>,
     response: Option<Response>,
@@ -59,45 +57,10 @@ pub(super) struct Conversation<'a, I, R, W> {
     limit: Option<wire::RateLimit>,
 }
 
-impl<'a, I: Io, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Conversation<'a, I, R, W> {
-    pub(super) fn new(session: Session<'a, I>, channel: Channel<R, W>) -> Self {
-        Self {
-            session,
-            channel,
-            tools_open: true,
-            turn: 0,
-            calls: 0,
-            names: HashMap::new(),
-            usage: BTreeMap::new(),
-            response: None,
-            streaming: HashMap::new(),
-            sink: Sink::default(),
-            limit: None,
-        }
-    }
-
-    /// Start the session with a Claude Code new enough for the review; `cli` reads its
-    /// version from `claude --version` when `initialize` does not report it.
-    pub(super) async fn initialize(
-        &mut self,
-        cli: impl Future<Output = Result<Option<semver::Version>, String>>,
-    ) -> Result<(), Failure> {
-        let (deadline, cancellation) = (self.session.limits.deadline, self.session.cancellation);
-        let started = async {
-            let initialized = self.channel.initialize(Some(&self.session.server)).await?;
-            channel::checked_version(initialized.claude_code_version.as_deref(), cli).await
-        };
-        tokio::select! {
-            biased;
-            _ = cancellation.cancelled() => Err(Failure::cancelled()),
-            _ = tokio::time::sleep_until(deadline) => Err(Failure::timeout()),
-            started = started => started.map(drop),
-        }
-    }
-
+impl<I: Io, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Exchange for Conversation<'_, I, R, W> {
     /// Send one user message and follow the conversation to its answer: the final answer's
     /// structured output, or its text.
-    pub(super) async fn ask(&mut self, text: &str) -> Result<String, Failure> {
+    async fn ask(&mut self, text: &str) -> Result<String, Failure> {
         self.channel.send(&wire::verbatim(text)).await?;
         let mut cadence = tokio::time::interval(delivery::CADENCE);
         cadence.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -123,6 +86,52 @@ impl<'a, I: Io, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Conversation<'a, I,
             if let Some(answer) = self.line(line).await? {
                 return Ok(answer);
             }
+        }
+    }
+
+    fn repair(&mut self, prompt: &str) {
+        self.session.io.event(Event::Message {
+            turn: self.turn + 1,
+            message: &Message::user(prompt),
+            repair: true,
+        });
+        self.calls.close();
+    }
+}
+
+impl<'a, I: Io, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Conversation<'a, I, R, W> {
+    pub(super) fn new(session: Session<'a, I>, channel: Channel<R, W>) -> Self {
+        let calls = Calls::new(session.tools, session.limits, session.cancellation);
+        Self {
+            session,
+            channel,
+            turn: 0,
+            calls,
+            names: HashMap::new(),
+            usage: BTreeMap::new(),
+            response: None,
+            streaming: HashMap::new(),
+            sink: Sink::default(),
+            limit: None,
+        }
+    }
+
+    /// Start the session with a Claude Code new enough for the review; `cli` reads its
+    /// version from `claude --version` when `initialize` does not report it.
+    pub(super) async fn initialize(
+        &mut self,
+        cli: impl Future<Output = Result<Option<semver::Version>, String>>,
+    ) -> Result<(), Failure> {
+        let (deadline, cancellation) = (self.session.limits.deadline, self.session.cancellation);
+        let started = async {
+            let initialized = self.channel.initialize(Some(&self.session.server)).await?;
+            channel::checked_version(initialized.claude_code_version.as_deref(), cli).await
+        };
+        tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => Err(Failure::cancelled()),
+            _ = tokio::time::sleep_until(deadline) => Err(Failure::timeout()),
+            started = started => started.map(drop),
         }
     }
 
@@ -234,7 +243,7 @@ impl<'a, I: Io, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Conversation<'a, I,
                 id,
                 name,
                 arguments,
-            } => match self.call(&name, arguments).await {
+            } => match self.calls.run(self.session.io, &name, arguments).await {
                 Ok(result) => mcp::call_reply(&id, result),
                 Err(failure) => {
                     let reply = mcp::call_error(&id, &failure.message);
@@ -250,48 +259,6 @@ impl<'a, I: Io, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Conversation<'a, I,
         self.channel
             .send(&super::channel::mcp_reply(request_id, reply))
             .await
-    }
-
-    /// Run one tool call, counted against `maxToolCalls`.
-    async fn call(
-        &mut self,
-        name: &str,
-        arguments: serde_json::Value,
-    ) -> Result<ToolOutput, Failure> {
-        if !self.tools_open {
-            return Err(Issues::repair_tools_disabled());
-        }
-        self.calls = self.calls.saturating_add(1);
-        if self
-            .session
-            .limits
-            .max_tool_calls
-            .is_some_and(|limit| self.calls > limit)
-        {
-            return Err(Failure::new(
-                Code::ProviderBudgetExceeded,
-                "PROVIDER_BUDGET_EXCEEDED: review exceeded its maxToolCalls budget.",
-            ));
-        }
-        let (deadline, cancellation) = (self.session.limits.deadline, self.session.cancellation);
-        check_deadline(
-            cancellation.is_cancelled(),
-            deadline,
-            tokio::time::Instant::now(),
-        )?;
-        if !self.session.tools.iter().any(|tool| tool.name == name) {
-            return Ok(ToolOutput::error("Unknown registered Agent tool."));
-        }
-        let invoke = self
-            .session
-            .io
-            .invoke(name, arguments, cancellation.clone());
-        tokio::select! {
-            biased;
-            _ = cancellation.cancelled() => Err(Failure::cancelled()),
-            _ = tokio::time::sleep_until(deadline) => Err(Failure::timeout()),
-            result = invoke => Ok(result),
-        }
     }
 
     fn stream(&mut self, event: StreamEvent) -> Result<(), Failure> {
@@ -393,23 +360,12 @@ impl<'a, I: Io, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Conversation<'a, I,
         let Some(usage) = usage else {
             return Ok(());
         };
-        self.usage.entry(id.clone()).or_default().merge(usage);
+        record::merge(self.usage.entry(id.clone()).or_default(), usage);
         let used = self
             .usage
             .values()
             .fold(0_u64, |sum, counters| sum.saturating_add(counters.total()));
-        if self
-            .session
-            .limits
-            .max_tokens
-            .is_some_and(|limit| used > limit)
-        {
-            return Err(Failure::new(
-                Code::ProviderBudgetExceeded,
-                "PROVIDER_BUDGET_EXCEEDED: review exceeded its maxTokens budget.",
-            ));
-        }
-        Ok(())
+        self.session.limits.check_tokens(used)
     }
 
     /// A tool result: kept until its response is recorded, or recorded now.

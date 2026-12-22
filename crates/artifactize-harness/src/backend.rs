@@ -27,6 +27,9 @@ impl TryFrom<Provider> for HttpProvider {
             Provider::ClaudeAgent => {
                 Err("claude runs through Claude Code, not a direct HTTP provider.".into())
             }
+            Provider::Antigravity => Err(
+                "antigravity runs through the Antigravity CLI, not a direct HTTP provider.".into(),
+            ),
         }
     }
 }
@@ -34,7 +37,7 @@ impl TryFrom<Provider> for HttpProvider {
 pub use artifactize_provider::names::{CustomBackendName, DirectBackend, HttpProvider};
 
 /// A built-in eval backend: an agent of the provider's agent catalog that has a reviewer
-/// harness (Claude, Codex), or an API provider. No other agent can join this list.
+/// harness (Claude, Codex, Antigravity), or an API provider. No other agent can join this list.
 #[derive(
     Debug,
     Clone,
@@ -57,6 +60,8 @@ pub enum Provider {
     #[serde(rename = "claude", alias = "claude-agent")]
     #[value(name = "claude", alias = "claude-agent")]
     ClaudeAgent,
+    /// Experimental: the user's own Antigravity CLI and its Google sign-in (agy login).
+    Antigravity,
     /// The OpenAI API (OPENAI_API_KEY or a saved key).
     Openai,
     /// The Anthropic API (ANTHROPIC_API_KEY or a saved key).
@@ -67,9 +72,10 @@ pub enum Provider {
 
 impl Provider {
     /// In the order Settings → Agents lists them: the agents, then the API providers.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::ClaudeAgent,
         Self::Codex,
+        Self::Antigravity,
         Self::Openai,
         Self::Anthropic,
         Self::Gemini,
@@ -78,6 +84,7 @@ impl Provider {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Anthropic => "anthropic",
+            Self::Antigravity => "antigravity",
             Self::ClaudeAgent => "claude",
             Self::Codex => "codex",
             Self::Gemini => "gemini",
@@ -135,6 +142,7 @@ impl Backend {
         }
         Ok(match self.builtin() {
             Some(Provider::ClaudeAgent) => Selection::ClaudeAgent,
+            Some(Provider::Antigravity) => Selection::Antigravity,
             Some(provider) => Selection::Http(DirectBackend::Builtin {
                 provider: provider.try_into().expect("direct HTTP provider"),
             }),
@@ -227,9 +235,10 @@ impl From<&DirectBackend> for Backend {
     }
 }
 
-/// The only two ways to run an Agent eval; there is no generic agent process route.
+/// The only ways to run an Agent eval; there is no generic agent process route.
 pub enum Selection {
     ClaudeAgent,
+    Antigravity,
     Http(DirectBackend),
 }
 

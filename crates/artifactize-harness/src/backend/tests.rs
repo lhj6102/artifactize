@@ -32,7 +32,7 @@ fn portable_custom_names_require_an_http_registration_when_admitted() {
 
 #[test]
 fn reserved_and_removed_names_never_reach_a_provider_lookup() {
-    let backend: Backend = "antigravity".parse().unwrap();
+    let backend: Backend = "cursor".parse().unwrap();
     assert!(
         backend
             .validate_eval()
@@ -60,6 +60,10 @@ fn claude_and_its_earlier_name_run_claude_code_and_chat_only_agents_are_refused(
         assert!(matches!(backend.selection(), Ok(Selection::ClaudeAgent)));
     }
     assert_eq!(Provider::ClaudeAgent.as_str(), "claude");
+    assert!(matches!(
+        "antigravity".parse::<Backend>().unwrap().selection(),
+        Ok(Selection::Antigravity)
+    ));
     for name in ["opencode", "cursor", "pi"] {
         let error = name
             .parse::<Backend>()

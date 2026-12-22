@@ -1,4 +1,5 @@
-//! The in-process MCP relay for isolated Claude Code.
+//! The MCP server a harness hosts in its own process for one review: what it answers itself,
+//! and which tool the review runs. Each harness brings its own transport.
 
 use serde_json::{Value, json};
 

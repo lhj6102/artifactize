@@ -102,6 +102,19 @@ pub struct Limits {
     pub max_tool_calls: Option<u64>,
 }
 
+impl Limits {
+    /// Whether a review that used `tokens` so far may go on.
+    pub(crate) fn check_tokens(&self, tokens: u64) -> Result<(), Failure> {
+        if self.max_tokens.is_some_and(|limit| tokens > limit) {
+            return Err(Failure::new(
+                Code::ProviderBudgetExceeded,
+                "PROVIDER_BUDGET_EXCEEDED: review exceeded its maxTokens budget.",
+            ));
+        }
+        Ok(())
+    }
+}
+
 pub(crate) fn check_deadline(
     cancelled: bool,
     deadline: Instant,

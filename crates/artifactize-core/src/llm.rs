@@ -1,6 +1,8 @@
 //! Adapt Verify credential locations and session records to the harness and HTTP transport.
 
+pub mod antigravity;
 pub mod claude_agent;
+pub(crate) mod cli;
 pub(crate) mod delivery;
 pub mod models;
 #[cfg(test)]
@@ -25,6 +27,7 @@ pub use artifactize_harness::{
     api::{Api, EndpointApi},
     error::Attempt,
 };
+use cli::CliAgent;
 use http::HttpRoute;
 pub use http::codex;
 pub use http::{TestEndpoint, Turn, active_test_endpoint, variable_endpoint, variable_endpoint_in};
@@ -50,7 +53,8 @@ pub(crate) fn codex_location(
 
 /// Where a provider's requests go: its API, its root and its key.
 pub(crate) enum Route {
-    ClaudeAgent,
+    /// An agent CLI sends them itself.
+    Cli(CliAgent),
     Http(Box<HttpRoute>),
 }
 
@@ -75,7 +79,7 @@ pub(crate) fn active_test_endpoint_in(
     http::active_test_endpoint_in(&env_from_caller(caller_env))
 }
 
-/// Resolve a native Claude route or a direct HTTP provider with its credentials.
+/// Resolve an agent CLI or a direct HTTP provider with its credentials.
 pub(crate) fn route(
     backend: &Backend,
     state: Option<&Path>,
@@ -95,7 +99,8 @@ pub(crate) fn route_with_env(
 ) -> Result<Route, Failure> {
     use artifactize_harness::backend::Selection;
     let direct = match backend.selection()? {
-        Selection::ClaudeAgent => return Ok(Route::ClaudeAgent),
+        Selection::ClaudeAgent => return Ok(Route::Cli(CliAgent::Claude)),
+        Selection::Antigravity => return Ok(Route::Cli(CliAgent::Antigravity)),
         Selection::Http(direct) => direct,
     };
     let location = crate::auth::credential_location(state, repo, Tokens::Providers);
@@ -129,9 +134,16 @@ impl Client {
     ) -> Result<Self, Failure> {
         match route(backend, Some(state), Some(repo), "for this Agent backend")? {
             Route::Http(route) => Self::at(*route, model, state, repo),
-            Route::ClaudeAgent => Err(Failure::new(
+            Route::Cli(cli) => Err(Failure::new(
                 Code::AgentError,
-                "Unsupported client backend: claude runs reviews through Claude Code.",
+                match cli {
+                    CliAgent::Claude => {
+                        "Unsupported client backend: claude runs reviews through Claude Code."
+                    }
+                    CliAgent::Antigravity => {
+                        "Unsupported client backend: antigravity runs reviews through the Antigravity CLI."
+                    }
+                },
             )),
         }
     }

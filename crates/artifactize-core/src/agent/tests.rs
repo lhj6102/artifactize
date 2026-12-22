@@ -188,8 +188,8 @@ impl Fixture {
                 ),
                 "fake-anthropic-key".into(),
             )),
-            Provider::Codex | Provider::Gemini | Provider::ClaudeAgent => {
-                unreachable!("Codex, Gemini and Claude Code reviews are tested on their own")
+            Provider::Codex | Provider::Gemini | Provider::ClaudeAgent | Provider::Antigravity => {
+                unreachable!("Codex, Gemini and the agent CLIs' reviews are tested on their own")
             }
         };
         self.reviews.set(self.reviews.get() + 1);

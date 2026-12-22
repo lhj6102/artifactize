@@ -1,7 +1,8 @@
-//! Protected local credential storage, Codex sign-in, Claude Code's own sign-in (run, never
-//! read), saved provider API keys and custom providers, and the remote review store's
+//! Protected local credential storage, Codex sign-in, the agent CLIs' own sign-ins (run,
+//! never read), saved provider API keys and custom providers, and the remote review store's
 //! configuration and token.
 
+pub mod antigravity;
 pub mod claude_agent;
 pub mod codex;
 pub mod providers;
@@ -12,8 +13,17 @@ mod tests;
 
 use std::path::Path;
 
+use artifactize_harness::CommandHost;
 use artifactize_provider::auth::Location as CredentialLocation;
 use storage::{Location, Tokens};
+
+/// Where an agent CLI's own commands run, with the engine's unbundled command environment.
+pub(crate) fn cli_host(directory: &Path) -> CommandHost<'_> {
+    CommandHost {
+        directory,
+        environment: crate::platform::environment::for_command(),
+    }
+}
 
 /// Locate the provider-owned sibling store. This compatibility edge alone knows about the
 /// old credential filenames under the engine state; provider never opens that directory.
