@@ -4,6 +4,8 @@ use std::fs;
 
 use super::*;
 
+mod graphs;
+
 struct Project(tempfile::TempDir);
 
 impl Project {

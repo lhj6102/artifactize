@@ -119,6 +119,11 @@ pub(super) fn symbols(context: Context) -> Result<u8, String> {
     }
     let mut output = io::stdout().lock();
     for symbol in &symbols {
+        let graph = if symbol.inputs.is_empty() && symbol.outputs.is_empty() {
+            String::new()
+        } else {
+            format!(" -> [{}]", symbol.outputs.join(", "))
+        };
         let params = symbol.params.as_ref().map_or(String::new(), |params| {
             let params: Vec<_> = params
                 .iter()
@@ -139,14 +144,74 @@ pub(super) fn symbols(context: Context) -> Result<u8, String> {
         };
         writeln!(
             output,
-            "{}{} {}{params}  {place}",
+            "{}{} {}{params}{graph}  {place}",
             symbol.kind,
             if symbol.is_macro { "!" } else { "" },
             symbol.name
         )
         .map_err(|error| error.to_string())?;
+        for input in &symbol.inputs {
+            writeln!(
+                output,
+                "  input {} ({}): {}",
+                input.name,
+                input.path,
+                input.description.as_deref().unwrap_or("")
+            )
+            .map_err(|error| error.to_string())?;
+        }
     }
     Ok(0)
+}
+
+/// Print an Artifact's tips with their text, or which Artifacts have tips.
+pub(super) fn tips(context: Context, artifact: Option<ArtifactName>) -> Result<u8, String> {
+    let repo = context.repo.unwrap_or_else(|| PathBuf::from("."));
+    let tips = artifactize_core::config::tips::read(&repo, artifact.as_ref())
+        .map_err(|error| error.to_string())?;
+    if context.json {
+        print_json(&tips)?;
+        return Ok(0);
+    }
+    write_tips(&mut io::stdout().lock(), &tips).map_err(|error| error.to_string())?;
+    Ok(0)
+}
+
+fn write_tips(
+    output: &mut impl Write,
+    artifacts: &[artifactize_core::config::tips::Tips],
+) -> io::Result<()> {
+    for (index, artifact) in artifacts.iter().enumerate() {
+        if index > 0 {
+            writeln!(output)?;
+        }
+        writeln!(output, "{}  {}", artifact.artifact, artifact.path)?;
+        for named in &artifact.names {
+            writeln!(
+                output,
+                "  {} is {}  {}",
+                named.name, named.artifact, named.path
+            )?;
+        }
+        if artifact.tips.is_empty() {
+            writeln!(output, "  No tips.")?;
+        }
+        for tip in &artifact.tips {
+            writeln!(
+                output,
+                "  tip {}  {}{}",
+                tip.name,
+                artifactize_tools::files::path_text(&tip.file),
+                tip.description
+                    .as_ref()
+                    .map_or(String::new(), |description| format!("\n    {description}"))
+            )?;
+            if let Some(text) = &tip.text {
+                writeln!(output, "\n{}\n", text.trim_end())?;
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn graph(
@@ -204,6 +269,11 @@ pub enum ConfigCommand {
     },
     /// List the global bindings: Artifacts, tools, profiles, evals and their macros.
     Symbols,
+    /// Print what to read before making an Artifact, with the names its graph has here.
+    Tips {
+        /// One Artifact, with the text of its tips; defaults to listing all that have tips.
+        artifact: Option<artifactize_core::types::ArtifactName>,
+    },
     /// Validate declarations and unique Artifact/Eval ids.
     Check,
     /// Inspect full static definitions, relations, and cycles.

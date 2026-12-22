@@ -162,6 +162,7 @@ fn links(config: &RepoConfig, artifact: &Artifact) -> BTreeSet<ArtifactName> {
         .parts
         .iter()
         .chain(artifact.covering_part.iter())
+        .chain(artifact.link.iter())
         .cloned()
         .chain(
             agent

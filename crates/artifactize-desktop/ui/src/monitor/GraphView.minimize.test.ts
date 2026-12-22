@@ -8,8 +8,9 @@ import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { cleanup, fireEvent, waitFor } from "@testing-library/svelte";
 import { afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import type { Viewport } from "@xyflow/svelte";
-import type { BranchKey, Graph, Shape, Source } from "../ipc/client";
+import { PRECEDENCE, type BranchKey, type Graph, type Shape, type Source } from "../ipc/client";
 import SourceGraph from "./SourceGraph.svelte";
+import { copies, copyEdges } from "./parts";
 
 const camera = vi.hoisted(() => ({ fitView: vi.fn(), setViewport: vi.fn(), setCenter: vi.fn(), getViewport: vi.fn() }));
 vi.mock("@xyflow/svelte", async (original) => {
@@ -68,10 +69,10 @@ const BRANCH: BranchKey = { kind: "branch", common: "/work/app/.git", branch: "m
 //   lib ──> app ──> site; suite ⊃ { app, site }
 const SHAPE: Shape = {
   nodes: [
-    { id: "a:lib", name: "lib", light: "green", tally: null, note: null, parts: [] },
-    { id: "a:suite", name: "suite", light: "red", tally: null, note: null, parts: ["a:app", "a:site"] },
-    { id: "a:app", name: "app", light: "red", tally: null, note: null, parts: [] },
-    { id: "a:site", name: "site", light: "green", tally: null, note: null, parts: [] },
+    { id: "a:lib", name: "lib", light: "green", tally: null, note: null, parts: [], hidden: [] },
+    { id: "a:suite", name: "suite", light: "red", tally: null, note: null, parts: ["a:app", "a:site"], hidden: [] },
+    { id: "a:app", name: "app", light: "red", tally: null, note: null, parts: [], hidden: [] },
+    { id: "a:site", name: "site", light: "green", tally: null, note: null, parts: [], hidden: [] },
   ],
   edges: [
     { source: "a:lib", target: "a:app", light: "green" },
@@ -80,11 +81,11 @@ const SHAPE: Shape = {
 };
 
 /** Every Run serves the same shape. */
-function serve() {
+function serve(served: Shape) {
   mockIPC((command, payload) => {
     if (command !== "graph") return null;
     const { source } = payload as { source: Source };
-    return { source, shape: 1, update: { kind: "shape", ...SHAPE } } satisfies Graph;
+    return { source, shape: 1, update: { kind: "shape", ...served } } satisfies Graph;
   });
 }
 
@@ -92,11 +93,11 @@ const node = (id: string) => document.querySelector<HTMLElement>(`.svelte-flow__
 /** A whole's Minimize or Expand button, by its name without the key the name carries. */
 const button = (name: string) => document.querySelector<HTMLButtonElement>(`button[aria-label="${name} (m)"]`);
 
-async function drawn() {
-  serve();
+async function drawn(served = SHAPE, part = "a:suite/a:app") {
+  serve(served);
   const onopen = vi.fn();
   const view = renderHosted(SourceGraph, { source: { kind: "run", run: "run-a" }, branch: BRANCH, revision: 1, onopen, onclose: vi.fn() });
-  await waitFor(() => expect(node("a:suite/a:app")).not.toBeNull());
+  await waitFor(() => expect(node(part)).not.toBeNull());
   return { ...view, onopen };
 }
 
@@ -145,7 +146,7 @@ it("keeps a whole minimized on every graph of its branch, and only there", async
   const { app, rerender } = await drawn();
   await fireEvent.click(button("Minimize suite")!);
   await waitFor(() => expect(node("a:suite/a:app")).toBeNull());
-  expect(app.monitor.minimizedOn(BRANCH)).toEqual(["a:suite"]);
+  expect(app.monitor.turnedOn(BRANCH)).toEqual(["a:suite"]);
 
   // Another Run of the branch, and its Current, draw suite minimized.
   const prior = node("a:suite");
@@ -169,7 +170,7 @@ it("minimizes and expands with m the whole focused on the graph, focus staying o
   node("a:suite")!.focus();
   await fireEvent.keyDown(node("a:suite")!, { key: "m" });
   await waitFor(() => expect(node("a:suite")?.classList.contains("svelte-flow__node-minimized")).toBe(true));
-  expect(app.monitor.minimizedOn(BRANCH)).toEqual(["a:suite"]);
+  expect(app.monitor.turnedOn(BRANCH)).toEqual(["a:suite"]);
   await waitFor(() => expect(document.activeElement).toBe(node("a:suite")));
 
   // On its Expand button, m expands it and focus stays on the button.
@@ -186,14 +187,14 @@ it("minimizes and expands with m the whole whose Detail is open, and only a whol
   // A part's Detail: m does nothing.
   await rerender({ opened: "a:app" });
   await fireEvent.keyDown(document.body, { key: "m" });
-  expect(app.monitor.minimizedOn(BRANCH)).toEqual([]);
+  expect(app.monitor.turnedOn(BRANCH)).toEqual([]);
 
   await rerender({ opened: "a:suite" });
   await fireEvent.keyDown(document.body, { key: "m" });
   await waitFor(() => expect(node("a:suite")?.classList.contains("svelte-flow__node-minimized")).toBe(true));
   await fireEvent.keyDown(document.body, { key: "m" });
   await waitFor(() => expect(node("a:suite")?.classList.contains("svelte-flow__node-whole")).toBe(true));
-  expect(app.monitor.minimizedOn(BRANCH)).toEqual([]);
+  expect(app.monitor.turnedOn(BRANCH)).toEqual([]);
 });
 
 it("ignores m typed in a field, during a composition, with a modifier or with focus in the Pane", async () => {
@@ -212,7 +213,7 @@ it("ignores m typed in a field, during a composition, with a modifier or with fo
   await fireEvent.keyDown(document.body, { key: "m", keyCode: 229 });
   await fireEvent.keyDown(document.body, { key: "m", ctrlKey: true });
   field.remove();
-  expect(app.monitor.minimizedOn(BRANCH)).toEqual([]);
+  expect(app.monitor.turnedOn(BRANCH)).toEqual([]);
 });
 
 it("names the whole action in the tooltip, without a visible shortcut", async () => {
@@ -239,4 +240,41 @@ it("shows a port only on the side edges reach or leave, on a minimized whole tho
   // lib's edge meets the minimized whole; the edge between the parts it hides is not drawn.
   await waitFor(() => expect(ports("a:suite")).toEqual({ inward: true, outward: false }));
   expect(ports("a:lib")).toEqual({ inward: false, outward: true });
+});
+
+//   lib ──> hero-sheet; hero ⊃ { hero-sheet ──> hero-mesh ──> hero-rig }, hero-mesh hidden
+const CALL: Shape = {
+  nodes: [
+    { id: "a:lib", name: "lib", light: "green", tally: null, note: null, parts: [], hidden: [] },
+    { id: "a:hero", name: "hero", light: "red", tally: null, note: null, parts: ["a:hero-mesh", "a:hero-rig", "a:hero-sheet"], hidden: ["a:hero-mesh"] },
+    { id: "a:hero-sheet", name: "hero-sheet", light: "green", tally: null, note: null, parts: [], hidden: [] },
+    { id: "a:hero-mesh", name: "hero-mesh", light: "red", tally: null, note: null, parts: [], hidden: [] },
+    { id: "a:hero-rig", name: "hero-rig", light: "blocked", tally: null, note: null, parts: [], hidden: [] },
+  ],
+  edges: [
+    { source: "a:lib", target: "a:hero-sheet", light: "green" },
+    { source: "a:hero-sheet", target: "a:hero-mesh", light: "green" },
+    { source: "a:hero-mesh", target: "a:hero-rig", light: "red" },
+  ],
+};
+
+it("draws a call as a box of its inputs and outputs until it is expanded, and keeps it expanded on its branch", async () => {
+  const { app } = await drawn(CALL, "a:hero/a:hero-rig");
+  expect(node("a:hero")?.classList.contains("svelte-flow__node-whole")).toBe(true);
+  expect(node("a:hero/a:hero-sheet")).not.toBeNull();
+  expect(node("a:hero/a:hero-mesh")).toBeNull();
+  expect(node("a:hero")?.getAttribute("aria-label")).toBe("hero: RED, minimized, 1 more part");
+  // The sheet reaches the rig through the mesh the box hides, held by the mesh.
+  const call = copies(CALL, ["a:hero"]);
+  expect(copyEdges(CALL, call, PRECEDENCE.run).map(({ source, target, edge }) => [source, target, edge.light])).toEqual([
+    ["a:lib", "a:hero/a:hero-sheet", "green"],
+    ["a:hero/a:hero-sheet", "a:hero/a:hero-rig", "red"],
+  ]);
+
+  await fireEvent.click(button("Expand hero")!);
+  await waitFor(() => expect(node("a:hero/a:hero-mesh")).not.toBeNull());
+  expect(app.monitor.turnedOn(BRANCH)).toEqual(["a:hero"]);
+  await fireEvent.click(button("Minimize hero")!);
+  await waitFor(() => expect(node("a:hero/a:hero-mesh")).toBeNull());
+  expect(app.monitor.turnedOn(BRANCH)).toEqual([]);
 });

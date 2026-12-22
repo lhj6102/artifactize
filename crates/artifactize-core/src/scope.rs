@@ -49,6 +49,8 @@ pub enum RelationKind {
         name: crate::config::ReferenceName,
         path: LogicalTarget,
     },
+    /// The target is a graph's input that takes its content from the source.
+    Link,
     /// A runtime eval's declared input.
     Input {
         #[serde(rename = "evalId")]
@@ -97,6 +99,21 @@ impl Scope<'_> {
 /// and child, so a name that fails here is a bug in that validation.
 pub(crate) fn tool_id(name: &ArtifactName) -> ArtifactId {
     ArtifactId::new(name.as_str()).expect("configuration validates Artifact names")
+}
+
+/// Why an Artifact's target cannot be read now, and for an empty input what belongs there.
+pub(crate) fn target_error(root: &Path, artifact: &Artifact) -> Option<String> {
+    let error = validate_file_target(root, artifact).err()?;
+    Some(
+        match artifact
+            .member
+            .as_ref()
+            .and_then(|member| member.input.as_ref())
+        {
+            Some(needed) if artifact.link.is_none() => format!("{error} It needs: {needed}"),
+            _ => error.to_string(),
+        },
+    )
 }
 
 /// Revalidate file targets at every preparation/read boundary, without following links.
@@ -550,6 +567,15 @@ pub(crate) fn resolve_config(config: &mut RepoConfig) -> Result<(), ConfigError>
                     kind: RelationKind::Part,
                 }),
             }
+        }
+    }
+    for artifact in config.artifacts.values() {
+        if let Some(source) = &artifact.link {
+            relations.push(Relation {
+                source: source.clone(),
+                target: artifact.name.clone(),
+                kind: RelationKind::Link,
+            });
         }
     }
     parts_acyclic(config)?;

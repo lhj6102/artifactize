@@ -70,6 +70,9 @@ fn config(definitions: &[(&str, bool, &[&str])], edges: &[(&str, &str)]) -> Repo
                 toolsets: Vec::new(),
                 binding: None,
                 fingerprint: declaration.fingerprint,
+                tips: Default::default(),
+                member: None,
+                link: None,
             },
         );
     }

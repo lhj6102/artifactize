@@ -1,7 +1,8 @@
 <script lang="ts">
   // A whole of a graph, in neutral lines. Drawn as a box (`whole`), it is a box around its parts'
   // nodes under a title row: its status's icon, its name, its tally and its Minimize button,
-  // closed below by the strip in its status's colour. Minimized (`minimized`), it is a node of a
+  // closed below by the strip in its status's colour. A minimized call's box holds its inputs and
+  // outputs alone, and says how many more parts it has. Minimized (`minimized`), it is a node of a
   // node's size and anatomy, its parts hidden: its icon, its name with how many parts it has
   // under it, its tally, its Expand button, and a second outline behind it. It is an Artifact of its own: the pointer and the keyboard reach it as they reach a
   // node, its button after it, and the parts of a box, drawn above it, take the pointer within
@@ -11,7 +12,7 @@
   import type { Light, Tally } from "../ipc/client";
   import Icon from "../shell/Icon.svelte";
   import { LIGHTS } from "../shell/icons";
-  import { BOX, partsCount } from "./parts";
+  import { BOX } from "./parts";
 
   let {
     data,
@@ -25,13 +26,16 @@
       open: boolean;
       inward: boolean;
       outward: boolean;
-      count: number;
+      /** What a minimized whole says of the parts it does not draw. */
+      count: string;
+      minimized: boolean;
       onminimize: () => void;
       onpan?: (event: PointerEvent) => void;
     };
   } = $props();
-  const minimized = $derived(type === "minimized");
-  const action = $derived(minimized ? "Expand" : "Minimize");
+  /** Drawn as a node, not a box. */
+  const node = $derived(type === "minimized");
+  const action = $derived(data.minimized ? "Expand" : "Minimize");
 
   function toggle(event: MouseEvent) {
     // The click is the button's, not the node's: it opens no Detail.
@@ -42,7 +46,7 @@
   /** A press on the box's face, outside its title row, pans. */
   function press(event: PointerEvent) {
     const target = event.target instanceof Element ? event.target : null;
-    if (minimized || !data.onpan || target?.closest(".title, button")) return;
+    if (node || !data.onpan || target?.closest(".title, button")) return;
     data.onpan(event);
   }
 </script>
@@ -51,7 +55,7 @@
   class="whole graph-face ported light-{data.light}"
   class:inward={data.inward}
   class:outward={data.outward}
-  class:minimized
+  class:minimized={node}
   class:selected
   class:open={data.open}
   onpointerdown={press}
@@ -64,11 +68,11 @@
     <span class="light"><Icon name={LIGHTS[data.light].icon} /></span>
     <span class="text">
       <span class="name">{data.name}</span>
-      {#if minimized}<span class="count">{partsCount(data.count)}</span>{/if}
+      {#if data.minimized}<span class="count">{data.count}</span>{/if}
     </span>
     {#if data.tally}<span class="tally" aria-hidden="true">{data.tally.passed}/{data.tally.of}</span>{/if}
     <button class="toggle nodrag nopan" type="button" title={action} aria-label="{action} {data.name} (m)" aria-keyshortcuts="m" onclick={toggle}>
-      <Icon name={minimized ? "add" : "minus"} />
+      <Icon name={data.minimized ? "add" : "minus"} />
     </button>
   </div>
   <Handle type="source" position={Position.Right} isConnectable={false} />
@@ -127,6 +131,15 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+  /* A box's title row has one line: the count follows the name. */
+  .whole:not(.minimized) .text {
+    flex-direction: row;
+    align-items: baseline;
+    gap: 8px;
+  }
+  .count {
+    flex: none;
   }
   .count,
   .tally {

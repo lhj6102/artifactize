@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { CHAT_MODEL, CONTINUE_ANSWER, CONTINUE_PROMPT, GRAPH_ANSWER, GRAPH_GATE, GRAPH_PROMPT, MOVE_ANSWER, MOVE_FILE, MOVE_MARKER, MOVE_PROMPT, installChatProvider } from "../fixtures/chat.ts";
 import { check, declareArtifact } from "../fixtures/declarations.ts";
-import { REVIEW_FINDING, REVIEW_MODEL, addWorktree, artifactizeAsync, createChecking, createCheckedOnce, createLarge, createParts, createRelease, createReviewed, createStates, git, request, savedRuns } from "../fixtures/repo.ts";
+import { REVIEW_FINDING, REVIEW_MODEL, addWorktree, artifactizeAsync, createChecking, createCheckedOnce, createCalls, createLarge, createParts, createRelease, createReviewed, createStates, git, request, savedRuns } from "../fixtures/repo.ts";
 import { processRunning } from "../platform.ts";
 import { appendText, nativePath, readTextIfExists, removeTree, writeText } from "../portable.ts";
 import { scenario, type Scenario } from "../scenario.ts";
@@ -270,6 +270,40 @@ export const scenarios: Scenario[] = [
       await app.graph.gone("a:suite/a:app");
       await app.graph.minimize("a:suite", "suite", false);
       await app.graph.node("a:suite/a:app");
+    },
+  }),
+
+  scenario({
+    id: "graph-call",
+    title: "a call of an evaluation graph first shows as a box of its input and output that says how many more parts it has and shows the verdict of a part it hides; Find opens that part on the box, and Expand draws it, until Minimize hides it again",
+    journeys: ["J-GRAPH-CALL"],
+    prepare: async (own) => {
+      const fixture = createCalls(own);
+      return { fixture, data: { run: savedRuns(fixture)[0].id } };
+    },
+    run: async (app, { data: { run } }) => {
+      await app.pane.choose("repo  master", run);
+      await app.graph.titled(run);
+      const hero = await app.graph.node("a:hero");
+      assert.match(hero.label, /^hero: RED.*, minimized, 1 more part$/, "the call says it is RED for the mesh it hides");
+      assert.match((await app.graph.node("a:enemy")).label, /^enemy: GREEN.*, minimized, 1 more part$/, "the other call is its own");
+      const outer = (await app.graph.box("a:hero"))!;
+      for (const id of ["a:hero/a:hero-sheet", "a:hero/a:hero-rig"]) {
+        await app.graph.node(id);
+        const inner = (await app.graph.box(id))!;
+        assert.ok(inner.x >= outer.x && inner.x + inner.width <= outer.x + outer.width && inner.y >= outer.y && inner.y + inner.height <= outer.y + outer.height, `${id} is drawn inside its call`);
+      }
+      await app.graph.gone("a:hero/a:hero-mesh");
+      await app.graph.openFind();
+      await app.graph.findText("hero-mesh", (shown) => shown.entries.some((entry) => entry.name === "hero-mesh"), "the hidden mesh found");
+      await app.graph.chooseFound("hero-mesh", "Artifact hero-mesh");
+      await app.graph.clickBackground();
+      await app.detail.closed();
+      await app.graph.minimize("a:hero", "hero", false);
+      await app.graph.node("a:hero/a:hero-mesh", (node) => /^hero-mesh: RED/.test(node.label), "the mesh is drawn, RED");
+      await app.graph.gone("a:enemy/a:enemy-mesh");
+      await app.graph.minimize("a:hero", "hero", true);
+      await app.graph.gone("a:hero/a:hero-mesh");
     },
   }),
 

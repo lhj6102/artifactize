@@ -93,7 +93,7 @@ Only `guide/mentions-hello` runs; `guide/heading` is reused immediately.
 
 ## 4. Explore the repository examples
 
-If you clone `https://github.com/lhj6102/artifactize`, the `examples/` directory contains ready-to-run projects demonstrating each capability:
+If you clone `https://github.com/lhj6102/artifactize`, the `examples/` directory contains projects demonstrating each capability:
 
 | Example | What it shows |
 |---|---|
@@ -101,6 +101,7 @@ If you clone `https://github.com/lhj6102/artifactize`, the `examples/` directory
 | [`examples/posts`](https://github.com/lhj6102/artifactize/tree/main/examples/posts) | A `post!` macro making three file Artifacts that share one style-checker Artifact (`house-style`), independent per-file reuse, and `tags`. |
 | [`examples/agent-tools`](https://github.com/lhj6102/artifactize/tree/main/examples/agent-tools) | An Agent eval with composed toolsets of built-in (`read`, `grep`, `view_image`, `section`) and custom `json` tools returning prioritized issues, and a Human sign-off with `open` and `read` tools. |
 | [`examples/live`](https://github.com/lhj6102/artifactize/tree/main/examples/live) | A Live URI target (`path = "https://..."`) observed by a read-only HTTP runtime check on every `verify`. |
+| [`examples/plugins/translate`](https://github.com/lhj6102/artifactize/tree/main/examples/plugins/translate) | A [shared evaluation graph](../guides/shared-graphs.md) to install into a project of your own: it takes a document and guides and checks its translation. |
 
 ## Next steps
 

@@ -5,7 +5,9 @@
 //! macros into plain Artifacts without running anything.
 
 pub(crate) mod ast;
+mod check;
 mod expand;
+mod graph;
 mod parse;
 pub(crate) mod render;
 mod scope;
@@ -18,23 +20,72 @@ pub(crate) use expand::{
     Environment, LoweredArtifact, LoweredEval, LoweredFingerprint, Piece, SlotRef, SlotTarget,
 };
 
-/// Where a definition file comes from: the project's `.artifactize/`, or a plugin, whose
-/// files may declare only its toolset and macros.
+/// Where a definition file comes from: the project's `.artifactize/`, or a plugin.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Origin {
     Project,
-    Plugin(PluginSource),
+    Plugin(Arc<PluginSource>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PluginSource {
-    pub namespace: String,
+    pub id: super::PluginId,
+    /// Its folder, relative to the workspace; a built-in one has no files there.
+    pub directory: PathBuf,
     pub viewer: bool,
+    pub builtin: bool,
+}
+
+impl PluginSource {
+    pub(crate) fn enclosed(&self) -> bool {
+        self.id.parent().is_some()
+    }
+
+    /// The name in the project of an Artifact it ships.
+    fn artifact(&self, name: &str) -> String {
+        format!("{}-{name}", self.id.as_str().replace('/', "-"))
+    }
+
+    /// Its folder as a declared path.
+    fn folder(&self) -> String {
+        format!("{}/", crate::platform::path_text(&self.directory))
+    }
+}
+
+/// What a graph's call made an Artifact, as opposed to a declaration of its own.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Member {
+    /// The Artifact the call binds, the whole this one is a part of.
+    pub call: String,
+    /// Its name inside the graph.
+    pub name: String,
+    /// What the caller puts there, for an input.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input: Option<String>,
+    /// Whether Artifacts outside the call may name it.
+    pub output: bool,
+}
+
+impl Member {
+    /// Neither an input nor an output: views of the call leave it out until asked.
+    pub fn hidden(&self) -> bool {
+        self.input.is_none() && !self.output
+    }
+}
+
+/// Advice for whoever makes an Artifact. No evaluator sees it and no fingerprint covers it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Tip {
+    pub name: String,
+    /// A file, or a folder with a SKILL.md, relative to the workspace.
+    pub path: String,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct SourceFile {
-    /// Workspace-relative for project files; `plugins/<namespace>/…` for plugin files.
+    /// Workspace-relative.
     pub path: PathBuf,
     pub text: String,
     pub origin: Origin,
@@ -170,6 +221,12 @@ pub struct Symbol {
     pub is_macro: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub params: Option<Vec<SymbolParam>>,
+    /// The inputs of a macro that makes a graph, which a call fills by name.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub inputs: Vec<SymbolInput>,
+    /// The Artifacts of the graph others may name.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub outputs: Vec<String>,
     #[serde(serialize_with = "crate::platform::path_serde::serialize")]
     pub file: PathBuf,
     pub line: usize,
@@ -181,6 +238,15 @@ pub struct Symbol {
 pub struct SymbolParam {
     pub name: String,
     pub default: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SymbolInput {
+    pub name: String,
+    /// Where it goes in the call's folder by default; a trailing `/` asks for a folder.
+    pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
 }
 
 /// Parse and expand every file, choosing each profile's branch by `environment`. A file that
@@ -222,6 +288,23 @@ pub(crate) fn read_selected(
     })
 }
 
+/// Check plugins by themselves: every name in their files resolves among them. Returns the
+/// paths they name in their own folders.
+pub(crate) fn check_plugins(
+    files: Vec<SourceFile>,
+) -> Result<Vec<PathBuf>, (Arc<Sources>, LangError)> {
+    let sources = Arc::new(Sources::new(files));
+    let parsed = sources
+        .ids()
+        .map(|(id, file)| {
+            parse::parse(id, &file.text)
+                .map(|items| (id, items))
+                .map_err(|error| (sources.clone(), LangError::new(error.span, error.message)))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    expand::check_plugins(&sources, &parsed).map_err(|error| (sources.clone(), error))
+}
+
 /// The process environment, as a project's profiles read it.
 pub(crate) fn process_environment(name: &str) -> Option<String> {
     crate::platform::environment::var_text(name)
@@ -254,6 +337,11 @@ pub(crate) fn span_of(artifact: &LoweredArtifact, keys: &[&str]) -> Span {
             .parts
             .first()
             .map_or(artifact.binding, |part| part.1),
+        ["tips", name] => artifact
+            .tips
+            .iter()
+            .find(|tip| tip.name == *name)
+            .map_or(artifact.binding, |tip| tip.span),
         ["select", ..] => artifact
             .select
             .as_ref()

@@ -1717,7 +1717,7 @@ export type Graph = {
 	update: Update,
 };
 
-/**  `target`'s evals depend on `source`; both are tree ids. */
+/**  `target`'s evals depend on `source`, or it takes its content from it; both are tree ids. */
 export type GraphEdge = {
 	source: string,
 	target: string,
@@ -1735,6 +1735,11 @@ export type GraphNode = {
 	note: string | null,
 	/**  The Artifacts of the graph it is made of directly, by tree id: drawn inside it. */
 	parts: string[],
+	/**
+	 *  Those of `parts` that a graph's call hides, neither its inputs nor its outputs: drawn
+	 *  once the call is expanded.
+	 */
+	hidden: string[],
 };
 
 export type HumanDraftChanged = {

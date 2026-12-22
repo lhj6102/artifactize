@@ -103,3 +103,45 @@ fn a_checkout_has_a_remote_once_one_is_added() {
     );
     assert!(has_remote(&checkout));
 }
+
+#[test]
+fn an_upstream_names_the_commit_only_of_an_unchanged_folder_and_never_a_credential() {
+    let root = crate::test_os::tempdir();
+    let git = |args: &[&str]| crate::test_os::git(root.path(), args);
+    git(&["init", "--quiet", "--initial-branch=main"]);
+    let folder = root.path().join("packages/studio");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("graph.artf"), "").unwrap();
+    git(&["add", "--all"]);
+    git(&[
+        "-c",
+        "user.name=artifactize",
+        "-c",
+        "user.email=artifactize@example.invalid",
+        "commit",
+        "--quiet",
+        "-m",
+        "first",
+    ]);
+    assert!(upstream(&folder).is_none(), "a checkout without a remote");
+
+    git(&[
+        "remote",
+        "add",
+        "origin",
+        "https://someone:secret@example.invalid/owner/graphs.git",
+    ]);
+    let clean = upstream(&folder).unwrap();
+    assert_eq!(clean.url, "https://example.invalid/owner/graphs.git");
+    assert_eq!(clean.path, "packages/studio");
+    assert_eq!(clean.commit.unwrap().len(), 40);
+
+    // A change elsewhere in the repository is not a change of the folder.
+    std::fs::write(root.path().join("notes.md"), "").unwrap();
+    assert!(upstream(&folder).unwrap().commit.is_some());
+    std::fs::write(folder.join("graph.artf"), "// mine\n").unwrap();
+    assert!(upstream(&folder).unwrap().commit.is_none());
+
+    git(&["remote", "set-url", "origin", "../elsewhere"]);
+    assert!(upstream(&folder).is_none(), "a path of this machine");
+}

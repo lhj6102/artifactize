@@ -160,6 +160,35 @@ identity!(PluginName, |value: &str| {
         && crate::platform::paths::portable_component(std::ffi::OsStr::new(value)).is_ok()
 });
 
+// A plugin of the project by its namespace, or one enclosed in it as `outer/inner`.
+identity!(PluginId, |value: &str| {
+    let mut names = value.splitn(2, '/');
+    names.all(|name| name.parse::<PluginName>().is_ok())
+});
+
+impl PluginId {
+    /// The plugin `name` enclosed in this one.
+    pub(crate) fn enclosing(&self, name: &PluginName) -> Self {
+        Self(format!("{self}/{name}"))
+    }
+
+    /// The namespace its files declare under.
+    pub fn namespace(&self) -> &str {
+        self.0.rsplit('/').next().expect("a split yields a part")
+    }
+
+    /// The plugin it is enclosed in.
+    pub fn parent(&self) -> Option<&str> {
+        self.0.split_once('/').map(|(parent, _)| parent)
+    }
+}
+
+impl From<&PluginName> for PluginId {
+    fn from(name: &PluginName) -> Self {
+        Self(name.to_string())
+    }
+}
+
 impl ToolFqn {
     /// `a.b.c`: dot-separated identifiers, each starting with a letter.
     pub fn namespace(value: &str) -> Result<(), String> {

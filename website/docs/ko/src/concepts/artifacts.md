@@ -49,6 +49,8 @@ artf guide = {
 - **재사용**: 각 Artifact의 `artifactsum`을 계산할 때는 선언된 `parts`(폴더, 파일, Aspect 모두 포함)에 속한 파일을 뺍니다. 상위 Artifact의 eval 재사용 키에는 모든 하위 `parts`의 fingerprint를 넣습니다. 자세한 규칙은 [fingerprint와 재사용](reuse.md#the-reuse-key)을 보세요.
 - **내장 파일 도구의 접근 범위**: 상위 Artifact의 내장 파일 도구는 eval이 그 part를 직접 가리키지 않는 한 폴더 `parts`를 건너뜁니다. 도구 종류에 따라 어떤 하위 경로에 접근할 수 있는지는 [내장 도구](../guides/tools.md#builtin-tools)를 보세요.
 
+`artf hero = character!(…)` 같은 [그래프 호출](../guides/shared-graphs.md#call-a-graph)은 새로 생기는 Artifact들을 part로 둔 전체를 바인딩합니다.
+
 ## Basis Artifact, 선언 파일 리뷰, 태그 {#basis-artifacts-definitions-and-tags}
 
 - **`basis = true`**: 팀에서 별도 eval 없이 입력으로 쓰기로 정한 Artifact(외부 요구사항 문서, 잠금 파일 등)를 표시합니다. 이 Artifact를 가리키는 eval의 재사용 키에도 해당 Artifact의 fingerprint를 넣습니다.

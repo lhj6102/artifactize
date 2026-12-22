@@ -17,6 +17,7 @@
   import GraphView from "./GraphView.svelte";
   import GraphTools from "./GraphTools.svelte";
   import { relight } from "./graph";
+  import { isCall, minimizedOf } from "./parts";
   import { keyOf } from "./monitor-state.svelte";
   import type { GraphWorkspace } from "./graph-workspace.svelte";
 
@@ -102,10 +103,11 @@
   /** Lay `graph` out with the wholes minimized on the branch now, and show it lit as `lit`
    * says once laid out, while `still` holds; again if they changed meanwhile. */
   function lay(at: Source, shape: ShapeKey, graph: Shape, still: () => boolean, lit: () => Shape): Promise<void> {
-    const minimized = untrack(() => app.monitor.minimizedOn(branch));
+    const turned = untrack(() => app.monitor.turnedOn(branch));
+    const minimized = minimizedOf(graph, turned);
     return g.positions(at, shape, graph, minimized).then((positions) => {
       if (!still()) return;
-      if (untrack(() => app.monitor.minimizedOn(branch) !== minimized)) return lay(at, shape, graph, still, lit);
+      if (untrack(() => app.monitor.turnedOn(branch) !== turned)) return lay(at, shape, graph, still, lit);
       g.shown = { source: at, shape, graph: lit(), minimized, positions };
     });
   }
@@ -113,9 +115,10 @@
   /** Minimize the whole `id` on the branch's graphs, or expand it; done once the graph shown is
    * laid out again for it. */
   function minimize(id: string, minimized: boolean): Promise<void> {
-    app.monitor.minimize(branch, id, minimized);
     const held = g.shown;
-    if (!held) return Promise.resolve();
+    const node = held?.graph.nodes.find((node) => node.id === id);
+    if (!held || !node) return Promise.resolve();
+    app.monitor.turn(branch, id, minimized !== isCall(node));
     const still = () => g.shown !== null && keyOf(g.shown.source) === keyOf(held.source) && g.shown.shape === held.shape;
     // The graph may have been lit again meanwhile: its newest lights stay.
     return lay(held.source, held.shape, held.graph, still, () => g.shown!.graph).catch((failure) => {

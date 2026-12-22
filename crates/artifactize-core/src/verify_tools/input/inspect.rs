@@ -26,6 +26,7 @@ pub(crate) enum Read {
     Config,
     Expand(ExpandInput),
     Symbols,
+    Tips(ExpandInput),
     Runs(Runs),
     Run(Show),
     Requests(Requests),
@@ -80,6 +81,7 @@ impl Inspection {
             ReadTool::Config => empty(arguments, Read::Config)?,
             ReadTool::Expand => Read::Expand(decode(arguments)?),
             ReadTool::Symbols => empty(arguments, Read::Symbols)?,
+            ReadTool::Tips => Read::Tips(decode(arguments)?),
             ReadTool::Runs => Read::Runs(decode(arguments)?),
             ReadTool::Run => {
                 let show: Show = decode(arguments)?;

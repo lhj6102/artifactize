@@ -26,6 +26,24 @@ pub(crate) struct Input<'a> {
     pub human: bool,
 }
 
+/// What an eval of `target` waits for besides `deps`: a linked input holds another Artifact's
+/// content, so reading the input is reading what it links to.
+pub(crate) fn linked<'a>(
+    target: &'a ArtifactName,
+    deps: impl IntoIterator<Item = &'a ArtifactName>,
+    links: &BTreeMap<&'a ArtifactName, &'a ArtifactName>,
+) -> Vec<&'a ArtifactName> {
+    let follow = |name: &'a ArtifactName| {
+        std::iter::successors(links.get(name).copied(), |next| links.get(next).copied())
+    };
+    let deps: Vec<_> = deps.into_iter().collect();
+    std::iter::once(target)
+        .chain(deps.iter().copied())
+        .flat_map(follow)
+        .chain(deps.iter().copied())
+        .collect()
+}
+
 #[derive(Debug)]
 pub(crate) struct Schedule<'a> {
     /// Every eval after all of its gates: Artifact cycles dependency-first, evals by ID.

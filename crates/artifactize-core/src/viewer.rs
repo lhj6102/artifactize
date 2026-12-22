@@ -14,7 +14,7 @@ use serde::Serialize;
 
 use crate::{
     config::{
-        self, Artifact, ArtifactKind, PluginName, RepoConfig,
+        self, Artifact, ArtifactKind, PluginId, RepoConfig,
         plugins::{BuiltinViewer, ViewerEntry},
     },
     graph_structure, platform, repository,
@@ -30,7 +30,7 @@ pub struct Session {
     artifact: Artifact,
     /// The viewer tool that opened it, and the plugin whose page it shows.
     tool: config::ToolFqn,
-    plugin: PluginName,
+    plugin: PluginId,
     title: String,
     entry: ViewerEntry,
 }
@@ -53,7 +53,7 @@ pub struct Review {
 pub struct Context<'a> {
     pub artifact: &'a ArtifactName,
     #[serde(rename = "type")]
-    pub type_name: &'a PluginName,
+    pub type_name: &'a PluginId,
     pub title: &'a str,
     pub target: &'a config::Target,
     pub target_kind: ArtifactKind,
@@ -114,7 +114,7 @@ impl Session {
             checkout: repository::identify(&config.root),
             artifact: artifact.clone(),
             tool: tool.clone(),
-            plugin: plugin.info.name.clone(),
+            plugin: viewer.plugin.clone(),
             title: plugin.info.title.clone(),
             entry,
         })

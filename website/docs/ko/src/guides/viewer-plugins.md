@@ -33,7 +33,7 @@ artifactize plugin list
 artifactize plugin remove NAMESPACE
 ```
 
-`PATH`에는 `plugin.toml`, toolset을 선언한 `.artf` 파일, 플러그인에 필요한 파일을 담은 폴더를 지정합니다. 플러그인을 추가하면 해당 폴더가 `.artifactize/plugins/<namespace>/`에 복사됩니다. 다른 체크아웃에서도 선언이 toolset을 찾을 수 있도록 이 폴더를 선언 파일과 함께 커밋하세요. `list`는 내장 플러그인과 프로젝트에 설치한 플러그인을 모두 보여 줍니다. 플러그인을 교체하려면 기존 플러그인을 먼저 제거하세요. 제거한 플러그인의 toolset을 선언에서 계속 조합하면 플러그인을 다시 설치하거나 선언을 고칠 때까지 `config check`에서 오류가 납니다. 내장 플러그인은 제거하거나 교체할 수 없습니다.
+`PATH`에는 `plugin.toml`, `.artf` 파일, 플러그인에 필요한 파일을 담은 폴더를 지정합니다. `.artf` 파일에는 toolset이나 [평가 그래프](shared-graphs.md#ship-a-graph)를 선언하고, 둘 다 선언해도 됩니다. Git 저장소에 있는 플러그인은 먼저 저장소를 클론한 뒤 그 안의 폴더를 추가하세요. 플러그인을 추가하면 해당 폴더가 `.artifactize/plugins/<namespace>/`에 복사됩니다. 다른 체크아웃에서도 선언이 toolset을 찾을 수 있도록 이 폴더를 선언 파일과 함께 커밋하세요. `list`는 내장 플러그인과 프로젝트에 설치한 플러그인을 모두 보여 주고, Git 저장소에서 추가한 플러그인이라면 저장소 주소와 커밋도 함께 표시합니다. 플러그인을 교체하려면 기존 플러그인을 먼저 제거하세요. 제거한 플러그인의 toolset을 선언에서 계속 조합하면 플러그인을 다시 설치하거나 선언을 고칠 때까지 `config check`에서 오류가 납니다. 내장 플러그인은 제거하거나 교체할 수 없습니다.
 
 신뢰할 수 있는 플러그인만 설치하세요. 뷰어는 아래 브리지를 통해 Artifact를 읽을 수 있습니다. 플러그인에서 선언한 Agent·Human 명령 도구는 사용자 환경에서 프로그램을 실행할 수 있습니다. 설치 명령은 [MCP](../reference/cli-and-mcp.md#mcp-stdio-server)에서도 쓸 수 있습니다.
 
@@ -58,7 +58,7 @@ tool html = {
 }
 ```
 
-`namespace`는 패키지의 `.artf` 파일이 선언하는 toolset의 이름이고, 그 도구는 모두 `NAMESPACE.TOOL`(`html.view`)이 됩니다. `title`은 뷰어 창에 표시할 플러그인 이름입니다. 패키지의 `.artf` 파일은 프로젝트와 같은 [`.artf` 코드](../reference/declarations.md#toolsets)로, namespace 이름의 `tool` 하나와 필요한 매크로를 담습니다. 명령과 도구 경로는 플러그인 패키지가 아닌, toolset을 조합한 Artifact를 기준으로 해석합니다. 뷰어를 여는 Human 도구가 없다면 `[viewer]`를 생략하세요. 뷰어를 제공하려면 `human NAME = viewer(…)`를 하나 이상 선언하고, `viewer.entry`에 패키지 안에서 외부 파일 없이 동작하는 HTML 파일을 지정하세요. Artifactize가 브라우저나 데스크톱 앱에서 이 파일을 엽니다. 직접 웹 서버를 띄울 필요는 없습니다.
+`namespace`는 패키지의 `.artf` 파일이 선언하는 toolset의 이름이고, 그 도구는 모두 `NAMESPACE.TOOL`(`html.view`)이 됩니다. `title`은 뷰어 창에 표시할 플러그인 이름입니다. 패키지의 `.artf` 파일은 프로젝트와 같은 [`.artf` 코드](../reference/declarations.md#toolsets)로, namespace 이름의 `tool` 하나와 필요한 매크로, eval이 읽는 `basis` Artifact를 담습니다. 프로젝트에서는 매크로를 `NAMESPACE.macro!(…)`로 부릅니다. 명령과 도구 경로는 플러그인 패키지가 아닌, toolset을 조합한 Artifact를 기준으로 해석합니다. 뷰어를 여는 Human 도구가 없다면 `[viewer]`를 생략하세요. 뷰어를 제공하려면 `human NAME = viewer(…)`를 하나 이상 선언하고, `viewer.entry`에 패키지 안에서 외부 파일 없이 동작하는 HTML 파일을 지정하세요. Artifactize가 브라우저나 데스크톱 앱에서 이 파일을 엽니다. 직접 웹 서버를 띄울 필요는 없습니다.
 
 ## 뷰어 브리지 {#viewer-bridge}
 

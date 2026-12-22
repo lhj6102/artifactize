@@ -61,6 +61,8 @@ impl From<&config::Artifact> for Artifact {
             views: Field::Value((&source.views).into()),
             basis: source.basis.into(),
             fingerprint: source.fingerprint.as_ref().map(Fingerprint::from).into(),
+            member: optional(source.member.clone()),
+            link: optional(source.link.clone()),
             extra,
         }
     }

@@ -1,9 +1,11 @@
-//! Toolsets that come with artifactize or a plugin. A plugin is a folder with a `plugin.toml`
-//! naming its namespace, its `.artf` files declaring that namespace's toolset and any macros,
-//! and optionally a viewer page.
+//! What comes with artifactize or a plugin. A plugin is a folder with a `plugin.toml` naming
+//! its namespace, `.artf` files declaring toolsets, macros and the material it ships, and
+//! optionally a viewer page. It may enclose complete plugins under `plugins/`, which only its
+//! own files see.
 
 use std::{
     collections::BTreeMap,
+    ffi::OsStr,
     fs::File,
     io::Read,
     path::{Path, PathBuf},
@@ -12,8 +14,15 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use super::{ConfigError, LogicalPath, PluginName, discovery::DEFINITION_DIR};
+use super::{
+    ConfigError, LogicalPath, PluginId, PluginName,
+    discovery::DEFINITION_DIR,
+    lang::{Origin, PluginSource, SourceFile},
+};
 use crate::{platform, scope};
+
+mod provenance;
+pub use provenance::Provenance;
 
 pub(super) const DIRECTORY: &str = "plugins";
 const MANIFEST: &str = "plugin.toml";
@@ -102,34 +111,89 @@ pub struct PluginInfo {
     pub title: String,
     pub builtin: bool,
     pub viewer: bool,
+    /// Where it was installed from, when that was a Git checkout with a remote.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin: Option<Provenance>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct Plugin {
     pub info: PluginInfo,
     pub viewer: Option<ViewerEntry>,
     /// Its `.artf` files, by their path under `plugins/<namespace>/`.
     pub sources: Vec<(PathBuf, String)>,
+    /// The plugins only its own files see.
+    enclosed: Vec<Plugin>,
 }
 
 impl Plugin {
-    pub(super) fn source_files(&self) -> impl Iterator<Item = super::lang::SourceFile> + '_ {
-        self.sources
-            .iter()
-            .map(|(path, text)| super::lang::SourceFile {
-                path: PathBuf::from(DIRECTORY)
-                    .join(self.info.name.as_str())
-                    .join(path),
-                text: text.clone(),
-                origin: super::lang::Origin::Plugin(super::lang::PluginSource {
-                    namespace: self.info.name.to_string(),
-                    viewer: self.viewer.is_some(),
-                }),
-            })
+    /// Its definition files, declared as the plugin `id` in `directory`.
+    fn source_files(
+        &self,
+        id: &PluginId,
+        directory: &Path,
+    ) -> impl Iterator<Item = SourceFile> + use<'_> {
+        let source = Arc::new(source(id, directory, self.viewer.is_some()));
+        self.sources.iter().map(move |(path, text)| SourceFile {
+            path: source.directory.join(path),
+            text: text.clone(),
+            origin: Origin::Plugin(source.clone()),
+        })
     }
 }
 
-pub(crate) type Catalog = BTreeMap<PluginName, Arc<Plugin>>;
+/// The plugin `id` as the source of definition files in `directory`.
+pub(crate) fn source(id: &PluginId, directory: &Path, viewer: bool) -> PluginSource {
+    PluginSource {
+        id: id.clone(),
+        directory: directory.to_owned(),
+        viewer,
+        builtin: BuiltinViewer::ALL
+            .iter()
+            .any(|(_, name, ..)| *name == id.as_str()),
+    }
+}
+
+/// Every plugin the project reads with, the enclosed ones by their own ids.
+pub(crate) type Catalog = BTreeMap<PluginId, Arc<Plugin>>;
+
+/// The definition files of every plugin of `catalog`. A built-in one's lie in no folder of the
+/// workspace: they read as `plugins/<namespace>/…`.
+pub(super) fn source_files(catalog: &Catalog) -> impl Iterator<Item = SourceFile> {
+    catalog.iter().flat_map(|(id, plugin)| {
+        let directory = if plugin.info.builtin {
+            Path::new(DIRECTORY).join(id.as_str())
+        } else {
+            folder(id)
+        };
+        plugin.source_files(id, &directory)
+    })
+}
+
+/// Where the plugin `id` is installed, relative to the workspace.
+fn folder(id: &PluginId) -> PathBuf {
+    id.as_str()
+        .split('/')
+        .fold(PathBuf::from(DEFINITION_DIR), |folder, name| {
+            folder.join(DIRECTORY).join(name)
+        })
+}
+
+/// Whether `path`, relative to the workspace, is an installed plugin's.
+pub(super) fn installed(path: &Path) -> bool {
+    path.starts_with(Path::new(DEFINITION_DIR).join(DIRECTORY))
+}
+
+fn insert(catalog: &mut Catalog, plugin: Plugin) {
+    let id = PluginId::from(&plugin.info.name);
+    for enclosed in &plugin.enclosed {
+        catalog.insert(
+            id.enclosing(&enclosed.info.name),
+            Arc::new(enclosed.clone()),
+        );
+    }
+    catalog.insert(id, Arc::new(plugin));
+}
 
 pub(crate) fn read_document(file: File) -> Result<String, String> {
     if !file
@@ -158,9 +222,11 @@ fn builtins() -> impl Iterator<Item = Plugin> {
                 title: title.into(),
                 builtin: true,
                 viewer: true,
+                origin: None,
             },
             viewer: Some(ViewerEntry::Builtin { viewer }),
             sources: vec![(PathBuf::from(format!("{name}.artf")), source.into())],
+            enclosed: Vec::new(),
         })
 }
 
@@ -178,8 +244,43 @@ fn definitions(root: &Path) -> Result<PathBuf, ConfigError> {
     Ok(definitions)
 }
 
-/// Read one plugin folder: its manifest, its viewer page and its `.artf` files.
+/// Read one plugin folder: its manifest, its viewer page, its `.artf` files and the plugins
+/// it encloses.
 pub(super) fn read(directory: &Path) -> Result<Plugin, ConfigError> {
+    let mut plugin = read_one(directory)?;
+    plugin.info.origin = provenance::read(directory)?;
+    let folder = directory.join(DIRECTORY);
+    for path in folders(directory)? {
+        let enclosed = read_one(&path)?;
+        let name = &enclosed.info.name;
+        named_after(&path, name)?;
+        if *name == plugin.info.name {
+            return Err(ConfigError::new(
+                &path,
+                "An enclosed plugin has a namespace of its own.",
+            ));
+        }
+        if !folders(&path)?.is_empty() {
+            return Err(ConfigError::new(
+                path.join(DIRECTORY),
+                "An enclosed plugin encloses no other; put them side by side.",
+            ));
+        }
+        plugin.enclosed.push(enclosed);
+    }
+    if plugin.sources.is_empty() {
+        return Err(ConfigError::new(
+            folder.parent().expect("a plugin's folder"),
+            format!(
+                "Plugin {} declares nothing: add an .artf file with a toolset or an `artf!` macro.",
+                plugin.info.name
+            ),
+        ));
+    }
+    Ok(plugin)
+}
+
+fn read_one(directory: &Path) -> Result<Plugin, ConfigError> {
     let manifest_path = directory.join(MANIFEST);
     let source = scope::open_scoped(directory, MANIFEST)
         .map_err(|error| ConfigError::new(&manifest_path, error))?;
@@ -247,53 +348,31 @@ pub(super) fn read(directory: &Path) -> Result<Plugin, ConfigError> {
         ));
     }
     sources.sort();
-    if sources.is_empty() {
-        return Err(ConfigError::new(
-            directory,
-            format!(
-                "Plugin {} declares no tools: add an .artf file with `tool {} = {{ … }}`.",
-                manifest.namespace, manifest.namespace
-            ),
-        ));
-    }
     Ok(Plugin {
         info: PluginInfo {
             name: manifest.namespace,
             title: manifest.title,
             builtin: false,
             viewer: viewer.is_some(),
+            origin: None,
         },
         viewer,
         sources,
+        enclosed: Vec::new(),
     })
 }
 
-/// The built-in plugins alone.
-pub(crate) fn builtin_catalog() -> Catalog {
-    builtins()
-        .map(|plugin| (plugin.info.name.clone(), Arc::new(plugin)))
-        .collect()
-}
-
-/// The built-in plugins and those installed under `.artifactize/plugins/`.
-pub(crate) fn catalog(root: &Path) -> Result<Catalog, ConfigError> {
-    let mut plugins: Catalog = builtins()
-        .map(|plugin| (plugin.info.name.clone(), Arc::new(plugin)))
-        .collect();
-    let parent = root.join(DEFINITION_DIR);
+/// The plugin folders under `parent/plugins/`, in name order; none without that folder.
+fn folders(parent: &Path) -> Result<Vec<PathBuf>, ConfigError> {
     let directory = parent.join(DIRECTORY);
-    if !platform::paths::reusable_directory(root, DEFINITION_DIR)
-        .map_err(|error| ConfigError::new(&parent, error))?
-    {
-        return Ok(plugins);
-    }
-    if !platform::paths::reusable_directory(&parent, DIRECTORY)
+    if !platform::paths::reusable_directory(parent, DIRECTORY)
         .map_err(|error| ConfigError::new(&directory, error))?
     {
-        return Ok(plugins);
+        return Ok(Vec::new());
     }
     let opened = platform::open_directory(&directory)
         .map_err(|error| ConfigError::new(&directory, error))?;
+    let mut folders = Vec::new();
     for entry in platform::read_dir(&opened).map_err(|error| ConfigError::new(&directory, error))? {
         let entry = entry.map_err(|error| ConfigError::new(&directory, error))?;
         let name = entry.file_name();
@@ -301,65 +380,99 @@ pub(crate) fn catalog(root: &Path) -> Result<Catalog, ConfigError> {
             continue; // Installer staging, not a discoverable plugin name.
         }
         let path = directory.join(&name);
-        let kind = entry
+        match entry
             .file_type()
-            .map_err(|error| ConfigError::new(&path, error))?;
-        if kind == platform::FileKind::File {
-            continue;
+            .map_err(|error| ConfigError::new(&path, error))?
+        {
+            platform::FileKind::File => {}
+            platform::FileKind::Directory => folders.push(path),
+            _ => {
+                return Err(ConfigError::new(
+                    &path,
+                    "A plugin must be a real directory, not a link or special file.",
+                ));
+            }
         }
-        if kind != platform::FileKind::Directory {
-            return Err(ConfigError::new(
-                &path,
-                "A plugin must be a real directory, not a link or special file.",
-            ));
-        }
+    }
+    folders.sort();
+    Ok(folders)
+}
+
+/// A plugin is found by its folder's name; the built-in ones have no folder to find.
+fn named_after(path: &Path, name: &PluginName) -> Result<(), ConfigError> {
+    if path
+        .file_name()
+        .is_none_or(|folder| folder != name.as_str())
+    {
+        return Err(ConfigError::new(
+            path,
+            "The directory name must match the plugin's namespace.",
+        ));
+    }
+    if builtins().any(|builtin| builtin.info.name == *name) {
+        return Err(ConfigError::new(
+            path,
+            "Built-in plugin namespaces are reserved.",
+        ));
+    }
+    Ok(())
+}
+
+/// The built-in plugins alone.
+pub(crate) fn builtin_catalog() -> Catalog {
+    let mut catalog = Catalog::new();
+    for plugin in builtins() {
+        insert(&mut catalog, plugin);
+    }
+    catalog
+}
+
+/// The built-in plugins and those installed under `.artifactize/plugins/`.
+pub(crate) fn catalog(root: &Path) -> Result<Catalog, ConfigError> {
+    let mut plugins = builtin_catalog();
+    let definitions = root.join(DEFINITION_DIR);
+    if !platform::paths::reusable_directory(root, DEFINITION_DIR)
+        .map_err(|error| ConfigError::new(&definitions, error))?
+    {
+        return Ok(plugins);
+    }
+    for path in folders(&definitions)? {
         let plugin = read(&path)?;
-        if name != plugin.info.name.as_str() {
-            return Err(ConfigError::new(
-                &path,
-                "The directory name must match the plugin's namespace.",
-            ));
-        }
-        if plugins.contains_key(&plugin.info.name) {
-            return Err(ConfigError::new(
-                &path,
-                "Built-in plugin namespaces are reserved.",
-            ));
-        }
-        plugins.insert(plugin.info.name.clone(), Arc::new(plugin));
+        named_after(&path, &plugin.info.name)?;
+        insert(&mut plugins, plugin);
     }
     Ok(plugins)
 }
 
 pub fn list(root: &Path) -> Result<Vec<PluginInfo>, ConfigError> {
     let directory = definitions(root)?;
-    catalog(directory.parent().expect("workspace root"))
-        .map(|plugins| plugins.values().map(|plugin| plugin.info.clone()).collect())
+    let plugins = catalog(directory.parent().expect("workspace root"))?;
+    Ok(plugins
+        .iter()
+        .filter(|(id, _)| id.parent().is_none())
+        .map(|(_, plugin)| plugin.info.clone())
+        .collect())
 }
 
-/// A plugin's files must read on their own: its toolset and macros, with the built-ins.
-fn validate(plugin: &Plugin) -> Result<(), ConfigError> {
-    let files = builtins()
-        .chain(std::iter::once(Plugin {
-            info: plugin.info.clone(),
-            viewer: plugin.viewer.clone(),
-            sources: plugin.sources.clone(),
-        }))
-        .flat_map(|plugin| plugin.source_files().collect::<Vec<_>>())
-        .collect();
-    // A plugin declares toolsets and macros, never profiles: no environment to read.
-    let program =
-        super::lang::read(files, &|_| None).map_err(|(sources, error)| sources.error(error))?;
-    if !program.symbols.iter().any(|symbol| {
-        symbol.kind == "tool" && !symbol.is_macro && symbol.name == plugin.info.name.as_str()
-    }) {
-        return Err(ConfigError::new(
-            PathBuf::from(plugin.info.name.as_str()),
-            format!(
-                "Plugin {0} declares no `tool {0} = {{ … }}`.",
-                plugin.info.name
-            ),
-        ));
+/// A plugin must read on its own, with only the built-in ones beside it, and hold every file
+/// it names in `folder`.
+fn validate(plugin: &Plugin, folder: &Path) -> Result<(), ConfigError> {
+    let mut catalog = builtin_catalog();
+    insert(&mut catalog, plugin.clone());
+    // Every name of a macro's body is checked here, before a project calls it; only the
+    // paths it ships are left to look at.
+    for path in super::lang::check_plugins(source_files(&catalog).collect())
+        .map_err(|(sources, error)| sources.error(error))?
+    {
+        let within = path
+            .strip_prefix(self::folder(&PluginId::from(&plugin.info.name)))
+            .expect("a plugin's file is under its folder");
+        if platform::path_kind(&folder.join(within)).is_err() {
+            return Err(ConfigError::new(
+                folder.join(within),
+                "The plugin names this path but does not ship it.",
+            ));
+        }
     }
     Ok(())
 }
@@ -370,7 +483,7 @@ pub fn add(root: &Path, source: &Path) -> Result<PluginInfo, ConfigError> {
     let directory = definitions.join(DIRECTORY);
     let source = platform::canonicalize(source).map_err(|error| ConfigError::new(source, error))?;
     let plugin = read(&source)?;
-    validate(&plugin)?;
+    validate(&plugin, &source)?;
     let installed = directory.join(plugin.info.name.as_str());
     if builtins().any(|builtin| builtin.info.name == plugin.info.name) {
         return Err(ConfigError::new(
@@ -397,10 +510,11 @@ pub fn add(root: &Path, source: &Path) -> Result<PluginInfo, ConfigError> {
     let staged = platform::private_tempdir_in(".install-", &directory)
         .map_err(|error| ConfigError::new(&directory, error))?;
     let payload = staged.path().join("plugin");
-    let source =
+    let opened =
         platform::open_directory(&source).map_err(|error| ConfigError::new(&source, error))?;
-    platform::paths::copy_portable_tree(&source, &payload)
+    platform::paths::copy_portable_tree(&opened, &payload, &[OsStr::new(".git")])
         .map_err(|error| ConfigError::new(&installed, error))?;
+    provenance::write(&source, &payload)?;
     let validated = read(&payload)?;
     if validated.info.name != plugin.info.name {
         return Err(ConfigError::new(
@@ -449,9 +563,7 @@ pub fn remove(root: &Path, name: &PluginName) -> Result<(), ConfigError> {
 /// one installed before 0.27 converted in memory. Returns the files a converted plugin is
 /// written as: its new manifest and its toolset.
 pub(super) fn migrate(root: &Path) -> Result<(Catalog, Vec<(PathBuf, String)>), ConfigError> {
-    let mut plugins: Catalog = builtins()
-        .map(|plugin| (plugin.info.name.clone(), Arc::new(plugin)))
-        .collect();
+    let mut plugins = builtin_catalog();
     let mut writes = Vec::new();
     let directory = root.join(DEFINITION_DIR).join(DIRECTORY);
     if !platform::paths::reusable_directory(root, DEFINITION_DIR)
@@ -481,8 +593,7 @@ pub(super) fn migrate(root: &Path) -> Result<(Catalog, Vec<(PathBuf, String)>), 
         let table: toml::Table =
             toml::from_str(&source).map_err(|error| ConfigError::new(&manifest_path, error))?;
         if !table.contains_key("type") && !table.contains_key("views") {
-            let plugin = read(&path)?;
-            plugins.insert(plugin.info.name.clone(), Arc::new(plugin));
+            insert(&mut plugins, read(&path)?);
             continue;
         }
         let invalid = |message: &str| ConfigError::new(&manifest_path, message);
@@ -547,17 +658,19 @@ pub(super) fn migrate(root: &Path) -> Result<(Catalog, Vec<(PathBuf, String)>), 
                 title,
                 builtin: false,
                 viewer: viewer.is_some(),
+                origin: None,
             },
             viewer,
             sources: vec![(file.clone(), tools.clone())],
+            enclosed: Vec::new(),
         };
-        validate(&plugin)?;
+        validate(&plugin, &path)?;
         writes.push((
             manifest_path.clone(),
             toml::to_string(&manifest).expect("a manifest is TOML"),
         ));
         writes.push((destination, tools));
-        plugins.insert(namespace, Arc::new(plugin));
+        insert(&mut plugins, plugin);
     }
     Ok((plugins, writes))
 }

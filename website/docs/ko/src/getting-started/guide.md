@@ -93,7 +93,7 @@ artifactize verify --all --wait
 
 ## 4. 저장소 예제 둘러보기 {#4-explore-the-repository-examples}
 
-`https://github.com/lhj6102/artifactize` 저장소를 복제하면 `examples/` 폴더에서 주요 기능을 다룬 예제 프로젝트를 바로 실행해 볼 수 있습니다.
+`https://github.com/lhj6102/artifactize` 저장소를 복제하면 `examples/` 폴더에서 주요 기능을 다룬 예제 프로젝트를 볼 수 있습니다.
 
 | 예제 | 다루는 기능 |
 |---|---|
@@ -101,6 +101,7 @@ artifactize verify --all --wait
 | [`examples/posts`](https://github.com/lhj6102/artifactize/tree/main/examples/posts) | `post!` 매크로로 만든 파일 Artifact 세 개가 공용 스타일 검사기 Artifact(`house-style`)를 함께 쓰면서 파일별로 결과를 재사용하는 구조와 `tags`. |
 | [`examples/agent-tools`](https://github.com/lhj6102/artifactize/tree/main/examples/agent-tools) | 내장 도구(`read`, `grep`, `view_image`, `section`)와 사용자 지정 `json` 도구를 toolset으로 조합해 우선순위별 issue를 보고하는 Agent eval, 그리고 `open`·`read` 도구를 쓰는 Human 승인. |
 | [`examples/live`](https://github.com/lhj6102/artifactize/tree/main/examples/live) | 외부 서비스 URI(`path = "https://..."`)를 `verify`할 때마다 읽기 전용 HTTP 명령으로 확인하는 Live Artifact. |
+| [`examples/plugins/translate`](https://github.com/lhj6102/artifactize/tree/main/examples/plugins/translate) | 내 프로젝트에 설치해 쓰는 [공유 평가 그래프](../guides/shared-graphs.md). 문서를 넣으면 번역 작업을 안내하고 결과를 검증합니다. |
 
 ## 다음 단계 {#next-steps}
 

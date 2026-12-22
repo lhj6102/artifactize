@@ -37,6 +37,15 @@ pub fn rename(
         .iter()
         .find(|artifact| artifact.name == old.as_str())
         .ok_or_else(|| ConfigError::new(&root, format!("Unknown Artifact {old}.")))?;
+    if let Some(member) = &lowered.member {
+        return Err(ConfigError::new(
+            &root,
+            format!(
+                "{old} is made by the call {}; rename the call, or change its name in the graph.",
+                member.call
+            ),
+        ));
+    }
     if let Some(taken) = program.artifacts.iter().find(|artifact| {
         artifact.name.eq_ignore_ascii_case(new.as_str()) && artifact.name != old.as_str()
     }) {
@@ -46,10 +55,24 @@ pub fn rename(
         ));
     }
     let binding_file = lowered.binding.file;
-    let mut edits: BTreeMap<lang::FileId, Vec<std::ops::Range<usize>>> = BTreeMap::new();
+    // The Artifacts a graph call makes are named after it, so they are renamed with it.
+    let renamed: BTreeMap<&str, String> = program
+        .artifacts
+        .iter()
+        .filter_map(|artifact| {
+            let member = artifact.member.as_ref()?;
+            (member.call == old.as_str())
+                .then(|| (artifact.name.as_str(), format!("{new}-{}", member.name)))
+        })
+        .chain([(old.as_str(), new.to_string())])
+        .collect();
+    let mut edits: BTreeMap<lang::FileId, Vec<(std::ops::Range<usize>, &str)>> = BTreeMap::new();
     for (span, name) in &program.names {
-        if name == old.as_str() {
-            edits.entry(span.file).or_default().push(span.range());
+        if let Some(renamed) = renamed.get(name.as_str()) {
+            edits
+                .entry(span.file)
+                .or_default()
+                .push((span.range(), renamed));
         }
     }
     let mut changed = BTreeMap::new();
@@ -65,11 +88,11 @@ pub fn rename(
                 ),
             ));
         }
-        ranges.sort_by_key(|range| std::cmp::Reverse(range.start));
+        ranges.sort_by_key(|(range, _)| std::cmp::Reverse(range.start));
         ranges.dedup();
         let mut text = source.text.clone();
-        for range in &ranges {
-            text.replace_range(range.clone(), new.as_str());
+        for (range, renamed) in &ranges {
+            text.replace_range(range.clone(), renamed);
         }
         files.push((source.path.clone(), ranges.len()));
         changed.insert(root.join(&source.path), text);
@@ -79,7 +102,7 @@ pub fn rename(
     let only = program
         .artifacts
         .iter()
-        .filter(|artifact| artifact.binding.file == binding_file)
+        .filter(|artifact| artifact.binding.file == binding_file && artifact.member.is_none())
         .count()
         == 1;
     let moved = if only

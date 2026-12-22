@@ -18,9 +18,10 @@ Verify와 Review에는 `artifactize`를, Chat에는 [`artifactize-chat`](#chat-c
 | `config check` | — | 프로젝트 코드를 실행하지 않고 `.artifactize/` 선언을 정적으로 검증합니다. | `0` 유효함, `2` 오류 |
 | `config graph [ARTIFACT]` | `--impact` | Artifact, eval, 순환 참조로 묶인 항목, 각 입력을 사용하는 eval을 출력합니다(`--impact`를 지정하면 해당 Artifact에 의존하는 하위 항목도 표시). | `0` |
 | `config expand [ARTIFACT]` | — | 각 Artifact(또는 지정한 Artifact 하나)의 바인딩을 매크로와 toolset까지 채워 펼친 결과를 출력합니다. 결과마다 앞에 바인딩한 파일과 줄을 적습니다. | `0`, `2` 잘못된 선언 |
-| `config symbols` | — | 전역 바인딩(Artifact, toolset, profile)과 매크로 시그니처를 선언된 위치와 함께 나열합니다. | `0`, `2` 잘못된 선언 |
+| `config symbols` | — | 전역 바인딩(Artifact, toolset, profile)과 매크로 시그니처를 선언된 위치와 함께 나열합니다. [그래프](../guides/shared-graphs.md)라면 입력마다 필요한 내용과 출력도 보여 줍니다. | `0`, `2` 잘못된 선언 |
+| `config tips [ARTIFACT]` | — | Artifact의 [팁](../guides/shared-graphs.md#tips)과, 그래프 안의 이름이 이 프로젝트에서 무엇인지 출력합니다. Artifact를 지정하지 않으면 팁이 있는 Artifact를 나열합니다. | `0`, `2` 잘못된 선언 |
 | `config migrate` | `--repo PATH` | [예전 정의를](declarations.md#upgrading-an-in-tree-project) `.artf` 언어로 바꿉니다. | `0` |
-| `plugin add PATH` | `--repo PATH` | 폴더에서 [뷰어 플러그인](../guides/viewer-plugins.md)을 설치합니다. | `0` |
+| `plugin add PATH` | `--repo PATH` | 폴더에서 [플러그인](../guides/viewer-plugins.md#install-a-plugin)을 설치합니다. | `0` |
 | `plugin remove NAMESPACE` | `--repo PATH` | 프로젝트에 설치한 플러그인을 namespace로 제거합니다. | `0` |
 | `plugin list` | `--repo PATH` | 내장 플러그인과 프로젝트에 설치한 플러그인을 나열합니다. | `0` |
 | `config rename OLD NEW` | — | 코드에서 Artifact `OLD`를 가리키는 모든 곳(바인딩, `parts`, slot, `deps`)의 이름을 `NEW`로 바꿉니다. | `0` |
@@ -138,7 +139,8 @@ Run을 제출할 때는 `verify`, 조회할 때는 `run_show`, 취소할 때는 
 | `status` | 선택적 `scope` (Selection 객체, 기본 `{"kind":"all"}`) | 현재 상태를 보여 주고, `verify`를 실행했을 때 각 eval을 새로 실행할지(`execute`), 이전 결과를 재사용할지(`reuse`), 선행 조건이 충족될 때까지 대기할지(`wait`), 실행이 막힐지(`blocked`) 알려 줍니다. |
 | `config_check` | 없음 | `.artifactize/` 선언을 정적으로 검증합니다. |
 | `config_expand` | 선택적 `artifact` | 각 Artifact(또는 하나)의 바인딩을 펼친 결과를 바인딩한 위치와 함께 반환합니다. 형식은 `config expand --json`과 같습니다. |
-| `config_symbols` | 없음 | 전역 바인딩과 매크로 시그니처를 `config symbols --json`과 같은 형식으로 반환합니다. |
+| `config_symbols` | 없음 | 전역 바인딩, 매크로 시그니처, 그래프의 입력과 출력을 `config symbols --json`과 같은 형식으로 반환합니다. |
+| `config_tips` | 선택적 `artifact` | Artifact의 팁 본문과 그래프 안의 이름을, 지정하지 않으면 팁이 있는 모든 Artifact를 `config tips --json`과 같은 형식으로 반환합니다. |
 | `plugin_list` | 없음 | 내장 플러그인과 프로젝트에 설치한 플러그인을 CLI JSON 형식으로 페이지별로 반환합니다. |
 | `plugin_add` | `path` (폴더 절대 경로) | 플러그인을 설치합니다. `action: "added"`와 플러그인 namespace 및 상세 정보를 반환합니다. |
 | `plugin_remove` | `namespace` | 프로젝트에 설치한 플러그인을 제거합니다. `action: "removed"`와 namespace를 반환합니다. |

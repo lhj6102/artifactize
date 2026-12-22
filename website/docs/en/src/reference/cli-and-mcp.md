@@ -18,9 +18,10 @@ Most `artifactize` subcommands accept `--repo PATH`, `--state-dir PATH`, and `--
 | `config check` | — | Validates `.artifactize/` definitions statically without running project code. | `0` valid, `2` invalid |
 | `config graph [ARTIFACT]` | `--impact` | Prints Artifacts, evals, cycle components, and input-to-consumer relations (`--impact` adds downstream consumers). | `0` |
 | `config expand [ARTIFACT]` | — | Prints what each Artifact's binding (or one Artifact's) expands to, macros and toolsets filled in, after the file and line it is bound at. | `0`, `2` invalid |
-| `config symbols` | — | Lists the global bindings: Artifacts, toolsets and profiles, and the macros' signatures, each with where it is declared. | `0`, `2` invalid |
+| `config symbols` | — | Lists the global bindings: Artifacts, toolsets and profiles, and the macros' signatures, each with where it is declared. A [graph](../guides/shared-graphs.md) also shows its inputs, with what each needs, and its outputs. | `0`, `2` invalid |
+| `config tips [ARTIFACT]` | — | Prints an Artifact's [tips](../guides/shared-graphs.md#tips) and what its graph's names are here, or lists the Artifacts that have tips. | `0`, `2` invalid |
 | `config migrate` | `--repo PATH` | [Converts older definitions](declarations.md#upgrading-an-in-tree-project) into the `.artf` language. | `0` |
-| `plugin add PATH` | `--repo PATH` | Installs a [viewer plugin](../guides/viewer-plugins.md) from a folder. | `0` |
+| `plugin add PATH` | `--repo PATH` | Installs a [plugin](../guides/viewer-plugins.md#install-a-plugin) from a folder. | `0` |
 | `plugin remove NAMESPACE` | `--repo PATH` | Removes a project-installed plugin by its namespace. | `0` |
 | `plugin list` | `--repo PATH` | Lists the built-in and project-installed plugins. | `0` |
 | `config rename OLD NEW` | — | Renames Artifact `OLD` to `NEW` wherever the code names it: its binding, `parts`, slots and `deps`. | `0` |
@@ -138,7 +139,8 @@ Use `verify`, `run_show`, and `run_cancel` to submit, read, and cancel Runs. The
 | `status` | optional `scope` (Selection object, default `{"kind":"all"}`) | Predicts current states and `execute`/`reuse`/`wait`/`blocked` actions. |
 | `config_check` | none | Static validation of `.artifactize/` definitions. |
 | `config_expand` | optional `artifact` | What each Artifact's binding (or one Artifact's) expands to, with where it is bound, as `config expand --json` prints it. |
-| `config_symbols` | none | The global bindings and macro signatures, as `config symbols --json` prints them. |
+| `config_symbols` | none | The global bindings, macro signatures and graphs' inputs and outputs, as `config symbols --json` prints them. |
+| `config_tips` | optional `artifact` | An Artifact's tips with their text and its graph's names, or every Artifact that has tips, as `config tips --json` prints them. |
 | `plugin_list` | none | Lists the built-in and project-installed plugins in the paged CLI JSON format. |
 | `plugin_add` | `path` (absolute folder) | Installs a plugin. Returns its namespace and details with `action: "added"`. |
 | `plugin_remove` | `namespace` | Removes a project-installed plugin. Returns its namespace with `action: "removed"`. |

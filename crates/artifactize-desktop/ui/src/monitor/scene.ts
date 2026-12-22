@@ -8,7 +8,7 @@ import type { Light, Shape } from "../ipc/client";
 import { ICONS, LIGHTS } from "../shell/icons";
 import { BLOCKING, type Point } from "./graph";
 import { NODE } from "./layout";
-import { BOX, partsCount } from "./parts";
+import { BOX } from "./parts";
 
 /** The side of one cell of the index, in graph coordinates: a few Artifacts across. */
 const CELL = 1024;
@@ -144,7 +144,7 @@ export function hit(at: Scene, point: Point): string | null {
 
 /** What to paint: the graph's lights, the camera, the canvas's size and pixel ratio, whether
  * the Artifacts are painted as boxes, the copies that show the opened Artifact, and the
- * minimized wholes by key with how many parts each holds. */
+ * minimized wholes by key with what each says of its parts. */
 export type Paint = {
   graph: Shape;
   viewport: Viewport;
@@ -153,7 +153,7 @@ export type Paint = {
   ratio: number;
   boxes: boolean;
   opened: ReadonlySet<string>;
-  minimized: ReadonlyMap<string, number>;
+  minimized: ReadonlyMap<string, string>;
 };
 
 /** The graph's edges by the numbers of their ends in a scene, with their lights. */
@@ -304,7 +304,7 @@ function paint(context: CanvasRenderingContext2D, at: Scene, what: Paint) {
       end = (TOGGLE_END + TOGGLE + NODE_GAP) * zoom;
     }
     const tally = node?.tally ? `${node.tally.passed}/${node.tally.of}` : "";
-    const count = folded === undefined ? "" : partsCount(folded);
+    const count = folded === undefined ? "" : folded;
     if (node) names.push({ x: x + start, y: y + row / 2, width: w - start - end, text: node.name, count, tally, whole });
     // Wherever names are painted, so are the ports, however small.
     if (inward[number] || outward[number]) {

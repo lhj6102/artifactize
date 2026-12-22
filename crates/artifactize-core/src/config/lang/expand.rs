@@ -5,14 +5,16 @@ use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,
     rc::Rc,
+    sync::Arc,
 };
 
 use serde_json::{Map, Value, json};
 
 use super::{
-    LangError, Origin, PluginSource, Sources, Symbol, SymbolParam,
+    LangError, Member, Origin, PluginSource, Sources, Symbol, SymbolInput, SymbolParam, Tip,
     ast::{Block, Entry, Expr, FileId, Item, ItemKind, Name, ProfileBody, ProfileItem, Span},
-    scope::{Decl, Env, Globals, ProfileDecl, bind, names},
+    graph::{self, Node, Place, Reach, Shape},
+    scope::{Decl, Env, Globals, ProfileDecl, Space, bind, names},
     values::{MAX_DEPTH, Strings},
 };
 use crate::config::{
@@ -114,6 +116,11 @@ pub(crate) struct LoweredArtifact {
     /// Where each composed tool is declared, by `audience.fqn`.
     pub tool_spans: BTreeMap<String, Span>,
     pub evals: Vec<LoweredEval>,
+    pub tips: Vec<Tip>,
+    /// The graph call that made it.
+    pub member: Option<Member>,
+    /// The Artifact a graph's input takes its content from.
+    pub link: Option<(String, Span)>,
 }
 
 pub(super) struct Expanded {
@@ -138,11 +145,16 @@ pub(super) struct Expander<'a> {
     pub nodes: Cell<usize>,
     pub scoped: bool,
     frames: RefCell<Vec<(Span, String)>>,
-    visiting: RefCell<Vec<(ItemKind, String)>>,
+    /// The toolsets being resolved, each by where it is named.
+    visiting: RefCell<Vec<Span>>,
     current: RefCell<Option<String>>,
     imports: RefCell<std::collections::BTreeSet<FileId>>,
     /// Every span that named an Artifact, for `config rename`.
     pub names: RefCell<std::collections::BTreeSet<(Span, String)>>,
+    /// Every Artifact of the project and how it may be named.
+    pub known: BTreeMap<String, Reach<'a>>,
+    /// What plugins ship and an expansion named, by its name in the project.
+    pub shipped: RefCell<BTreeMap<String, (&'a Item, Arc<PluginSource>)>>,
     /// The profiles, each in the branch the environment selects.
     profiles: BTreeMap<String, (Profile, Span)>,
 }
@@ -174,55 +186,62 @@ pub(super) fn expand(
     names: Option<&std::collections::BTreeSet<crate::config::ArtifactName>>,
 ) -> Result<Expanded, LangError> {
     let globals = Globals::collect(sources, parsed, profiles)?;
-    let mut expander = Expander {
-        globals,
-        sources,
-        nodes: Cell::new(0),
-        scoped: names.is_some(),
-        frames: RefCell::new(Vec::new()),
-        visiting: RefCell::new(Vec::new()),
-        current: RefCell::new(None),
-        imports: RefCell::default(),
-        names: RefCell::default(),
-        profiles: BTreeMap::new(),
-    };
+    let mut expander = Expander::new(globals, sources, names.is_some());
     let (profiles, environment) = expander.resolve_profiles(environment)?;
     expander.profiles = profiles;
+    let nodes = expander.nodes()?;
+    expander.known = nodes
+        .iter()
+        .map(|node| (node.name.clone(), node.reach()))
+        .collect();
     let mut artifacts = Vec::new();
-    let mut lowercase = BTreeMap::new();
-    for (name, decl) in &expander.globals.artf.concrete {
-        if let Some(previous) = lowercase.insert(name.to_ascii_lowercase(), decl.item.name.span) {
-            return Err(LangError::new(
-                decl.item.name.span,
-                format!("Artifact names must differ ignoring case: `{name}`."),
-            )
-            .note(previous, "the other name"));
+    for node in &nodes {
+        if names.is_none_or(|names| names.contains(node.name.as_str())) {
+            artifacts.push(expander.expand(node)?);
         }
-        if names.is_some_and(|names| !names.contains(*name)) {
-            continue;
-        }
-        *expander.current.borrow_mut() = Some((*name).to_owned());
-        expander.nodes.set(0);
-        let mut artifact = expander.artifact(*decl)?;
-        artifact.imports = expander.imports.take();
-        artifacts.push(artifact);
     }
+    // What a plugin ships joins the project where something names it, so an installed
+    // plugin adds nothing by itself.
+    let mut taken: BTreeMap<_, _> = nodes
+        .iter()
+        .map(|node| (node.name.to_ascii_lowercase(), node.name_span))
+        .collect();
+    loop {
+        let shipped = std::mem::take(&mut *expander.shipped.borrow_mut());
+        if shipped.is_empty() {
+            break;
+        }
+        for (name, (item, plugin)) in shipped {
+            if names.is_some_and(|names| !names.contains(name.as_str())) {
+                continue;
+            }
+            match taken.insert(name.to_ascii_lowercase(), item.name.span) {
+                Some(previous) if previous == item.name.span => continue,
+                Some(previous) => return Err(same_name(&name, item.name.span, previous)),
+                None => {}
+            }
+            artifacts.push(expander.expand(&Node {
+                name,
+                name_span: item.name.span,
+                binding: item.span,
+                place: Place::Shipped(item, plugin),
+            })?);
+        }
+    }
+    artifacts.sort_by(|left, right| left.name.cmp(&right.name));
+    graph::link(&mut artifacts)?;
     if names.is_none() {
-        *expander.current.borrow_mut() = Some(UNBOUND_SELF.into());
-        for (name, decl) in &expander.globals.tool.concrete {
-            expander.nodes.set(0);
-            let toolsets = expander.named_tool(name, *decl)?;
-            expander.compose(&toolsets)?;
-        }
+        expander.check_toolsets()?;
     }
-    let symbols = expander.symbols();
-    for artifact in &artifacts {
-        expander
-            .names
-            .borrow_mut()
-            .insert((artifact.name_span, artifact.name.clone()));
-    }
-    let names = expander.names.take().into_iter().collect();
+    let symbols = expander.symbols()?;
+    let mut bindings = expander.names.take();
+    bindings.extend(
+        artifacts
+            .iter()
+            .filter(|artifact| artifact.member.is_none())
+            .map(|artifact| (artifact.name_span, artifact.name.clone())),
+    );
+    let names = bindings.into_iter().collect();
     Ok(Expanded {
         names,
         artifacts,
@@ -232,7 +251,99 @@ pub(super) fn expand(
     })
 }
 
+/// Check plugins by themselves; see [`super::check_plugins`].
+pub(super) fn check_plugins(
+    sources: &Sources,
+    parsed: &[(FileId, Vec<Item>)],
+) -> Result<Vec<std::path::PathBuf>, LangError> {
+    let globals = Globals::collect(sources, parsed, &[])?;
+    let expander = Expander::new(globals, sources, false);
+    expander.check_toolsets()?;
+    expander.check_plugins()
+}
+
+fn same_name(name: &str, span: Span, previous: Span) -> LangError {
+    LangError::new(
+        span,
+        format!("Artifact names must differ ignoring case: `{name}`."),
+    )
+    .note(previous, "the other name")
+}
+
+/// What the block being read may hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Body {
+    Artifact,
+    /// A graph's input, which says what is needed in its `description`.
+    Input,
+    /// A graph's own block: the Artifact that is the whole of the others.
+    Graph,
+}
+
 impl<'a> Expander<'a> {
+    fn new(globals: Globals<'a>, sources: &'a Sources, scoped: bool) -> Self {
+        Self {
+            globals,
+            sources,
+            nodes: Cell::new(0),
+            scoped,
+            frames: RefCell::new(Vec::new()),
+            visiting: RefCell::new(Vec::new()),
+            current: RefCell::new(None),
+            imports: RefCell::default(),
+            names: RefCell::default(),
+            known: BTreeMap::new(),
+            shipped: RefCell::default(),
+            profiles: BTreeMap::new(),
+        }
+    }
+
+    /// Every toolset reads, those no Artifact composes too.
+    fn check_toolsets(&self) -> Result<(), LangError> {
+        *self.current.borrow_mut() = Some(UNBOUND_SELF.into());
+        let spaces = std::iter::once(&self.globals.project)
+            .chain(self.globals.plugins.values().map(|plugin| &plugin.space));
+        for (name, decl) in spaces.flat_map(|space| &space.tools) {
+            self.nodes.set(0);
+            let toolsets = self.named_tool(name, *decl)?;
+            self.compose(&toolsets)?;
+        }
+        Ok(())
+    }
+
+    /// Every Artifact the project declares, the ones its graph calls make included.
+    fn nodes(&self) -> Result<Vec<Node<'a>>, LangError> {
+        let mut nodes = Vec::new();
+        let mut taken: BTreeMap<String, Span> = BTreeMap::new();
+        for decl in self.globals.project.artifacts.values() {
+            let made = match self.call(*decl)? {
+                Some(call) => Node::of_call(&call),
+                None => vec![Node {
+                    name: decl.item.name.text.clone(),
+                    name_span: decl.item.name.span,
+                    binding: decl.item.span,
+                    place: Place::Declared(decl.item),
+                }],
+            };
+            for node in made {
+                if let Some(previous) = taken.insert(node.name.to_ascii_lowercase(), node.name_span)
+                {
+                    return Err(same_name(&node.name, node.name_span, previous));
+                }
+                nodes.push(node);
+            }
+        }
+        Ok(nodes)
+    }
+
+    pub(super) fn expand(&self, node: &Node<'a>) -> Result<LoweredArtifact, LangError> {
+        *self.current.borrow_mut() = Some(node.name.clone());
+        self.nodes.set(0);
+        let mut artifact = self.artifact(node)?;
+        artifact.imports = self.imports.take();
+        Ok(artifact)
+    }
+
     /// A diagnostic, with the macro calls it was reached through as notes.
     pub(super) fn error(&self, span: Span, message: impl Into<String>) -> LangError {
         let mut error = LangError::new(span, message);
@@ -261,16 +372,12 @@ impl<'a> Expander<'a> {
     }
 
     /// Resolve a concrete name once at a time: `tool a = b` and `tool b = a` is a cycle.
-    fn visit(&self, kind: ItemKind, name: &str, span: Span) -> Result<Frame<'_, 'a>, LangError> {
-        let key = (kind, name.to_owned());
+    fn visit(&self, name: &str, span: Span) -> Result<Frame<'_, 'a>, LangError> {
         let mut visiting = self.visiting.borrow_mut();
-        if visiting.contains(&key) {
+        if visiting.contains(&span) {
             return Err(self.error(
                 span,
-                format!(
-                    "`{} {name}` refers to itself through its own definition.",
-                    kind.keyword()
-                ),
+                format!("`tool {name}` refers to itself through its own definition."),
             ));
         }
         if visiting.len() >= MAX_TOOL_ALIAS_DEPTH {
@@ -279,34 +386,59 @@ impl<'a> Expander<'a> {
                 format!("Toolset aliases nest more than {MAX_TOOL_ALIAS_DEPTH} definitions deep."),
             ));
         }
-        visiting.push(key);
+        visiting.push(span);
         Ok(Frame {
             expander: self,
             visiting: true,
         })
     }
 
-    fn origin(&self, file: FileId) -> &Origin {
+    pub(super) fn origin(&self, file: FileId) -> &'a Origin {
         &self.sources.file(file).origin
     }
 
-    fn artifact(&self, decl: Decl<'a>) -> Result<LoweredArtifact, LangError> {
-        let item = decl.item;
-        if item.name.text.contains('.') {
-            return Err(self.error(item.name.span, "An Artifact's name is one identifier."));
-        }
+    fn artifact(&self, node: &Node<'a>) -> Result<LoweredArtifact, LangError> {
         let root = Env::root();
-        let (tools, block, env, macro_name, _frame) = match &item.body {
+        let (header, value, env, _call) = match &node.place {
+            Place::Declared(item) | Place::Shipped(item, _) => {
+                if item.name.text.contains('.') {
+                    return Err(self.error(item.name.span, "An Artifact's name is one identifier."));
+                }
+                (item.header.as_ref(), &item.body, root, None)
+            }
+            Place::Whole(call) => (
+                call.definition.header.as_ref(),
+                &call.definition.body,
+                call.env.clone(),
+                Some(self.enter(call.span, &call.name.text)?),
+            ),
+            Place::Inner(call, index) => {
+                let inner = &call.shape.inner[*index];
+                (
+                    inner.header,
+                    inner.value,
+                    call.env.clone(),
+                    Some(self.enter(call.span, &call.name.text)?),
+                )
+            }
+        };
+        let (tools, block, env, macro_name, _frame) = match value {
             Expr::Macro { name, args, span } => {
-                if let Some(header) = &item.header {
+                if let Some(header) = header {
                     return Err(self.error(
                         header.span(),
                         "An Artifact made by a macro takes its tools from the macro; remove `: …` here.",
                     ));
                 }
-                let definition = self.macro_decl(ItemKind::Artf, name)?;
+                let definition = self.macro_decl(name)?;
+                if Shape::of(definition.item)?.is_some() {
+                    return Err(self.error(
+                        name.span,
+                        format!("`{}!` makes a graph of Artifacts, which only the project calls: `artf NAME = {}!(…)`.", name.text, name.text),
+                    ));
+                }
                 let frame = self.enter(*span, &name.text)?;
-                let env = bind(definition.item, args, &root, *span)?;
+                let env = bind(definition.item, args, &env, *span, None)?;
                 let Expr::Block(block) = &definition.item.body else {
                     return Err(self.error(
                         definition.item.body.span(),
@@ -321,7 +453,7 @@ impl<'a> Expander<'a> {
                     Some(frame),
                 )
             }
-            Expr::Block(block) => (item.header.as_ref(), block, root, None, None),
+            Expr::Block(block) => (header, block, env, None, None),
             other => {
                 return Err(self.error(
                     other.span(),
@@ -330,12 +462,18 @@ impl<'a> Expander<'a> {
             }
         };
         let mut artifact = LoweredArtifact {
-            name: item.name.text.clone(),
-            name_span: item.name.span,
-            binding: item.span,
+            name: node.name.clone(),
+            name_span: node.name_span,
+            binding: node.binding,
             imports: Default::default(),
-            macro_name,
-            path: (String::new(), item.name.span),
+            macro_name: match &node.place {
+                Place::Whole(call) | Place::Inner(call, _) => {
+                    self.import(call.definition.span.file);
+                    Some(call.name.text.clone())
+                }
+                _ => macro_name,
+            },
+            path: (String::new(), node.name_span),
             basis: None,
             parts: Vec::new(),
             select: None,
@@ -346,6 +484,9 @@ impl<'a> Expander<'a> {
             views: Views::default(),
             tool_spans: BTreeMap::new(),
             evals: Vec::new(),
+            tips: Vec::new(),
+            member: None,
+            link: None,
         };
         if let Some(tools) = tools {
             let toolsets = self.toolsets(tools, &env)?;
@@ -355,11 +496,39 @@ impl<'a> Expander<'a> {
             artifact.views = composed.views;
             artifact.tool_spans = composed.spans;
         }
-        self.artifact_body(block, &env, &mut artifact)?;
+        let body = match &node.place {
+            Place::Whole(_) => Body::Graph,
+            Place::Inner(call, index) if call.shape.inner[*index].input => Body::Input,
+            _ => Body::Artifact,
+        };
+        let description = self.artifact_body(block, &env, body, &mut artifact)?;
+        match &node.place {
+            Place::Whole(call) => call.whole(&mut artifact),
+            Place::Inner(call, index) => {
+                let inner = &call.shape.inner[*index];
+                self.place(call, inner, &mut artifact)?;
+                if inner.input && description.is_none() {
+                    return Err(self.error(
+                        node.name_span,
+                        format!(
+                            "Input `{}` needs a `description` of what the caller puts there.",
+                            inner.name.text
+                        ),
+                    ));
+                }
+                // Nothing reviews an input without evals: it is what the caller provides.
+                if inner.input && artifact.evals.is_empty() && artifact.basis.is_none() {
+                    artifact.basis = Some(true);
+                }
+                artifact.member = Some(call.member(inner, description));
+            }
+            Place::Shipped(_, plugin) => self.ship(plugin, &mut artifact)?,
+            Place::Declared(_) => {}
+        }
         if artifact.path.0.is_empty() {
             return Err(self.error(
-                item.name.span,
-                format!("Artifact `{}` needs a `path`.", item.name.text),
+                node.name_span,
+                format!("Artifact `{}` needs a `path`.", node.name),
             ));
         }
         let mut ids: BTreeMap<&str, Span> = BTreeMap::new();
@@ -385,38 +554,50 @@ impl<'a> Expander<'a> {
         }
     }
 
-    fn macro_decl(&self, kind: ItemKind, name: &Name) -> Result<Decl<'a>, LangError> {
-        self.globals
-            .kind(kind)
-            .macros
-            .get(name.text.as_str())
-            .copied()
-            .inspect(|decl| self.import(decl.item.span.file))
-            .ok_or_else(|| {
-                let mut error = self.error(
-                    name.span,
-                    format!("Unknown `{}!` macro `{}`.", kind.keyword(), name.text),
+    pub(super) fn macro_decl(&self, name: &Name) -> Result<Decl<'a>, LangError> {
+        let origin = self.origin(name.span.file);
+        if let Some(decl) = self.globals.artf_macro(origin, &name.text) {
+            self.import(decl.file);
+            return Ok(decl);
+        }
+        let mut error = self.error(name.span, format!("Unknown `artf!` macro `{}`.", name.text));
+        for plugin in self.globals.visible(origin) {
+            if let Some(decl) = plugin.space.macros.get(name.text.as_str()) {
+                let namespace = plugin.source.id.namespace();
+                error = error.note(
+                    decl.item.name.span,
+                    format!(
+                        "a plugin's macro is called with its namespace: `{namespace}.{}!(…)`",
+                        name.text
+                    ),
                 );
-                if let Some(concrete) = self.globals.kind(kind).concrete.get(name.text.as_str()) {
-                    error = error.note(
-                        concrete.item.name.span,
-                        format!(
-                            "`{}` is a concrete `{}`; refer to it without `!(…)`",
-                            name.text,
-                            kind.keyword()
-                        ),
-                    );
-                }
-                error
-            })
+            }
+        }
+        if let Some(concrete) = self
+            .globals
+            .space(origin)
+            .and_then(|space| space.artifacts.get(name.text.as_str()))
+        {
+            error = error.note(
+                concrete.item.name.span,
+                format!(
+                    "`{}` is a concrete `artf`; refer to it without `!(…)`",
+                    name.text
+                ),
+            );
+        }
+        Err(error)
     }
 
+    /// Read a block into `artifact`; an input's block also says what it needs.
     fn artifact_body(
         &self,
         block: &'a Block,
         env: &Rc<Env<'a>>,
+        body: Body,
         artifact: &mut LoweredArtifact,
-    ) -> Result<(), LangError> {
+    ) -> Result<Option<String>, LangError> {
+        let mut description = None;
         let mut seen: BTreeMap<&str, Span> = BTreeMap::new();
         for entry in &block.entries {
             match entry {
@@ -426,7 +607,24 @@ impl<'a> Expander<'a> {
                             .error(key.span, format!("Field `{}` is given twice.", key.text))
                             .note(previous, "first given here"));
                     }
-                    self.artifact_field(key, value, env, artifact)?;
+                    match (body, key.text.as_str()) {
+                        (Body::Input, "description") => {
+                            self.written_out(value, env, "`description`")?;
+                            let text = self.text(value, env, "`description`")?;
+                            crate::config::validation::text(&text, "`description`")
+                                .map_err(|message| self.error(value.span(), message))?;
+                            description = Some(text);
+                        }
+                        // The shape and the call already read them.
+                        (Body::Graph, "outputs" | "path") => {}
+                        (Body::Graph, "parts" | "basis" | "select") => {
+                            return Err(self.error(
+                                key.span,
+                                format!("`{}` belongs to an Artifact inside the graph; the graph itself is the whole of its Artifacts.", key.text),
+                            ));
+                        }
+                        _ => self.artifact_field(key, value, env, artifact)?,
+                    }
                 }
                 Entry::Declare {
                     keyword,
@@ -434,21 +632,42 @@ impl<'a> Expander<'a> {
                     header,
                     value,
                     ..
-                } => {
-                    if keyword.text != "eval" {
+                } => match (body, keyword.text.as_str()) {
+                    (_, "eval") => {
+                        artifact
+                            .evals
+                            .push(self.eval(name, header.as_ref(), value, env)?)
+                    }
+                    (_, "tip") => {
+                        if let Some(previous) =
+                            artifact.tips.iter().find(|tip| tip.name == name.text)
+                        {
+                            return Err(self
+                                .error(name.span, format!("Tip `{}` is given twice.", name.text))
+                                .note(previous.span, "first given here"));
+                        }
+                        artifact
+                            .tips
+                            .push(self.tip(name, header.as_ref(), value, env)?);
+                    }
+                    (Body::Graph, "artf" | "input") => {}
+                    (_, "artf" | "input") => {
                         return Err(self.error(
                             keyword.span,
-                            format!("An Artifact holds fields and `eval` declarations; `{}` belongs in a `tool`.", keyword.text),
+                            format!("`{} …` inside an Artifact makes a graph: declare the graph as `artf! NAME(…) = {{ … }}` and call it.", keyword.text),
                         ));
                     }
-                    artifact
-                        .evals
-                        .push(self.eval(name, header.as_ref(), value, env)?);
-                }
+                    _ => {
+                        return Err(self.error(
+                            keyword.span,
+                            format!("An Artifact holds fields, `eval` and `tip` declarations; `{}` belongs in a `tool`.", keyword.text),
+                        ));
+                    }
+                },
                 Entry::Spread(value, _) => artifact.evals.extend(self.spread_evals(value, env)?),
             }
         }
-        Ok(())
+        Ok(description)
     }
 
     fn artifact_field(
@@ -473,7 +692,7 @@ impl<'a> Expander<'a> {
             other => {
                 return Err(self.error(
                     key.span,
-                    format!("Unknown field `{other}`; an Artifact has `path`, `basis`, `parts`, `select`, `fingerprint`, `tags` and `eval` declarations."),
+                    format!("Unknown field `{other}`; an Artifact has `path`, `basis`, `parts`, `select`, `fingerprint`, `tags`, and `eval` and `tip` declarations."),
                 ));
             }
         }
@@ -703,7 +922,7 @@ impl<'a> Expander<'a> {
     }
 
     /// The evaluator in an eval's header: `human`, an inline `runtime(…)`, or a profile's name.
-    fn profile(
+    pub(super) fn profile(
         &self,
         expr: &'a Expr,
         env: &Rc<Env<'a>>,
@@ -711,6 +930,12 @@ impl<'a> Expander<'a> {
         let (expr, env) = self.chase(expr, env.clone())?;
         let json = match expr {
             Expr::Ident(name) if name.text == "human" => json!({"kind": "human"}),
+            Expr::Ident(name) if matches!(self.origin(name.span.file), Origin::Plugin(_)) => {
+                return Err(self.error(
+                    name.span,
+                    format!("A plugin does not choose who evaluates: take the profile `{}` as a parameter of the macro.", name.text),
+                ));
+            }
             Expr::Ident(name) => {
                 let (profile, span) = self.profiles.get(name.text.as_str()).ok_or_else(|| {
                     self.error(
@@ -899,7 +1124,11 @@ impl<'a> Expander<'a> {
     }
 
     /// The toolsets a tool expression composes, in order.
-    fn toolsets(&self, expr: &'a Expr, env: &Rc<Env<'a>>) -> Result<Vec<Toolset<'a>>, LangError> {
+    pub(super) fn toolsets(
+        &self,
+        expr: &'a Expr,
+        env: &Rc<Env<'a>>,
+    ) -> Result<Vec<Toolset<'a>>, LangError> {
         let (expr, env) = self.chase(expr, env.clone())?;
         match expr {
             Expr::And(terms, _) => {
@@ -910,23 +1139,18 @@ impl<'a> Expander<'a> {
                 Ok(all)
             }
             Expr::Ident(name) => {
-                let decl = self
-                    .globals
-                    .tool
-                    .concrete
-                    .get(name.text.as_str())
-                    .copied()
-                    .ok_or_else(|| {
-                        let known = self.globals.tool.concrete.keys().copied();
-                        self.error(
-                            name.span,
-                            format!(
-                                "Unknown toolset `{}`; the toolsets are {}.",
-                                name.text,
-                                names(known)
-                            ),
-                        )
-                    })?;
+                let origin = self.origin(name.span.file);
+                let decl = self.globals.tool(origin, &name.text).ok_or_else(|| {
+                    let known = self.globals.tools(origin).into_iter();
+                    self.error(
+                        name.span,
+                        format!(
+                            "Unknown toolset `{}`; the toolsets are {}.",
+                            name.text,
+                            names(known)
+                        ),
+                    )
+                })?;
                 self.named_tool(&name.text, decl)
             }
             other => Err(self.error(
@@ -938,7 +1162,7 @@ impl<'a> Expander<'a> {
 
     fn named_tool(&self, name: &str, decl: Decl<'a>) -> Result<Vec<Toolset<'a>>, LangError> {
         self.import(decl.file);
-        let _visit = self.visit(ItemKind::Tool, name, decl.item.name.span)?;
+        let _visit = self.visit(name, decl.item.name.span)?;
         if decl.item.header.is_some() {
             return Err(self.error(decl.item.name.span, "A tool has no `: …` header."));
         }
@@ -980,7 +1204,7 @@ impl<'a> Expander<'a> {
                     if name.text.contains('.') {
                         return Err(self.error(name.span, "A tool's own name is one identifier; its namespace comes from the `tool`."));
                     }
-                    members.push(Member {
+                    members.push(ToolMember {
                         audience: keyword.text.clone(),
                         name: name.clone(),
                         value,
@@ -1074,7 +1298,7 @@ impl<'a> Expander<'a> {
     }
 
     /// One tool as the declaration types read it.
-    fn member(&self, toolset: &Toolset<'a>, member: &Member<'a>) -> Result<Value, LangError> {
+    fn member(&self, toolset: &Toolset<'a>, member: &ToolMember<'a>) -> Result<Value, LangError> {
         let (value, env) = self.chase(member.value, member.env.clone())?;
         let Expr::Call { name, args, span } = value else {
             return Err(self.error(value.span(), "A tool is `builtin(…)`, `command(…)`, `viewer(…)` or, for a session, `session(…)`."));
@@ -1137,11 +1361,7 @@ impl<'a> Expander<'a> {
                 object
             }
             ("human", "viewer") => {
-                let Some(PluginSource {
-                    namespace,
-                    viewer: true,
-                }) = &toolset.plugin
-                else {
+                let Some(plugin) = toolset.plugin.as_ref().filter(|plugin| plugin.viewer) else {
                     return Err(self.error(
                         *span,
                         "Only a plugin with a viewer entry declares a `viewer(…)` tool.",
@@ -1149,7 +1369,7 @@ impl<'a> Expander<'a> {
                 };
                 let mut object = self.arguments(args, &env, strings)?;
                 object.insert("kind".into(), json!("viewer"));
-                object.insert("plugin".into(), json!(namespace));
+                object.insert("plugin".into(), json!(plugin.id));
                 object
             }
             (audience, constructor) => {
@@ -1165,35 +1385,33 @@ impl<'a> Expander<'a> {
         Ok(Value::Object(object))
     }
 
-    fn symbols(&self) -> Vec<Symbol> {
+    /// What the project's own files may name: its declarations, and the toolsets and macros
+    /// of the installed plugins.
+    fn symbols(&self) -> Result<Vec<Symbol>, LangError> {
         let mut symbols = Vec::new();
-        for kind in [ItemKind::Artf, ItemKind::Tool] {
-            let namespace = self.globals.kind(kind);
-            for (is_macro, table) in [(false, &namespace.concrete), (true, &namespace.macros)] {
+        let spaces: Vec<(Option<&str>, &Space<'a>)> =
+            std::iter::once((None, &self.globals.project))
+                .chain(
+                    self.globals
+                        .visible(&Origin::Project)
+                        .map(|plugin| (Some(plugin.source.id.namespace()), &plugin.space)),
+                )
+                .collect();
+        for (is_macro, kind) in [
+            (false, ItemKind::Artf),
+            (true, ItemKind::Artf),
+            (false, ItemKind::Tool),
+        ] {
+            for (plugin, space) in &spaces {
+                let table = match (kind, is_macro) {
+                    (ItemKind::Tool, _) => &space.tools,
+                    (ItemKind::Artf, true) => &space.macros,
+                    // A plugin's files alone name what it ships.
+                    (ItemKind::Artf, false) if plugin.is_some() => continue,
+                    (ItemKind::Artf, false) => &space.artifacts,
+                };
                 for decl in table.values() {
-                    let file = self.sources.file(decl.file);
-                    symbols.push(Symbol {
-                        kind: kind.keyword(),
-                        name: decl.item.name.text.clone(),
-                        is_macro,
-                        params: decl.item.params.as_ref().map(|params| {
-                            params
-                                .iter()
-                                .map(|param| SymbolParam {
-                                    name: param.name.text.clone(),
-                                    default: param.default.as_ref().map(|default| {
-                                        self.sources.text(default.span()).to_owned()
-                                    }),
-                                })
-                                .collect()
-                        }),
-                        file: file.path.clone(),
-                        line: self.sources.line_column(decl.item.name.span).0,
-                        plugin: match &file.origin {
-                            Origin::Plugin(plugin) => Some(plugin.namespace.clone()),
-                            Origin::Project => None,
-                        },
-                    });
+                    symbols.push(self.symbol(*decl, *plugin)?);
                 }
             }
         }
@@ -1203,22 +1421,83 @@ impl<'a> Expander<'a> {
                 name: decl.item.name.text.clone(),
                 is_macro: false,
                 params: None,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
                 file: self.sources.file(decl.file).path.clone(),
                 line: self.sources.line_column(decl.item.name.span).0,
                 plugin: None,
             });
         }
-        symbols
+        Ok(symbols)
+    }
+
+    fn symbol(&self, decl: Decl<'a>, plugin: Option<&str>) -> Result<Symbol, LangError> {
+        let item = decl.item;
+        let shape = match &item.params {
+            Some(_) => Shape::of(item)?,
+            None => None,
+        };
+        let name = match plugin {
+            Some(namespace) if item.params.is_some() => format!("{namespace}.{}", item.name.text),
+            _ => item.name.text.clone(),
+        };
+        Ok(Symbol {
+            kind: item.kind.keyword(),
+            name,
+            is_macro: item.params.is_some(),
+            params: item.params.as_ref().map(|params| {
+                params
+                    .iter()
+                    .map(|param| SymbolParam {
+                        name: param.name.text.clone(),
+                        default: param
+                            .default
+                            .as_ref()
+                            .map(|default| self.sources.text(default.span()).to_owned()),
+                    })
+                    .collect()
+            }),
+            inputs: shape
+                .iter()
+                .flat_map(|shape| &shape.inner)
+                .filter(|inner| inner.input)
+                .map(|inner| {
+                    let field = |name: &str| match inner.value {
+                        Expr::Block(block) => block.entries.iter().find_map(|entry| match entry {
+                            Entry::Field {
+                                key,
+                                value: Expr::Str(literal, _),
+                            } if key.text == name => literal.plain(),
+                            _ => None,
+                        }),
+                        _ => None,
+                    };
+                    SymbolInput {
+                        name: inner.name.text.clone(),
+                        path: field("path").unwrap_or_else(|| format!("{}/", inner.name.text)),
+                        description: field("description"),
+                    }
+                })
+                .collect(),
+            outputs: shape
+                .iter()
+                .flat_map(|shape| &shape.outputs)
+                .map(|output| (*output).to_owned())
+                .collect(),
+            file: self.sources.file(decl.file).path.clone(),
+            line: self.sources.line_column(item.name.span).0,
+            plugin: plugin.map(str::to_owned),
+        })
     }
 }
 
-struct Toolset<'a> {
+pub(super) struct Toolset<'a> {
     namespace: String,
-    members: Vec<Member<'a>>,
-    plugin: Option<PluginSource>,
+    members: Vec<ToolMember<'a>>,
+    plugin: Option<Arc<PluginSource>>,
 }
 
-struct Member<'a> {
+struct ToolMember<'a> {
     audience: String,
     name: Name,
     value: &'a Expr,

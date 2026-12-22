@@ -336,6 +336,31 @@ export function createParts(own: Owned): Fixture {
   ]);
 }
 
+/** Two calls of one evaluation graph: each makes a rig from a sheet through a mesh that stays
+ * inside, and hero's mesh fails. */
+export function createCalls(own: Owned): Fixture {
+  const fixture = newFixture(own);
+  // The caller says what the mesh's check does.
+  const meshCheck = check("check", "mesh", "pass", "Check the mesh with {sheet}.").replace('"pass"', '"@{param meshes}"');
+  const graph = [
+    "artf! character(meshes) = {",
+    "outputs = [rig]",
+    'input sheet = { path = "sheet.txt", description = "A character sheet." }',
+    `artf mesh = {${meshCheck}}`,
+    `artf rig = {${check("check", "rig", "pass", "Check the rig with {mesh}.")}}`,
+    "}",
+    ...["hero", "enemy"].map((name) => `artf ${name} = character!(meshes = "${name === "hero" ? "fail" : "pass"}")`),
+  ].join("\n");
+  writeText(nativePath(makeDirectory(nativePath(fixture.repo, ".artifactize")), "character.artf"), `${graph}\n`);
+  for (const name of ["hero", "enemy"]) {
+    writeText(nativePath(makeDirectory(nativePath(fixture.repo, name)), "sheet.txt"), `${name}\n`);
+    for (const part of ["mesh", "rig"]) writeText(nativePath(makeDirectory(nativePath(fixture.repo, name, part)), "model.txt"), `${name} ${part}\n`);
+  }
+  initRepo(fixture);
+  verify(fixture, fixture.repo, 1);
+  return fixture;
+}
+
 /** `count` Artifacts n0000 … that need nothing to verify, verified GREEN: a graph too large to
  * draw at once. */
 export function createLarge(own: Owned, count: number): Fixture {

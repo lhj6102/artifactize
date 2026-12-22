@@ -137,9 +137,12 @@ pub struct GraphNode {
     pub note: Option<String>,
     /// The Artifacts of the graph it is made of directly, by tree id: drawn inside it.
     pub parts: Vec<crate::surface::ids::NodeKey>,
+    /// Those of `parts` that a graph's call hides, neither its inputs nor its outputs: drawn
+    /// once the call is expanded.
+    pub hidden: Vec<crate::surface::ids::NodeKey>,
 }
 
-/// `target`'s evals depend on `source`; both are tree ids.
+/// `target`'s evals depend on `source`, or it takes its content from it; both are tree ids.
 #[derive(Debug, Clone, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct GraphEdge {
@@ -199,6 +202,7 @@ fn shape(graph: &monitor::Graph) -> Shape {
                 tally: node.tally.map(Tally::from),
                 note: None,
                 parts: node.parts.iter().map(node_id).collect(),
+                hidden: node.hidden.iter().map(node_id).collect(),
             })
             .collect(),
         edges: graph

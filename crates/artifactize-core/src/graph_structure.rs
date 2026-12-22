@@ -101,6 +101,7 @@ pub struct Relation {
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum Edge {
     Part,
+    Link,
     Instruction {
         eval_id: EvalId,
         name: crate::config::ReferenceName,
@@ -203,6 +204,7 @@ fn extract_where(
             target: relation.target.clone(),
             kind: match &relation.kind {
                 RelationKind::Part => Edge::Part,
+                RelationKind::Link => Edge::Link,
                 RelationKind::Instruction { eval_id, name } => Edge::Instruction {
                     eval_id: eval_id.clone(),
                     name: name.clone(),

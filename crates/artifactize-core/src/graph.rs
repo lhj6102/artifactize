@@ -217,10 +217,16 @@ impl<'a> Graph<'a> {
             components[index].dependencies = dependencies.into_iter().collect();
             components[index].gates = gates;
         }
+        let links = config
+            .relations
+            .iter()
+            .filter(|relation| relation.kind == crate::scope::RelationKind::Link)
+            .map(|relation| (&relation.target, &relation.source))
+            .collect();
         let schedule = schedule::Schedule::new(config.evals.iter().map(|eval| schedule::Input {
             id: &eval.id,
             target: &eval.target,
-            deps: eval.deps.iter().collect(),
+            deps: schedule::linked(&eval.target, &eval.deps, &links),
             human: eval.declaration.profile().kind() == crate::config::ProfileKind::Human,
         }));
         Ok(Self {

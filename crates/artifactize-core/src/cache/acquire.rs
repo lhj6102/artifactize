@@ -178,6 +178,9 @@ impl Inputs {
                         binding: None,
                         basis: artifact.basis,
                         fingerprint: artifact.fingerprint.clone(),
+                        tips: Default::default(),
+                        member: None,
+                        link: None,
                     },
                 )
             })

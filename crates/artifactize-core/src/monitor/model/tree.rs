@@ -90,6 +90,10 @@ pub struct Node {
     pub(crate) held: bool,
     /// Artifact rows: the Artifacts it is made of directly, by name.
     pub parts: Vec<ArtifactName>,
+    /// Those of `parts` that a graph's call hides: neither its inputs nor its outputs.
+    pub hidden: Vec<ArtifactName>,
+    /// The Artifact an input of a graph's call takes its content from.
+    pub link: Option<ArtifactName>,
     /// Timed eval rows, so a cached tree can redraw its elapsed times.
     pub clock: Option<Clock>,
     pub children: Vec<Node>,
@@ -403,6 +407,8 @@ fn eval_node<'a>(states: &States<'a>, eval: &'a EvalId, now: OffsetDateTime) -> 
         upstream: states.upstream_states(eval),
         held: states.held_for_run(eval),
         parts: Vec::new(),
+        hidden: Vec::new(),
+        link: None,
         children: Vec::new(),
         kind: Kind::Eval(view),
     }
@@ -639,6 +645,17 @@ fn artifact_node<'a>(
         upstream: Vec::new(),
         held: false,
         parts: parts.iter().map(|&part| part.clone()).collect(),
+        hidden: parts
+            .iter()
+            .filter(|&&part| {
+                saved
+                    .artifact(part)
+                    .and_then(|part| part.member.value())
+                    .is_some_and(|member| member.call == id.as_str() && member.hidden())
+            })
+            .map(|&part| part.clone())
+            .collect(),
+        link: artifact.and_then(|artifact| artifact.link.value()).cloned(),
         children,
     }
 }

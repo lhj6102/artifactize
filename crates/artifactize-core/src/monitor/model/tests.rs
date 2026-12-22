@@ -197,6 +197,7 @@ fn graph_keeps_its_shape_across_lights_but_not_across_artifacts_parts_or_edges()
                     } else {
                         Vec::new()
                     },
+                    hidden: Vec::new(),
                 })
                 .collect(),
             edges: edges

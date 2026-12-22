@@ -52,8 +52,8 @@ function runOf(args: unknown): { run: string; known: number | null } {
 function graph(release: Shape["nodes"][number]["light"], ship = "waiting" as const): Shape {
   return {
     nodes: [
-      { id: "a:release", name: "release", light: release, tally: null, note: null, parts: [] },
-      { id: "a:ship", name: "ship", light: ship, tally: null, note: null, parts: [] },
+      { id: "a:release", name: "release", light: release, tally: null, note: null, parts: [], hidden: [] },
+      { id: "a:ship", name: "ship", light: ship, tally: null, note: null, parts: [], hidden: [] },
     ],
     edges: [{ source: "a:release", target: "a:ship", light: release }],
   };
@@ -130,10 +130,10 @@ describe("SourceGraph", () => {
     // kit is a part of app and of site; app uses kit, and lone uses site.
     const parts: Shape = {
       nodes: [
-        { id: "a:app", name: "app", light: "red", tally: null, note: null, parts: ["a:kit"] },
-        { id: "a:site", name: "site", light: "green", tally: null, note: null, parts: ["a:kit"] },
-        { id: "a:kit", name: "kit", light: "green", tally: null, note: null, parts: [] },
-        { id: "a:lone", name: "lone", light: "waiting", tally: null, note: null, parts: [] },
+        { id: "a:app", name: "app", light: "red", tally: null, note: null, parts: ["a:kit"], hidden: [] },
+        { id: "a:site", name: "site", light: "green", tally: null, note: null, parts: ["a:kit"], hidden: [] },
+        { id: "a:kit", name: "kit", light: "green", tally: null, note: null, parts: [], hidden: [] },
+        { id: "a:lone", name: "lone", light: "waiting", tally: null, note: null, parts: [], hidden: [] },
       ],
       edges: [{ source: "a:site", target: "a:lone", light: "green" }],
     };
@@ -190,13 +190,13 @@ describe("SourceGraph", () => {
     expect(asked[1].known).not.toBeNull();
     expect(node("a:release")).toBe(original);
 
-    served = { ...graph("green"), nodes: [...graph("green").nodes, { id: "a:docs", name: "docs", light: "waiting", tally: null, note: null, parts: [] }] };
+    served = { ...graph("green"), nodes: [...graph("green").nodes, { id: "a:docs", name: "docs", light: "waiting", tally: null, note: null, parts: [], hidden: [] }] };
     await rerender({ revision: 3 });
     await waitFor(() => expect(node("a:docs")).not.toBeNull());
   });
 
   it("keeps the graph shown while a new shape lays out, and lays out each shape once whatever snapshots arrive", async () => {
-    const docs = { id: "a:docs", name: "docs", light: "waiting" as const, tally: null, note: null, parts: [] };
+    const docs = { id: "a:docs", name: "docs", light: "waiting" as const, tally: null, note: null, parts: [], hidden: [] };
     const grown = (release: Shape["nodes"][number]["light"]): Shape => ({ ...graph(release), nodes: [...graph(release).nodes, docs] });
     let served = graph("active");
     const { rerender } = setup(() => served);
@@ -242,7 +242,7 @@ describe("SourceGraph", () => {
       if (run === "run-b") {
         asking();
         await held;
-        return answer("run-b", { nodes: [{ id: "a:other", name: "other", light: "red", tally: null, note: null, parts: [] }], edges: [] }, known);
+        return answer("run-b", { nodes: [{ id: "a:other", name: "other", light: "red", tally: null, note: null, parts: [], hidden: [] }], edges: [] }, known);
       }
       return answer(run, lightA, known);
     });
@@ -271,7 +271,7 @@ describe("SourceGraph", () => {
       const { run, known } = runOf(args);
       if (run === "run-b") {
         await held;
-        return answer("run-b", { nodes: [{ id: "a:other", name: "other", light: "red", tally: null, note: null, parts: [] }], edges: [] }, known);
+        return answer("run-b", { nodes: [{ id: "a:other", name: "other", light: "red", tally: null, note: null, parts: [], hidden: [] }], edges: [] }, known);
       }
       if (failA) throw { kind: "read", message: "The Run's records cannot be read." };
       return answer(run, graph("active"), known);
@@ -305,9 +305,9 @@ describe("SourceGraph", () => {
   it("shows ERROR apart from RED by its icon and strip, and no legend", async () => {
     setup(() => ({
       nodes: [
-        { id: "a:release", name: "release", light: "red", tally: null, note: null, parts: [] },
-        { id: "a:ship", name: "ship", light: "error", tally: null, note: null, parts: [] },
-        { id: "a:docs", name: "docs", light: "blocked", tally: null, note: null, parts: [] },
+        { id: "a:release", name: "release", light: "red", tally: null, note: null, parts: [], hidden: [] },
+        { id: "a:ship", name: "ship", light: "error", tally: null, note: null, parts: [], hidden: [] },
+        { id: "a:docs", name: "docs", light: "blocked", tally: null, note: null, parts: [], hidden: [] },
       ],
       edges: [{ source: "a:ship", target: "a:docs", light: "error" }],
     }));
@@ -330,8 +330,8 @@ describe("SourceGraph", () => {
             update: {
               kind: "shape",
               nodes: [
-                { id: "a:app", name: "app", light: "reused", tally: { passed: 1, of: 1 }, note: "reused", parts: [] },
-                { id: "a:graph", name: "graph", light: "run", tally: { passed: 1, of: 3 }, note: "would run (2 evals)", parts: [] },
+                { id: "a:app", name: "app", light: "reused", tally: { passed: 1, of: 1 }, note: "reused", parts: [], hidden: [] },
+                { id: "a:graph", name: "graph", light: "run", tally: { passed: 1, of: 3 }, note: "would run (2 evals)", parts: [], hidden: [] },
               ],
               edges: [{ source: "a:app", target: "a:graph", light: "reused" }],
             },
@@ -356,7 +356,7 @@ describe("SourceGraph", () => {
         ? {
             source: (args as { source: Source }).source,
             shape: 1,
-            update: { kind: "shape", nodes: [{ id: "a:app", name: "app", light, tally: null, note: light, parts: [] }], edges: [] },
+            update: { kind: "shape", nodes: [{ id: "a:app", name: "app", light, tally: null, note: light, parts: [], hidden: [] }], edges: [] },
           }
         : null,
     );

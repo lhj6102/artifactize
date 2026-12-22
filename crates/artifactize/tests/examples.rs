@@ -634,3 +634,105 @@ fn agent_tools_checks_declared_tools_and_completes_a_human_signoff() {
     );
     assert_eq!(files(&repo), before);
 }
+
+/// The project of the translate plugin's README: one call, one document to translate.
+#[test]
+fn a_shipped_graph_guides_and_checks_what_a_project_makes_with_it() {
+    let session = Session::new();
+    let repo = support::os::tempdir_in(session.root.path(), "translate-").keep();
+    let write = |path: &str, text: &str| {
+        let path = repo.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    };
+    write(
+        ".artifactize/profiles.artfprofiles",
+        "profile reviewer : agent = { backend = \"openai\", model = \"unused\", max_tool_calls = 5 }\n",
+    );
+    write(
+        ".artifactize/translations.artf",
+        r#"artf backup-ko = translate.document!(
+  reviewer = reviewer,
+  path = "docs/ko/backup/",
+  source = "docs/backup.md",
+)
+"#,
+    );
+    let plugin = support::os::path_text(&example("plugins/translate"));
+    session.json(&repo, &["plugin", "add", &plugin, "--json"], 0);
+
+    // Before anything is written, a check says what the input is for.
+    let notes = session.output(&repo, &["config", "check"], 0);
+    let notes = String::from_utf8_lossy(&notes.stdout).into_owned();
+    assert!(
+        notes.contains("It needs: The finished Markdown document to translate"),
+        "{notes}"
+    );
+    let symbols = session.json(&repo, &["config", "symbols", "--json"], 0);
+    let graph = symbols
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|symbol| symbol["name"] == "translate.document")
+        .unwrap();
+    assert_eq!(graph["outputs"], json!(["glossary", "translation"]));
+    assert_eq!(graph["inputs"][0]["name"], "source");
+    let tips = session.json(
+        &repo,
+        &["config", "tips", "backup-ko-translation", "--json"],
+        0,
+    );
+    assert!(
+        tips[0]["tips"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("# Translating a document")
+    );
+    assert!(tips[0]["names"].as_array().unwrap().contains(&json!({
+        "name": "glossary",
+        "artifact": "backup-ko-glossary",
+        "path": "docs/ko/backup/glossary.txt",
+    })));
+
+    write("docs/backup.md", "# Backup\n\nMake a backup with `tar`.\n");
+    write("docs/ko/backup/glossary.txt", "backup = 백업\n");
+    write(
+        "docs/ko/backup/translation.md",
+        "# 백업\n\n`tar`로 백업을 만듭니다.\n",
+    );
+    let checks = [
+        "verify",
+        "--wait",
+        "--json",
+        "--evals",
+        "backup-ko-glossary/complete,backup-ko-translation/same-structure,backup-ko-translation/uses-glossary",
+    ];
+    // The Agent and Human evals were not selected, so the Artifacts are not done: exit 4.
+    let first = session.json(&repo, &checks, 4);
+    assert_eq!(first["executionsStarted"], 3);
+    // The whole call is not done while its Agent and Human evals are not.
+    let status = session.json(&repo, &["status", "backup-ko", "--json"], 1);
+    assert_eq!(status["evals"].as_array().unwrap().len(), 5);
+
+    // A tip reviews nothing again; what the plugin ships for its evals does.
+    let installed = repo.join(".artifactize/plugins/translate");
+    append(
+        &installed.join("tips/translating/SKILL.md"),
+        "One more tip.\n",
+    );
+    assert_eq!(session.json(&repo, &checks, 4)["executionsStarted"], 0);
+    append(&installed.join("checks/check.py"), "# Edited.\n");
+    assert_eq!(session.json(&repo, &checks, 4)["executionsStarted"], 3);
+
+    // Findings on the pieces of a call name them as the call does.
+    write("docs/ko/backup/translation.md", "백업을 만듭니다.\n");
+    let red = session.json(&repo, &checks, 1);
+    assert_eq!(
+        statuses(&red),
+        map(&[
+            ("backup-ko-glossary/complete", "GREEN"),
+            ("backup-ko-translation/same-structure", "RED"),
+            ("backup-ko-translation/uses-glossary", "GREEN"),
+        ])
+    );
+}

@@ -14,6 +14,7 @@ function bigShape(count: number, light: "green" | "red" = "green"): Shape {
     tally: null,
     note: null,
     parts: [],
+    hidden: [],
   }));
   const edges = Array.from({ length: count - 1 }, (_, i) => ({
     source: `a:n${i}`,

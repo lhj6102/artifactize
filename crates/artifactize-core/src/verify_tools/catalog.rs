@@ -132,8 +132,15 @@ pub fn tools() -> Vec<Tool> {
         tool(
             ReadTool::Symbols,
             "List symbols",
-            "Every global binding of the project and its plugins: Artifacts, tools, profiles and evals, macros with their parameters and defaults, and where each is declared.",
+            "Every global binding of the project and its plugins: Artifacts, tools, profiles, macros with their parameters and defaults, and where each is declared. A macro that makes a graph also lists the inputs a call fills, with what each needs, and its outputs.",
             Map::new(),
+            &[],
+        ),
+        tool(
+            ReadTool::Tips,
+            "Read an Artifact's tips",
+            "How to make an Artifact well: the tips its author wrote, with their text and, for an Artifact of a graph, what the graph's names are in this project. Read them before making or changing an Artifact. Without one, lists every Artifact that has tips and when to read each. Tips are advice, not criteria.",
+            object!({"artifact":string}),
             &[],
         ),
         tool(
@@ -295,7 +302,14 @@ fn output(id: ToolId) -> Map<String, Value> {
                 "namespace":string,
                 "title":string,
                 "builtin":{"type":"boolean"},
-                "viewer":{"type":"boolean"}
+                "viewer":{"type":"boolean"},
+                "origin":{
+                    "type":"object",
+                    "description":"The Git repository it was added from.",
+                    "properties":{"url":string,"commit":string,"path":string},
+                    "required":["url"],
+                    "additionalProperties":false
+                }
             },
             "required":["action","namespace","title","builtin","viewer"],
             "additionalProperties":false
@@ -360,6 +374,7 @@ fn annotations(id: ToolId) -> Hints {
             | Read::Config
             | Read::Expand
             | Read::Symbols
+            | Read::Tips
             | Read::Runs
             | Read::Run
             | Read::Requests

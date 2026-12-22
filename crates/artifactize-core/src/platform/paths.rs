@@ -323,12 +323,19 @@ pub(crate) fn portable_component(name: &OsStr) -> io::Result<()> {
 
 /// Stage a package with portable filenames. Pin each source directory; do not copy a link
 /// or a special entry, including one installed by a concurrent source edit.
-pub(crate) fn copy_portable_tree(source: &File, target: &Path) -> io::Result<()> {
+pub(crate) fn copy_portable_tree(
+    source: &File,
+    target: &Path,
+    skipped: &[&OsStr],
+) -> io::Result<()> {
     std::fs::create_dir(target)?;
     let mut names = BTreeSet::new();
     for entry in super::read_dir(source)? {
         let entry = entry?;
         let name = entry.file_name();
+        if skipped.contains(&name.as_os_str()) {
+            continue;
+        }
         portable_component(&name)?;
         if !names.insert(case_key(&name)) {
             return Err(io::Error::new(
@@ -338,7 +345,9 @@ pub(crate) fn copy_portable_tree(source: &File, target: &Path) -> io::Result<()>
         }
         let path = target.join(&name);
         match entry.file_type()? {
-            super::FileKind::Directory => copy_portable_tree(&open_named(source, &name)?, &path)?,
+            super::FileKind::Directory => {
+                copy_portable_tree(&open_named(source, &name)?, &path, &[])?;
+            }
             super::FileKind::File => {
                 let mut input = open_regular_entry(source, &name)?;
                 io::copy(&mut input, &mut File::create_new(path)?)?;

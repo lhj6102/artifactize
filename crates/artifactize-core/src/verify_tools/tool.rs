@@ -34,6 +34,7 @@ names!(ReadTool {
     Config => "config_check",
     Expand => "config_expand",
     Symbols => "config_symbols",
+    Tips => "config_tips",
     Runs => "run_list",
     Run => "run_show",
     Requests => "request_list",

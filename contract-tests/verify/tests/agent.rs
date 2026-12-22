@@ -312,6 +312,11 @@ async fn scoped_agent_tools_verdict_repair_sessions_and_cli_mcp_parity() {
             vec!["config", "expand", "app"],
         ),
         ("config_symbols", json!({}), vec!["config", "symbols"]),
+        (
+            "config_tips",
+            json!({"artifact":"app"}),
+            vec!["config", "tips", "app"],
+        ),
         ("run_list", json!({}), vec!["run", "list"]),
         ("run_show", json!({"run":run}), vec!["run", "show", run]),
         (
@@ -373,6 +378,10 @@ async fn scoped_agent_tools_verdict_repair_sessions_and_cli_mcp_parity() {
             "config_expand" => assert_eq!(
                 actual[0]["artifact"], "app",
                 "CLI-RELEASED: expansion identifies the named Artifact"
+            ),
+            "config_tips" => assert_eq!(
+                actual[0]["artifact"], "app",
+                "CLI-RELEASED: tips identify the named Artifact"
             ),
             "config_check" => assert_eq!(
                 actual["ok"], true,
@@ -562,6 +571,9 @@ async fn library_inspection(
             value!(config::expand::expand(repo, Some(&"app".parse().unwrap())).unwrap())
         }
         "config_symbols" => value!(config::expand::symbols(repo).unwrap()),
+        "config_tips" => {
+            value!(config::tips::read(repo, Some(&"app".parse().unwrap())).unwrap())
+        }
         "run_list" => value!(
             runs::links::list(state, Some(repo), project.executable(), 50, 0)
                 .await

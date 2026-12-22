@@ -120,7 +120,7 @@ const served = (shape: Shape): Graph => ({ source: { kind: "run", run: "run-a" }
 /** The Run's graph drawn and laid out; `find` answers the find field, given the text. */
 async function drawn(find: (text: string) => Finding = () => ({ found: [], more: 0 }), notify = true) {
   const graph = served({
-    nodes: Object.keys(PLACED).map((name) => ({ id: `a:${name}`, name, light: "green" as const, tally: null, note: null, parts: [] })),
+    nodes: Object.keys(PLACED).map((name) => ({ id: `a:${name}`, name, light: "green" as const, tally: null, note: null, parts: [], hidden: [] })),
     edges: [{ source: "a:release", target: "a:ship", light: "green" }],
   });
   mockIPC((command, payload) => {
@@ -171,7 +171,7 @@ it("shows the whole graph first, then leaves the camera as the Detail opens, cha
   // The new snapshot relights publish: once it shows, it has been drawn.
   mockIPC((command) => (command === "graph"
     ? served({
-      nodes: Object.keys(PLACED).map((name) => ({ id: `a:${name}`, name, light: name === "publish" ? "red" as const : "green" as const, tally: null, note: null, parts: [] })),
+      nodes: Object.keys(PLACED).map((name) => ({ id: `a:${name}`, name, light: name === "publish" ? "red" as const : "green" as const, tally: null, note: null, parts: [], hidden: [] })),
       edges: [{ source: "a:release", target: "a:ship", light: "green" }],
     })
     : null));
@@ -207,7 +207,7 @@ it("keeps a camera the person moved, and fits the whole graph into the whole can
 });
 
 it("fits a graph drawn in a hidden screen once its canvas first has a size", async () => {
-  const graph = served({ nodes: [{ id: "a:docs", name: "docs", light: "green", tally: null, note: null, parts: [] }], edges: [] });
+  const graph = served({ nodes: [{ id: "a:docs", name: "docs", light: "green", tally: null, note: null, parts: [], hidden: [] }], edges: [] });
   mockIPC((command) => command === "graph" ? graph : null);
   renderHosted(SourceGraph, { source: { kind: "run", run: "run-a" }, revision: 1, onopen: vi.fn(), onclose: vi.fn() });
   await screen.findByLabelText("docs: GREEN");
@@ -340,7 +340,7 @@ it("lists the branch's favorites with nothing typed, opens one as found, and say
   const branch = { kind: "folder" as const, path: "/work/app" };
   let starred: Finding = { found: [], more: 0 };
   const asked: unknown[] = [];
-  const graph = served({ nodes: [{ id: "a:publish", name: "publish", light: "green", tally: null, note: null, parts: [] }], edges: [] });
+  const graph = served({ nodes: [{ id: "a:publish", name: "publish", light: "green", tally: null, note: null, parts: [], hidden: [] }], edges: [] });
   mockIPC((command, payload) => {
     if (command === "graph") return graph;
     if (command === "favorites") return (asked.push(payload), starred);

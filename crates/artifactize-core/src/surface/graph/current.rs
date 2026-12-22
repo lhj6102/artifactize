@@ -531,6 +531,7 @@ pub(super) fn node(artifact: &CurrentArtifact) -> GraphNode {
         tally: artifact.tally().map(super::Tally::from),
         note: Some(artifact.text()),
         parts: artifact.parts.iter().map(node_id).collect(),
+        hidden: artifact.hidden.iter().map(node_id).collect(),
     }
 }
 

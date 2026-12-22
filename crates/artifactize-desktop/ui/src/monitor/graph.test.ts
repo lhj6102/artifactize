@@ -6,7 +6,7 @@ import { relight } from "./graph";
 //   base ─┬─> app ──> site
 //   lib  ─┘
 const shape: Shape = {
-  nodes: ["base", "lib", "app", "site"].map((name) => ({ id: `a:${name}`, name, light: "waiting", tally: null, note: null, parts: [] })),
+  nodes: ["base", "lib", "app", "site"].map((name) => ({ id: `a:${name}`, name, light: "waiting", tally: null, note: null, parts: [], hidden: [] })),
   edges: [
     { source: "a:base", target: "a:app", light: "waiting" },
     { source: "a:lib", target: "a:app", light: "waiting" },

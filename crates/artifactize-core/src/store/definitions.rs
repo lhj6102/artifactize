@@ -108,7 +108,7 @@ pub struct Graph {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Source {
-    /// Workspace-relative for the project's files; `plugins/<namespace>/…` for a plugin's.
+    /// Workspace-relative; `plugins/<namespace>/…` for a built-in plugin's.
     #[serde(with = "crate::platform::path_serde")]
     pub path: PathBuf,
     /// The plugin a plugin's file comes from; none for the project's own files.
@@ -121,7 +121,7 @@ pub struct Source {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SourcePlugin {
-    pub namespace: String,
+    pub namespace: config::PluginId,
     pub viewer: bool,
 }
 
@@ -132,7 +132,7 @@ impl Source {
             plugin: match &file.origin {
                 config::lang::Origin::Project => None,
                 config::lang::Origin::Plugin(plugin) => Some(SourcePlugin {
-                    namespace: plugin.namespace.clone(),
+                    namespace: plugin.id.clone(),
                     viewer: plugin.viewer,
                 }),
             },
@@ -147,10 +147,11 @@ impl Source {
             text: self.text.clone(),
             origin: match &self.plugin {
                 None => config::lang::Origin::Project,
-                Some(plugin) => config::lang::Origin::Plugin(config::lang::PluginSource {
-                    namespace: plugin.namespace.clone(),
-                    viewer: plugin.viewer,
-                }),
+                Some(plugin) => config::lang::Origin::Plugin(Arc::new(config::plugins::source(
+                    &plugin.namespace,
+                    self.path.parent().unwrap_or(std::path::Path::new("")),
+                    plugin.viewer,
+                ))),
             },
         }
     }
@@ -217,6 +218,10 @@ pub struct Artifact {
     pub basis: Field<bool>,
     #[serde(default, skip_serializing_if = "missing")]
     pub fingerprint: Field<Fingerprint>,
+    #[serde(default, skip_serializing_if = "missing")]
+    pub member: Field<config::Member>,
+    #[serde(default, skip_serializing_if = "missing")]
+    pub link: Field<crate::types::ArtifactName>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -347,7 +352,7 @@ pub struct HumanViewerTool {
     pub kind: config::ViewerKind,
     pub description: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub plugin: Option<config::PluginName>,
+    pub plugin: Option<config::PluginId>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -481,7 +486,7 @@ impl<'de> Deserialize<'de> for Relation {
             serde_json::from_value(take("kind")?).map_err(serde::de::Error::custom)?;
         let names: Option<&[&str]> = match kind_name.as_str() {
             "child" => Some(&["path"]),
-            "part" => Some(&[]),
+            "part" | "link" => Some(&[]),
             "instruction" => Some(&["evalId", "name"]),
             "argv" => Some(&["evalId", "index", "name", "path"]),
             _ => None,
@@ -573,6 +578,8 @@ pub enum RelationKind {
     },
     /// The source is a part of the target.
     Part,
+    /// The target is an input that takes its content from the source.
+    Link,
     Instruction {
         #[serde(rename = "evalId")]
         eval_id: crate::types::EvalId,

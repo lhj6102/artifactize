@@ -33,7 +33,7 @@ artifactize plugin list
 artifactize plugin remove NAMESPACE
 ```
 
-`PATH` is a folder containing `plugin.toml`, the `.artf` files declaring its toolset, and any files the package needs. Adding a plugin copies the folder into `.artifactize/plugins/<namespace>/`. Commit that folder with your declarations so another checkout can resolve their toolsets. `list` includes built-in and project-installed plugins. Remove an installed plugin before adding its replacement. If a declaration still composes a removed plugin's toolset, `config check` reports it until you reinstall the plugin or edit the declaration. You can't remove or replace built-in plugins.
+`PATH` is a folder containing `plugin.toml`, `.artf` files declaring its toolset, [evaluation graphs](shared-graphs.md#ship-a-graph) or both, and any files the package needs. To install from a Git repository, clone it and add the folder from the clone. Adding a plugin copies the folder into `.artifactize/plugins/<namespace>/`. Commit that folder with your declarations so another checkout can resolve their toolsets. `list` includes built-in and project-installed plugins, with the Git repository and commit each was added from when there is one. Remove an installed plugin before adding its replacement. If a declaration still composes a removed plugin's toolset, `config check` reports it until you reinstall the plugin or edit the declaration. You can't remove or replace built-in plugins.
 
 Only install plugins you trust. A viewer can read the Artifact through the bridge below, and declared Agent and Human command tools can run programs in your environment. The commands are also available over [MCP](../reference/cli-and-mcp.md#mcp-stdio-server).
 
@@ -58,7 +58,7 @@ tool html = {
 }
 ```
 
-`namespace` is the name of the toolset its `.artf` files declare, and every tool of it is `NAMESPACE.TOOL` (`html.view`). `title` is the plugin name shown in the viewer window. The package's `.artf` files are [`.artf` code](../reference/declarations.md#toolsets) like a project's: a `tool` named after the namespace, and any macros; commands and tool paths are resolved as tools of the composing Artifact, not of the plugin package. Omit `[viewer]` if you don't supply a viewer Human Tool. Otherwise, declare at least one `human NAME = viewer(…)` and point `viewer.entry` at a self-contained HTML file inside the package. Artifactize hosts that entry in the browser or the desktop app. You don’t need to serve the file yourself.
+`namespace` is the name of the toolset its `.artf` files declare, and every tool of it is `NAMESPACE.TOOL` (`html.view`). `title` is the plugin name shown in the viewer window. The package's `.artf` files are [`.artf` code](../reference/declarations.md#toolsets) like a project's: a `tool` named after the namespace, any macros, which a project calls as `NAMESPACE.macro!(…)`, and `basis` Artifacts for what its evals read; commands and tool paths are resolved as tools of the composing Artifact, not of the plugin package. Omit `[viewer]` if you don't supply a viewer Human Tool. Otherwise, declare at least one `human NAME = viewer(…)` and point `viewer.entry` at a self-contained HTML file inside the package. Artifactize hosts that entry in the browser or the desktop app. You don’t need to serve the file yourself.
 
 ## Viewer bridge {#viewer-bridge}
 
