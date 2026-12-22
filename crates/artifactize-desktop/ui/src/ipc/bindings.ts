@@ -579,8 +579,8 @@ export type AgentPrompt = {
 
 /**  How an agent's Review runs. */
 export type AgentReview = 
-/**  artifactize's harness for this agent. */
-{ kind: "harness" } | 
+/**  artifactize's harness for this agent; `experimental` while it is still an experiment. */
+{ kind: "harness"; experimental: boolean } | 
 /**  It cannot review, for this reason. */
 { kind: "chatOnly"; reason: string };
 
@@ -600,6 +600,8 @@ export type AgentStatus = {
 	path: PathKey | null,
 	version: string | null,
 	requiredVersion: string | null,
+	/**  The version Review needs, while the CLI is too old for it. */
+	reviewNeeds: string | null,
 } & AgentState;
 
 export type Attention = {

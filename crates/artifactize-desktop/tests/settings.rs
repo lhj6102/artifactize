@@ -217,7 +217,7 @@ fn settings_command_probe() {
             "supportsUpdate": true,
             "signIn": {"kind": "commands"},
             "chat": {"kind": "bundled"},
-            "review": {"kind": "harness"},
+            "review": {"kind": "harness", "experimental": false},
         })
     );
     assert_eq!(agents[1]["chat"], json!({"kind": "bundled"}));
@@ -225,7 +225,11 @@ fn settings_command_probe() {
         agents[2]["chat"],
         json!({"kind": "native", "command": "agy acp"})
     );
-    assert_eq!(agents[2]["review"]["kind"], "chatOnly");
+    assert_eq!(
+        agents[2]["review"],
+        json!({"kind": "harness", "experimental": true})
+    );
+    assert_eq!(agents[7]["review"]["kind"], "chatOnly");
     assert_eq!(agents[7]["chat"], json!({"kind": "bundled"}));
     assert_eq!(agents[7]["supportsUpdate"], json!(true));
     // An API key in the environment is set up: nothing asks the agents' CLIs.

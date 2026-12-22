@@ -5,8 +5,9 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { renameSync } from "node:fs";
+import { isDeepStrictEqual } from "node:util";
 import { AGY_LINK, AGY_MENTION_ANSWER, AGY_MENTION_PROMPT, AGY_PLAN_ARTIFACTS, AGY_PLAN_PROMPT, AGY_PLAN_REVISE, AGY_PLAN_STEP, AGY_PLAN_TITLE, AGY_SAVED_PROMPT, AGY_SAVED_REPLY, AGY_SAVED_TITLE, AGY_STOP_FINAL, AGY_STOP_PROMPT, AGY_STOP_TOOL } from "../fixtures/agy-protocol.ts";
-import { AGY_ANSWER, AGY_COMMAND, AGY_COMMAND_ANSWER, AGY_COMMAND_EXIT, AGY_COMMAND_OUTPUT, AGY_COMMAND_TITLE, AGY_MODELS, AGY_PARTIAL, AGY_PERMISSION_FILES, AGY_PERMISSION_OPTIONS, AGY_PERMISSION_PROMPT, AGY_PERMISSION_TITLE, AGY_PROMPT, agyChose, antigravity, SIGN_IN_CODE, SIGN_IN_URL } from "../fixtures/antigravity.ts";
+import { AGY_ANSWER, AGY_COMMAND, AGY_COMMAND_ANSWER, AGY_COMMAND_EXIT, AGY_COMMAND_OUTPUT, AGY_COMMAND_TITLE, AGY_MODELS, AGY_PARTIAL, AGY_PERMISSION_FILES, AGY_PERMISSION_OPTIONS, AGY_PERMISSION_PROMPT, AGY_PERMISSION_TITLE, AGY_PROMPT, AGY_REVIEW_MODEL, agyChose, antigravity, SIGN_IN_CODE, SIGN_IN_URL } from "../fixtures/antigravity.ts";
 import { browserHandoffs, standInBrowser } from "../fixtures/browser.ts";
 import { claudeCode } from "../fixtures/claude.ts";
 import { artifactizeAsync, cliJson, createEmpty, createEvals, createProject, createRelease, declareRelease, environment, newFixture, request, savedRuns, signoffGrace, type Fixture } from "../fixtures/repo.ts";
@@ -79,7 +80,8 @@ export const scenarios: Scenario[] = [
       shown = await app.settings.until((each) => each.entries.find((entry) => entry.name === "Claude")?.connection === "Not connected", "Claude not connected");
       const row = (name: string) => shown.entries.find((entry) => entry.name === name);
       assert.deepEqual(row("Claude")?.caps, ["(Chat)", "(Review)"]);
-      assert.deepEqual(row("Antigravity")?.caps, ["(Chat)"]);
+      assert.deepEqual(row("Antigravity")?.caps, ["(Chat)", "(Review)"]);
+      assert.deepEqual(row("pi")?.caps, ["(Chat)"], "an agent without a reviewer harness shows no Review");
       // OpenAI's key from the environment: connected, for Chat and Review.
       assert.deepEqual([row("OpenAI")?.connection, ...(row("OpenAI")?.caps ?? [])], ["Connected", "Chat", "Review"]);
       shown = await app.settings.tab("Review");
@@ -254,7 +256,7 @@ export const scenarios: Scenario[] = [
 
   scenario({
     id: "settings-antigravity",
-    title: "Antigravity is Chat only and says why; its setup checks its CLI installation and version, cancels and finishes sign-in by hand, lists its account's models for Chat, trusts the workspace in Chat, runs a command the agent offers and shows the context it uses and what the session, today and the project cost, which Settings' Usage tab sums per agent, project and day, names a file, an Artifact and a Run with @, revises then accepts a plan, stops a turn, revokes trust, and signs out",
+    title: "Antigravity's Review is marked experimental; its setup checks its CLI installation and version, cancels and finishes sign-in by hand, keeps Chat ready while Review needs a newer CLI and says which, lists its account's models for Chat and Review, trusts the workspace in Chat, runs a command the agent offers and shows the context it uses and what the session, today and the project cost, which Settings' Usage tab sums per agent, project and day, names a file, an Artifact and a Run with @, revises then accepts a plan, stops a turn, revokes trust, and signs out",
     journeys: ["J-SET-ANTIGRAVITY", "J-SET-SIGN-IN", "J-SET-CAPABILITIES", "J-CHAT-SEND", "J-CHAT-STOP", "J-CHAT-COMMANDS", "J-CHAT-USAGE", "J-CHAT-USAGE-DETAIL", "J-SET-USAGE", "J-CHAT-MENTION", "J-CHAT-PLAN"],
     prepare: async (own) => {
       const fixture = await createRelease(own);
@@ -274,7 +276,7 @@ export const scenarios: Scenario[] = [
       await app.settings.entry("Antigravity");
       await status((text) => text === "Not installed", "Antigravity CLI not installed");
       assert.equal(await app.settings.setupFact("Login kept by"), "Antigravity CLI");
-      assert.match((await app.settings.setupFact("Review")) ?? "", /^Chat only\. /, "Chat only, with its reason");
+      assert.equal(await app.settings.setupFact("Review"), "artifactize harness · experimental");
       assert.match((await app.settings.setupFact("Isolation")) ?? "", /natively/);
       assert.equal(await app.settings.usable("How to install"), true);
       renameSync(staged, installed);
@@ -301,9 +303,18 @@ export const scenarios: Scenario[] = [
       await app.settings.enterCode(SIGN_IN_CODE);
       await app.settings.button("Finish sign-in");
       await status((text) => text === "Signed in", "Antigravity CLI signed in with Google");
+      const caps = (expected: string[], what: string) => app.settings.until((each) => isDeepStrictEqual(each.entries.find((entry) => entry.name === "Antigravity")?.caps, expected), what);
+      await caps(["Chat", "(Review)"], "Chat is ready while the CLI is too old for Review");
+      assert.equal(await app.settings.setupFact("Review"), "artifactize harness · experimental; needs 1.6.2");
       await app.settings.button("List models");
       const models = await app.settings.modelsUntil((list) => list.length === AGY_MODELS.length, "the CLI's account models");
       assert.deepEqual(models, AGY_MODELS.map(({ name, value }) => `${name} · ${value}`));
+      writeText(version, "1.6.2");
+      await app.settings.button("Check again");
+      await caps(["Chat", "Review"], "the newer CLI runs Review too");
+      assert.equal(await app.settings.setupFact("Review"), "artifactize harness · experimental");
+      await app.settings.button("List models");
+      await app.settings.modelsUntil((list) => isDeepStrictEqual(list, [...AGY_MODELS, AGY_REVIEW_MODEL].map(({ name, value }) => `${name} · ${value}`)), "Review's model once, after Chat's");
       assert.ok(launches().length > 0, "List models exercised the ACP launch recorder in an isolated directory");
       notLaunched();
       await app.settings.close("Close");

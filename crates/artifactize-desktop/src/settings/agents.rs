@@ -10,6 +10,7 @@ use artifactize_chat_client::{
     settings::{self as chat, LoginState},
 };
 use artifactize_core::agents::{self, Chat, Review, SignIn};
+use artifactize_core::llm::models;
 use serde::Serialize;
 use specta::Type;
 use std::time::Duration;
@@ -48,8 +49,8 @@ pub enum AgentChat {
 #[derive(Debug, Clone, Serialize, Type)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum AgentReview {
-    /// artifactize's harness for this agent.
-    Harness,
+    /// artifactize's harness for this agent; `experimental` while it is still an experiment.
+    Harness { experimental: bool },
     /// It cannot review, for this reason.
     ChatOnly { reason: String },
 }
@@ -99,7 +100,9 @@ pub fn agents_catalog() -> Vec<AgentInfo> {
                 Chat::Bundled => AgentChat::Bundled,
             },
             review: match agent.review {
-                Review::Harness(_) => AgentReview::Harness,
+                Review::Harness(harness) => AgentReview::Harness {
+                    experimental: harness.experimental(),
+                },
                 Review::ChatOnly { reason } => AgentReview::ChatOnly {
                     reason: reason.into(),
                 },
@@ -115,6 +118,8 @@ pub struct AgentStatus {
     pub path: Option<crate::browse::PathKey>,
     pub version: Option<String>,
     pub required_version: Option<String>,
+    /// The version Review needs, while the CLI is too old for it.
+    pub review_needs: Option<String>,
     #[serde(flatten)]
     pub state: AgentState,
 }
@@ -131,8 +136,9 @@ pub enum AgentState {
     Failed { error: String },
 }
 
-impl From<chat::SignInStatus> for AgentStatus {
-    fn from(status: chat::SignInStatus) -> Self {
+impl AgentStatus {
+    /// `agent`'s sign-in as Chat's host reports it, with what the library says of Review there.
+    fn new(agent: &AgentId, status: chat::SignInStatus) -> Self {
         use chat::SignInState as State;
         let state = match status.state {
             State::Missing => AgentState::Missing,
@@ -143,7 +149,12 @@ impl From<chat::SignInStatus> for AgentStatus {
             State::RateLimited { error } => AgentState::RateLimited { error },
             State::Failed { error } => AgentState::Failed { error },
         };
+        let review_needs = agents::agent(agent.as_ref())
+            .zip(status.version.as_deref())
+            .and_then(|(agent, installed)| models::review_needs(agent, installed))
+            .map(|version| version.to_string());
         Self {
+            review_needs,
             path: status.path.as_deref().map(crate::browse::PathKey::new),
             version: status.version,
             required_version: status.required_version.map(|version| version.to_string()),
@@ -156,10 +167,18 @@ fn agent_id(agent: &str) -> Result<AgentId, Failure> {
     agent.parse().map_err(Failure::Invalid)
 }
 
-/// One sign-in request to Chat, answered with the sign-in as the agent's CLI reports it.
-async fn status(app: &App, request: Request) -> Result<AgentStatus, Failure> {
+/// What a request about an agent's sign-in takes: the agent and the workspace the app was
+/// opened for.
+type SignInRequest = fn(AgentId, Option<std::path::PathBuf>) -> Request;
+
+const STATUS: SignInRequest = |agent, repo| Request::SignInStatus { agent, repo };
+const SIGN_OUT: SignInRequest = |agent, repo| Request::SignOut { agent, repo };
+
+/// One request about `agent`'s sign-in, answered with the sign-in as its CLI reports it.
+async fn status(app: &App, agent: AgentId, request: SignInRequest) -> Result<AgentStatus, Failure> {
+    let request = request(agent.clone(), workspace(app));
     match app.chat.call(request).await.map_err(Failure::Account)? {
-        Reply::SignIn(status) => Ok(status.into()),
+        Reply::SignIn(status) => Ok(AgentStatus::new(&agent, status)),
         _ => Err(Failure::Account(crate::chat::unexpected())),
     }
 }
@@ -172,14 +191,7 @@ pub async fn agent_status(
     agent: String,
 ) -> Result<AgentStatus, Failure> {
     let agent = agent_id(&agent)?;
-    status(
-        &app,
-        Request::SignInStatus {
-            agent,
-            repo: workspace(&app),
-        },
-    )
-    .await
+    status(&app, agent, STATUS).await
 }
 
 /// Queue the CLI’s own updater on the Chat host and return the freshly read version.
@@ -203,14 +215,7 @@ pub async fn agent_logout(
     agent: String,
 ) -> Result<AgentStatus, Failure> {
     let agent = agent_id(&agent)?;
-    status(
-        &app,
-        Request::SignOut {
-            agent,
-            repo: workspace(&app),
-        },
-    )
-    .await
+    status(&app, agent, SIGN_OUT).await
 }
 
 /// What the sign-in asks the person to open.
@@ -365,16 +370,7 @@ pub async fn agent_login_prompt(
             by_hand: prompt.by_hand,
             sign_in,
         }),
-        None => NativeStart::Complete(
-            status(
-                &app,
-                Request::SignInStatus {
-                    agent,
-                    repo: workspace(&app),
-                },
-            )
-            .await?,
-        ),
+        None => NativeStart::Complete(status(&app, agent, STATUS).await?),
     })
 }
 
@@ -389,14 +385,7 @@ pub async fn agent_login_wait(
 ) -> Result<AgentStatus, Failure> {
     let agent = agent_id(&agent)?;
     app.settings.agent_sign_ins.wait(sign_in).await?;
-    status(
-        &app,
-        Request::SignInStatus {
-            agent,
-            repo: workspace(&app),
-        },
-    )
-    .await
+    status(&app, agent, STATUS).await
 }
 
 /// Give the sign-in the code its page shows, as the CLI takes it on its input.
@@ -461,13 +450,7 @@ fn has_api_provider(list: &artifactize_core::auth::providers::Providers) -> bool
 }
 
 async fn signed_in(app: &App, agent: AgentId) -> bool {
-    status(
-        app,
-        Request::SignInStatus {
-            agent,
-            repo: workspace(app),
-        },
-    )
-    .await
-    .is_ok_and(|status| matches!(status.state, AgentState::SignedIn { .. }))
+    status(app, agent, STATUS)
+        .await
+        .is_ok_and(|status| matches!(status.state, AgentState::SignedIn { .. }))
 }

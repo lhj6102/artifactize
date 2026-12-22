@@ -262,7 +262,7 @@ export class SettingsState {
     try {
       this.agentStatuses.set(id, await call(this.#commands.agentStatus(id)));
     } catch (failure) {
-      this.agentStatuses.set(id, { path: null, version: null, requiredVersion: null, state: "failed", error: message(failure) });
+      this.agentStatuses.set(id, { path: null, version: null, requiredVersion: null, reviewNeeds: null, state: "failed", error: message(failure) });
     }
   }
 
@@ -292,7 +292,7 @@ export class SettingsState {
       signingIn: this.signingIn?.agent === id,
       error: failed,
       chat: signedIn,
-      review: info.review.kind === "harness" ? signedIn : null,
+      review: info.review.kind === "harness" ? signedIn && status.reviewNeeds === null : null,
     };
   }
 
