@@ -71,13 +71,14 @@ Runtime eval과 Human eval에는 모델 서비스가 필요하지 않으므로 �
 |---|---|---|
 | `claude` | Claude Code 2.1.248 이상에서 `claude auth login`으로 로그인 | `artifactize models claude` |
 | `codex` | Codex CLI에서 `codex login`으로 로그인(Artifactize는 이 로그인을 읽고, 만료되면 그 자리에서 갱신합니다) | `artifactize models codex` |
+| `antigravity`([실험적 기능](../concepts/evals.md#antigravity)) | Google의 Antigravity CLI(`agy` 1.6.2 이상)에서 `agy login`으로 로그인 | `artifactize models antigravity` |
 | `openai` | `OPENAI_API_KEY` 설정 | `artifactize models openai` |
 | `anthropic` | `ANTHROPIC_API_KEY` 설정 | `artifactize models anthropic` |
 | `gemini` | `GEMINI_API_KEY` 설정 | `artifactize models gemini` |
 
 `artifactize doctor`를 실행하면 상태 디렉터리, 이 로그인과 키, 데스크톱 앱 설치 여부를 한 번에 점검합니다. 새 릴리스가 있으면 함께 알려 줍니다. 사용자 지정 프로바이더는 [Agent eval](../concepts/evals.md#agent-evals)을 참고하세요.
 
-Antigravity를 비롯한 Chat 설정은 [터미널에서 Chat 사용하기](../guides/interfaces.md#chat-from-the-terminal)를 참고하세요. `artifactize doctor`는 Chat을 점검하지 않습니다.
+Chat 설정은 [터미널에서 Chat 사용하기](../guides/interfaces.md#chat-from-the-terminal)를 참고하세요. `artifactize doctor`는 Chat을 점검하지 않습니다.
 
 ## 업데이트와 제거 {#3-update-and-uninstall}
 

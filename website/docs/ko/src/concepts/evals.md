@@ -41,13 +41,30 @@ artf app : files = {
 }
 ```
 
-- **백엔드와 모델**: `backend`에는 내장 백엔드인 `claude`(Claude Code. 예전 이름인 `claude-agent`도 됩니다), `codex`, `openai`, `anthropic`, `gemini` 중 하나를 적습니다. [`artifactize provider`](../reference/cli-and-mcp.md#command-reference)나 데스크톱 앱 **Settings → Agents**에서 등록한 사용자 지정 프로바이더 이름도 쓸 수 있습니다. [Antigravity](../guides/interfaces.md#use-antigravity-in-chat)를 비롯한 다른 에이전트는 Chat에서만 쓸 수 있습니다. Agent eval에서 Google 모델을 쓰려면 `gemini`에 API 키를 연결하세요. 선언에 쓸 내장 모델 목록은 없고, 모델을 자동으로 바꾸지도 않습니다. `model`에는 프로바이더가 제공하는 정확한 모델 ID를 적으세요(`artifactize models BACKEND`).
+- **백엔드와 모델**: `backend`에는 내장 백엔드인 `claude`(Claude Code. 예전 이름인 `claude-agent`도 됩니다), `codex`, `antigravity`([실험적 기능](#antigravity)), `openai`, `anthropic`, `gemini` 중 하나를 적습니다. [`artifactize provider`](../reference/cli-and-mcp.md#command-reference)나 데스크톱 앱 **Settings → Agents**에서 등록한 사용자 지정 프로바이더 이름도 쓸 수 있습니다. 그 밖의 에이전트는 Chat에서만 쓸 수 있습니다. 선언에 쓸 내장 모델 목록은 없고, 모델을 자동으로 바꾸지도 않습니다. `model`에는 프로바이더가 제공하는 정확한 모델 ID를 적으세요(`artifactize models BACKEND`).
 - **Profile**: Agent eval은 `.artfprofiles` 파일에 한 번 선언한 profile 이름을 씁니다(`profile NAME : agent = { … }`). profile은 환경 변수에 따라 설정을 고를 수 있습니다(`match REVIEW_TIER { default => { … }, heavy => { … } }`). 그래서 평소에는 리뷰를 싸게 돌리고, 그 변수를 정했을 때만 더 강한 모델로 돌릴 수 있습니다. 자세한 규칙은 [Agent profile](../reference/declarations.md#project-settings)을 보세요.
-- **추론 강도와 사용량 한도**: `reasoning`은 프로바이더에 그대로 전달됩니다(`openai`와 `codex`: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`; `claude`: `low`, `medium`, `high`, `xhigh`, `max`; `anthropic`: `low`, `medium`, `high`, `max`; `gemini`: `minimal`, `low`, `medium`, `high`). 선택 필드인 `max_tokens`는 프로바이더가 보고한 토큰 수를 기준으로 리뷰 전체의 사용량을 제한하고, `max_tool_calls`는 도구 호출 시도 횟수를 제한합니다. 한도를 넘기면 `ERROR/PROVIDER_BUDGET_EXCEEDED`로 종료됩니다.
+- **추론 강도와 사용량 한도**: `reasoning`은 프로바이더에 그대로 전달됩니다(`openai`와 `codex`: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`; `claude`: `low`, `medium`, `high`, `xhigh`, `max`; `antigravity`: `artifactize models antigravity`가 모델마다 보여 주는 추론 강도; `anthropic`: `low`, `medium`, `high`, `max`; `gemini`: `minimal`, `low`, `medium`, `high`). 선택 필드인 `max_tokens`는 프로바이더가 보고한 토큰 수를 기준으로 리뷰 전체의 사용량을 제한하고, `max_tool_calls`는 도구 호출 시도 횟수를 제한합니다. 한도를 넘기면 `ERROR/PROVIDER_BUDGET_EXCEEDED`로 종료됩니다.
 - **읽기 전용 리뷰**: Agent는 대상 Artifact와 eval이 가리키는 Artifact에 조합된 [도구](../guides/tools.md)만 사용해 리뷰합니다. `claude`를 쓸 때도 로컬 Claude Code의 훅, 스킬, `CLAUDE.md`, 메모리, MCP 서버는 사용하지 않습니다.
 - **Issue와 판정**: Agent는 `{priority, reason}` 항목으로 이루어진 `issues` 목록을 JSON 객체로 반환합니다. 우선순위는 `P0`이 가장 높고 `P3`이 가장 낮으며, issue가 없으면 빈 목록을 반환합니다. 이 형식에 맞지 않으면 `ERROR/INVALID_RESULT`로 끝나며, 저장된 대화는 `artifactize session show REF`로 확인할 수 있습니다. `red_at` 이상의 issue가 하나라도 있으면 `RED`로 판정합니다(`red_at`을 생략하면 issue가 하나만 있어도 `RED`). `red_at`보다 낮은 우선순위의 issue는 `GREEN` 판정에서도 결과에 함께 남습니다.
-- **제한 시간과 백엔드 중단**: Agent 리뷰는 제한 시간이 지나면 끝납니다. 제한 시간은 profile의 `timeout_ms`를 따릅니다. profile에 없으면 `ARTIFACTIZE_AGENT_TIMEOUT_MS` 환경 변수에 적은 밀리초를 쓰고, 이 변수도 없으면 30분을 씁니다. 인증 실패(`AUTHENTICATION`)나 할당량 초과(`QUOTA`)가 발생하면 해당 Run에서는 그 백엔드의 새 리뷰를 더 이상 시작하지 않습니다(`BACKEND_STOPPED`). 에이전트의 CLI로 다시 로그인하거나(`claude auth login`, `codex login`) 쓸 수 있는 키를 넣거나 할당량을 확보한 뒤 `verify`를 다시 실행하세요.
+- **제한 시간과 백엔드 중단**: Agent 리뷰는 제한 시간이 지나면 끝납니다. 제한 시간은 profile의 `timeout_ms`를 따릅니다. profile에 없으면 `ARTIFACTIZE_AGENT_TIMEOUT_MS` 환경 변수에 적은 밀리초를 쓰고, 이 변수도 없으면 30분을 씁니다. 인증 실패(`AUTHENTICATION`)나 할당량 초과(`QUOTA`)가 발생하면 해당 Run에서는 그 백엔드의 새 리뷰를 더 이상 시작하지 않습니다(`BACKEND_STOPPED`). 에이전트의 CLI로 다시 로그인하거나(`claude auth login`, `codex login`, `agy login`) 쓸 수 있는 키를 넣거나 할당량을 확보한 뒤 `verify`를 다시 실행하세요.
 - **저장된 대화**: 기본 설정에서는 각 리뷰의 전체 대화와 도구 호출 내역을 로컬의 `$STATE/agent-sessions/`에 저장합니다. 이 동작은 [`limits.json`의 `agentSessions`](../reference/cli-and-mcp.md#state-cache-and-limits)에서 설정할 수 있습니다. `artifactize session show REF [--summary]`로 내용을 확인하고, `artifactize session send REF "Question"`으로 기존 판정을 바꾸지 않고 후속 질문을 보낼 수 있습니다.
+
+### Antigravity (실험적 기능) {#antigravity}
+
+`antigravity` 백엔드는 내 컴퓨터에 설치한 Antigravity CLI(`agy`)로 리뷰를 실행합니다. `agy`에 로그인한 Google 계정으로 Antigravity에서 쓸 수 있는 모델을 씁니다. 아직은 실험적 기능입니다. Google이 문서로 밝히지 않은 제한에 맞춰 동작하므로 `agy`가 업데이트되면 작동하지 않을 수도 있습니다. API 키로 Google 모델을 쓰려면 `gemini`를 선택하세요.
+
+`agy` 1.6.2 이상을 설치해 `PATH`에 추가하고 [로그인](../getting-started/install.md#2-connect-ai-backends-optional)하세요. 그다음 `artifactize models antigravity`에 나오는 모델을 고르고, 그 모델이 지원하는 추론 강도를 `reasoning`에 적습니다.
+
+```rust
+profile gemini_reviewer : agent = { backend = "antigravity", model = "gemini-4-hydrogen", reasoning = "high" }
+```
+
+쓰기 전에 알아 둘 점은 다음과 같습니다.
+
+- **할당량**: 리뷰는 Google 요금제의 할당량을 씁니다. 따로 구매한 AI 크레딧은 쓰지 않습니다. 요금제 할당량이 떨어지면 리뷰는 `ERROR`로 끝납니다.
+- **긴 결과**: 긴 파일과 도구 결과는 여러 번에 나눠 읽습니다. 그래서 큰 파일을 리뷰할 때는 단계가 더 늘어납니다.
+- **내 Antigravity 설정**: 리뷰에는 eval에 지정된 도구만 쓰고, 내 규칙이나 MCP 서버는 쓰지 않습니다. 다만 전역으로 설정한 Antigravity 훅은 리뷰 중에도 실행되고, 전역 MCP 서버도 리뷰마다 시작됩니다.
+- **모델**: `agy`는 어떤 모델이 답했는지 알려 주지 않습니다. 지정한 모델과 다른 모델이 답해도 Artifactize는 알 수 없습니다.
 
 ## Human eval {#human-reviews}
 
